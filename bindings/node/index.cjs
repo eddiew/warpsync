@@ -1,6 +1,44 @@
 'use strict';
 
-const { NativeWarpSyncClient, SliceSubscriptionHandle } = require('./loader.cjs');
+const {
+  NativeWarpSyncClient,
+  NativeWriteTx,
+  NativeReadTx,
+  SliceSubscriptionHandle,
+} = require('./loader.cjs');
+
+/**
+ * Normalizes a JS SQL parameter array so any `undefined` entries become `null`
+ * before crossing the N-API boundary.
+ * @param {unknown[] | null | undefined} params
+ * @returns {unknown[] | null}
+ */
+function normalizeParams(params) {
+  if (params == null) {
+    return null;
+  }
+  if (!Array.isArray(params)) {
+    throw new TypeError('SQL params must be an array, null, or undefined');
+  }
+  for (let i = 0; i < params.length; i++) {
+    if (params[i] === undefined) {
+      return params.map((v) => (v === undefined ? null : v));
+    }
+  }
+  return params;
+}
+
+/**
+ * Normalizes a batch of JS SQL parameter rows so any `undefined` entries become `null`.
+ * @param {unknown[][]} paramRows
+ * @returns {unknown[][]}
+ */
+function normalizeParamRows(paramRows) {
+  if (!Array.isArray(paramRows)) {
+    throw new TypeError('paramRows must be an array of parameter arrays');
+  }
+  return paramRows.map((row) => normalizeParams(row) ?? []);
+}
 
 /**
  * Helper constructing a full-row `upsert` RowOp.
@@ -32,6 +70,153 @@ function del(table, id) {
 }
 
 /**
+ * Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+ * `WarpSyncClient.beginWriteTx()`.
+ *
+ * Dropping without calling `commit()` automatically rolls back the transaction.
+ */
+class WriteTransactionHandle {
+  /**
+   * @param {import('./index.d.ts').NativeWriteTx} nativeTx
+   */
+  constructor(nativeTx) {
+    this._native = nativeTx;
+  }
+
+  /**
+   * Executes a SQL query inside this write transaction and returns raw SQLite scalar row objects.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<Array<Record<string, unknown>>>}
+   */
+  query(sql, params = null) {
+    return this._native.query(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a SQL query inside this write transaction and returns `{ columnNames, rows }`
+   * with raw SQLite scalars.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<import('./index.d.ts').RawQueryResult>}
+   */
+  queryRaw(sql, params = null) {
+    return this._native.queryRaw(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a parameterized local SQL statement inside this transaction.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeLocal(sql, params = null) {
+    return this._native.executeLocal(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a local SQL batch inside this transaction.
+   * @param {string} sql
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeLocalBatch(sql) {
+    return this._native.executeLocalBatch(sql);
+  }
+
+  /**
+   * Executes a parameterized local SQL statement once per row in `paramRows` inside this transaction.
+   * @param {string} sql
+   * @param {unknown[][]} paramRows
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeLocalMany(sql, paramRows) {
+    return this._native.executeLocalMany(sql, normalizeParamRows(paramRows));
+  }
+
+  /**
+   * Executes a SQL statement without synced-table write denial inside this transaction.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeUnchecked(sql, params = null) {
+    return this._native.executeUnchecked(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a parameterized SQL statement once per row in `paramRows` without synced-table
+   * write denial inside this transaction.
+   * @param {string} sql
+   * @param {unknown[][]} paramRows
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeUncheckedMany(sql, paramRows) {
+    return this._native.executeUncheckedMany(sql, normalizeParamRows(paramRows));
+  }
+
+  /**
+   * Commits the write transaction and triggers reactive query/table notifications atomically.
+   * @returns {Promise<void>}
+   */
+  commit() {
+    return this._native.commit();
+  }
+
+  /**
+   * Rolls back the write transaction cleanly without firing notifications.
+   * @returns {Promise<void>}
+   */
+  rollback() {
+    return this._native.rollback();
+  }
+}
+
+/**
+ * Interactive `BEGIN DEFERRED` read transaction handle returned by
+ * `WarpSyncClient.beginReadTx()`.
+ *
+ * Provides a consistent read snapshot across multiple queries. Call `finish()` (or let it
+ * be GC'd) to return the underlying connection to the read pool.
+ */
+class ReadTransactionHandle {
+  /**
+   * @param {import('./index.d.ts').NativeReadTx} nativeTx
+   */
+  constructor(nativeTx) {
+    this._native = nativeTx;
+  }
+
+  /**
+   * Executes a SQL query against this read snapshot and returns raw SQLite scalar row objects.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<Array<Record<string, unknown>>>}
+   */
+  query(sql, params = null) {
+    return this._native.query(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a SQL query against this read snapshot and returns `{ columnNames, rows }`
+   * with raw SQLite scalars.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<import('./index.d.ts').RawQueryResult>}
+   */
+  queryRaw(sql, params = null) {
+    return this._native.queryRaw(sql, normalizeParams(params));
+  }
+
+  /**
+   * Ends the read transaction and returns the connection to the read pool. Idempotent.
+   * @returns {Promise<void>}
+   */
+  finish() {
+    return this._native.finish();
+  }
+}
+
+/**
  * High-level Node.js / Electron WarpSync client backed by native SQLite and a
  * reconnecting Rust WebSocket runtime.
  */
@@ -45,13 +230,42 @@ class WarpSyncClient {
   }
 
   /**
-   * Opens local typed SQLite and connects to the WarpSync server.
+   * Opens local SQLite and connects to the WarpSync server.
    * @param {import('./index.d.ts').ConnectOptions} options
    * @returns {Promise<WarpSyncClient>}
    */
   static async connect(options) {
     const nativeClient = await NativeWarpSyncClient.connect(options);
     return new WarpSyncClient(nativeClient);
+  }
+
+  /**
+   * Opens an offline-first local SQLite database without starting a WebSocket sync session.
+   * Call `connectSync()` later to attach live WebSocket sync.
+   * @param {import('./index.d.ts').LocalOpenOptions} options
+   * @returns {Promise<WarpSyncClient>}
+   */
+  static async openLocal(options) {
+    const nativeClient = await NativeWarpSyncClient.openLocal(options);
+    return new WarpSyncClient(nativeClient);
+  }
+
+  /**
+   * Attaches (or replaces) the background WebSocket sync session against the open local SQLite DB.
+   * @param {import('./index.d.ts').SyncSessionOptions} options
+   * @returns {Promise<void>}
+   */
+  connectSync(options) {
+    return this._native.connectSync(options);
+  }
+
+  /**
+   * Stops ONLY the WebSocket sync session and transitions status to `Disconnected`, keeping
+   * local SQLite reads, writes, transactions, and reactive subscriptions alive.
+   * @returns {Promise<void>}
+   */
+  disconnectSync() {
+    return this._native.disconnectSync();
   }
 
   /**
@@ -113,29 +327,54 @@ class WarpSyncClient {
   }
 
   /**
-   * Executes a synchronous, zero-thread-hop typed SQL query directly against
-   * the local WAL SQLite file. Requires a file-backed `dbPath` and open client.
+   * Executes a synchronous, zero-thread-hop SQL query directly against the local WAL
+   * SQLite file, returning standard raw SQLite scalar row objects.
+   * Requires a file-backed `dbPath` and open client.
    * @param {string} sql
-   * @param {Array<string | number | boolean | null>} [params]
+   * @param {Array<string | number | boolean | null | undefined>} [params]
    * @returns {Array<Record<string, unknown>>}
    */
   querySync(sql, params = null) {
-    return this._native.querySync(sql, params);
+    return this._native.querySync(sql, normalizeParams(params));
   }
 
   /**
-   * Executes a typed parameterized SQL query against local SQLite.
+   * Executes a parameterized SQL query against local SQLite, returning raw SQLite scalar row objects.
    * Uses the direct WAL reader when available (zero thread hops), falling back
-   * to the async SQLite actor for `:memory:` databases.
+   * to the async SQLite read pool / actor for `:memory:` databases.
    * @param {string} sql
-   * @param {Array<string | number | boolean | null>} [params]
+   * @param {Array<string | number | boolean | null | undefined>} [params]
    * @returns {Promise<Array<Record<string, unknown>>>}
    */
   async query(sql, params = null) {
+    const normalized = normalizeParams(params);
     if (this._hasDirectReader) {
-      return this._native.querySync(sql, params);
+      return this._native.querySync(sql, normalized);
     }
-    return this._native.query(sql, params);
+    return this._native.query(sql, normalized);
+  }
+
+  /**
+   * Executes a parameterized SQL query asynchronously on the WAL read pool (via `spawn_blocking`
+   * for file-backed DBs, or the SQLite actor for `:memory:`), returning raw SQLite scalar row objects.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<Array<Record<string, unknown>>>}
+   */
+  queryAsync(sql, params = null) {
+    return this._native.queryAsync(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a parameterized SQL query asynchronously on the WAL read pool (via `spawn_blocking`
+   * for file-backed DBs, or the SQLite actor for `:memory:`), returning `{ columnNames, rows }`
+   * with raw SQLite scalars.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<import('./index.d.ts').RawQueryResult>}
+   */
+  queryRaw(sql, params = null) {
+    return this._native.queryRaw(sql, normalizeParams(params));
   }
 
   /**
@@ -166,7 +405,7 @@ class WarpSyncClient {
 
     const subId = await this._native.subscribeQuery(
       sql,
-      resolvedParams ?? null,
+      normalizeParams(resolvedParams),
       resolvedWatched ?? null,
       resolvedOnRows,
     );
@@ -261,7 +500,7 @@ class WarpSyncClient {
    * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
    */
   executeLocal(sql, params = null) {
-    return this._native.executeLocal(sql, params);
+    return this._native.executeLocal(sql, normalizeParams(params));
   }
 
   /**
@@ -272,6 +511,60 @@ class WarpSyncClient {
    */
   executeLocalBatch(sql) {
     return this._native.executeLocalBatch(sql);
+  }
+
+  /**
+   * Executes a parameterized local SQL statement once per row in `paramRows` atomically with
+   * authorizer protection against writes to synced or `_sync_*` tables.
+   * @param {string} sql
+   * @param {unknown[][]} paramRows
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeLocalMany(sql, paramRows) {
+    return this._native.executeLocalMany(sql, normalizeParamRows(paramRows));
+  }
+
+  /**
+   * Executes a SQL statement without synced-table write denial (explicit test/migration escape
+   * hatch), still notifying reactive queries and table listeners.
+   * @param {string} sql
+   * @param {unknown[]} [params]
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeUnchecked(sql, params = null) {
+    return this._native.executeUnchecked(sql, normalizeParams(params));
+  }
+
+  /**
+   * Executes a parameterized SQL statement once per row in `paramRows` without synced-table
+   * write denial (explicit test/migration escape hatch), still notifying reactive queries and
+   * table listeners.
+   * @param {string} sql
+   * @param {unknown[][]} paramRows
+   * @returns {Promise<import('./index.d.ts').LocalWriteResult>}
+   */
+  executeUncheckedMany(sql, paramRows) {
+    return this._native.executeUncheckedMany(sql, normalizeParamRows(paramRows));
+  }
+
+  /**
+   * Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+   * Dropping the returned handle without calling `commit()` automatically rolls back.
+   * @returns {Promise<WriteTransactionHandle>}
+   */
+  async beginWriteTx() {
+    const nativeTx = await this._native.beginWriteTx();
+    return new WriteTransactionHandle(nativeTx);
+  }
+
+  /**
+   * Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+   * across multiple queries (running on the WAL read pool for file-backed databases).
+   * @returns {Promise<ReadTransactionHandle>}
+   */
+  async beginReadTx() {
+    const nativeTx = await this._native.beginReadTx();
+    return new ReadTransactionHandle(nativeTx);
   }
 
   /**
@@ -358,6 +651,10 @@ class WarpSyncClient {
 module.exports = {
   WarpSyncClient,
   NativeWarpSyncClient,
+  NativeWriteTx,
+  NativeReadTx,
+  WriteTransactionHandle,
+  ReadTransactionHandle,
   SliceSubscriptionHandle,
   upsert,
   patch,

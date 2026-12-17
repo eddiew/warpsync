@@ -657,6 +657,9 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 internal interface UniffiCallbackInterfaceQueryObserverMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`rowsJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceStatusObserverMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`statusJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceTableChangeObserverMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`tables`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -672,6 +675,22 @@ internal open class UniffiVTableCallbackInterfaceQueryObserver(
 
    internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceQueryObserver) {
         `onRows` = other.`onRows`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
+}
+@Structure.FieldOrder("onStatusChanged", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceStatusObserver(
+    @JvmField internal var `onStatusChanged`: UniffiCallbackInterfaceStatusObserverMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `onStatusChanged`: UniffiCallbackInterfaceStatusObserverMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceStatusObserver(`onStatusChanged`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceStatusObserver) {
+        `onStatusChanged` = other.`onStatusChanged`
         `uniffiFree` = other.`uniffiFree`
     }
 
@@ -812,6 +831,62 @@ internal open class UniffiVTableCallbackInterfaceTableChangeObserver(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -823,6 +898,7 @@ internal interface UniffiLib : Library {
                 uniffiCheckContractApiVersion(lib)
                 uniffiCheckApiChecksums(lib)
                 uniffiCallbackInterfaceQueryObserver.register(lib)
+                uniffiCallbackInterfaceStatusObserver.register(lib)
                 uniffiCallbackInterfaceTableChangeObserver.register(lib)
                 }
         }
@@ -833,6 +909,16 @@ internal interface UniffiLib : Library {
         }
     }
 
+    fun uniffi_warpsync_uniffi_fn_clone_mobilereadtx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_free_mobilereadtx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilereadtx_finish(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilereadtx_query_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilereadtx_query_raw_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_clone_mobileslicehandle(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_free_mobileslicehandle(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -843,11 +929,39 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_mobileslicehandle_unsubscribe_and_evict(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_warpsync_uniffi_fn_clone_mobilestatussubscription(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_free_mobilestatussubscription(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilestatussubscription_unsubscribe(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_clone_mobiletablesubscription(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_free_mobiletablesubscription(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_mobiletablesubscription_unsubscribe(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_clone_mobilewritetx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_free_mobilewritetx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_commit(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local_batch(`ptr`: Pointer,`sql`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local_many(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramRowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_unchecked(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_unchecked_many(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramRowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_query_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_query_raw_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilewritetx_rollback(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_clone_warpsyncmobileclient(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
@@ -855,23 +969,43 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_warpsync_uniffi_fn_constructor_warpsyncmobileclient_connect(`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_warpsync_uniffi_fn_constructor_warpsyncmobileclient_open_local(`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_active_slices(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_apply_schema_json(`ptr`: Pointer,`schemaJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_read_tx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_write_tx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_connect_sync(`ptr`: Pointer,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_cursor(`ptr`: Pointer,`slice`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_disconnect_sync(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_evict_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_local(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_local_batch(`ptr`: Pointer,`sql`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_local_many(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramRowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramRowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate_optimistic(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`slice`: RustBuffer.ByValue,`opsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_raw_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_sql_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -884,6 +1018,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_query(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,`watchedTables`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_status(`ptr`: Pointer,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_tables(`ptr`: Pointer,`tables`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
@@ -898,6 +1034,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_synced(`ptr`: Pointer,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_init_callback_vtable_queryobserver(`vtable`: UniffiVTableCallbackInterfaceQueryObserver,
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_init_callback_vtable_statusobserver(`vtable`: UniffiVTableCallbackInterfaceStatusObserver,
     ): Unit
     fun uniffi_warpsync_uniffi_fn_init_callback_vtable_tablechangeobserver(`vtable`: UniffiVTableCallbackInterfaceTableChangeObserver,
     ): Unit
@@ -1013,19 +1151,53 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_warpsync_uniffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_json(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_raw_json(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_slice(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_unsubscribe(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_unsubscribe_and_evict(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilestatussubscription_unsubscribe(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_mobiletablesubscription_unsubscribe(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_commit(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local_batch(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local_many(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_unchecked(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_unchecked_many(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_query_json(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_query_raw_json(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilewritetx_rollback(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_active_slices(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_apply_schema_json(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_read_tx(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_cursor(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_disconnect_sync(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_evict_slice(
     ): Short
@@ -1033,11 +1205,21 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_local_batch(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_local_many(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_raw_json(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation(
     ): Short
@@ -1050,6 +1232,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_query(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_slice(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_status(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_tables(
     ): Short
@@ -1065,7 +1249,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connect(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_queryobserver_on_rows(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_statusobserver_on_status_changed(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_tablechangeobserver_on_tables_changed(
     ): Short
@@ -1086,6 +1274,15 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish() != 34396.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_json() != 20318.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_raw_json() != 33759.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_slice() != 63164.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1095,7 +1292,37 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_unsubscribe_and_evict() != 3780.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilestatussubscription_unsubscribe() != 19243.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_mobiletablesubscription_unsubscribe() != 4634.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_commit() != 61357.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local() != 49304.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local_batch() != 35865.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local_many() != 43607.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_unchecked() != 1035.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_unchecked_many() != 10975.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_query_json() != 35932.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_query_raw_json() != 61282.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilewritetx_rollback() != 52186.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_active_slices() != 62450.toShort()) {
@@ -1104,7 +1331,19 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_apply_schema_json() != 40966.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_read_tx() != 43705.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx() != 53459.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync() != 34041.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_cursor() != 63774.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_disconnect_sync() != 22318.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_evict_slice() != 45708.toShort()) {
@@ -1116,13 +1355,28 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_local_batch() != 50582.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_local_many() != 36204.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked() != 5094.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many() != 33440.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 16168.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count() != 34134.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json() != 51832.toShort()) {
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json() != 61915.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_raw_json() != 29452.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json() != 45402.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation() != 22470.toShort()) {
@@ -1131,7 +1385,7 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_set_slices() != 25565.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_shutdown() != 45228.toShort()) {
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_shutdown() != 58046.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_status_json() != 2667.toShort()) {
@@ -1141,6 +1395,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_slice() != 35363.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_status() != 38281.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_tables() != 8353.toShort()) {
@@ -1164,7 +1421,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connect() != 33589.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local() != 38858.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_queryobserver_on_rows() != 62987.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_statusobserver_on_status_changed() != 4711.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_tablechangeobserver_on_tables_changed() != 59009.toShort()) {
@@ -1529,6 +1792,306 @@ private class JavaLangRefCleanable(
     override fun clean() = cleanable.clean()
 }
 /**
+ * Interactive `BEGIN DEFERRED` read transaction handle returned by
+ * [`WarpSyncMobileClient::begin_read_tx`].
+ *
+ * Provides a consistent read snapshot across multiple queries (running on the WAL read pool for
+ * file-backed databases). Calling [`Self::finish`] or dropping this object returns the connection
+ * to the read pool cleanly.
+ */
+public interface MobileReadTxInterface {
+    
+    /**
+     * Ends the read transaction and returns the underlying connection to the read pool. Idempotent.
+     */
+    fun `finish`()
+    
+    /**
+     * Executes a typed SQL query against this read snapshot and returns rows as a JSON array.
+     */
+    fun `queryJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Executes a raw SQL query against this read snapshot and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+    fun `queryRawJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
+    
+    companion object
+}
+
+/**
+ * Interactive `BEGIN DEFERRED` read transaction handle returned by
+ * [`WarpSyncMobileClient::begin_read_tx`].
+ *
+ * Provides a consistent read snapshot across multiple queries (running on the WAL read pool for
+ * file-backed databases). Calling [`Self::finish`] or dropping this object returns the connection
+ * to the read pool cleanly.
+ */
+open class MobileReadTx: Disposable, AutoCloseable, MobileReadTxInterface {
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_free_mobilereadtx(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_clone_mobilereadtx(pointer!!, status)
+        }
+    }
+
+    
+    /**
+     * Ends the read transaction and returns the underlying connection to the read pool. Idempotent.
+     */override fun `finish`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilereadtx_finish(
+        it, _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Executes a typed SQL query against this read snapshot and returns rows as a JSON array.
+     */
+    @Throws(MobileSyncException::class)override fun `queryJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilereadtx_query_json(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a raw SQL query against this read snapshot and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+    @Throws(MobileSyncException::class)override fun `queryRawJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilereadtx_query_raw_json(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+
+    
+    
+    companion object
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileReadTx: FfiConverter<MobileReadTx, Pointer> {
+
+    override fun lower(value: MobileReadTx): Pointer {
+        return value.uniffiClonePointer()
+    }
+
+    override fun lift(value: Pointer): MobileReadTx {
+        return MobileReadTx(value)
+    }
+
+    override fun read(buf: ByteBuffer): MobileReadTx {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: MobileReadTx) = 8UL
+
+    override fun write(value: MobileReadTx, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * Ref-counted subscription handle for a single dynamic slice acquired via
  * [`WarpSyncMobileClient::subscribe_slice`].
  */
@@ -1720,6 +2283,256 @@ public object FfiConverterTypeMobileSliceHandle: FfiConverter<MobileSliceHandle,
     override fun allocationSize(value: MobileSliceHandle) = 8UL
 
     override fun write(value: MobileSliceHandle, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * Active sync status subscription returned by [`WarpSyncMobileClient::subscribe_status`].
+ *
+ * Calling [`Self::unsubscribe`] or dropping this object cancels the forwarding task cleanly.
+ */
+public interface MobileStatusSubscriptionInterface {
+    
+    /**
+     * Unsubscribes and cancels the background status forwarding task. Idempotent.
+     */
+    fun `unsubscribe`()
+    
+    companion object
+}
+
+/**
+ * Active sync status subscription returned by [`WarpSyncMobileClient::subscribe_status`].
+ *
+ * Calling [`Self::unsubscribe`] or dropping this object cancels the forwarding task cleanly.
+ */
+open class MobileStatusSubscription: Disposable, AutoCloseable, MobileStatusSubscriptionInterface {
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_free_mobilestatussubscription(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_clone_mobilestatussubscription(pointer!!, status)
+        }
+    }
+
+    
+    /**
+     * Unsubscribes and cancels the background status forwarding task. Idempotent.
+     */override fun `unsubscribe`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilestatussubscription_unsubscribe(
+        it, _status)
+}
+    }
+    
+    
+
+    
+
+    
+    
+    companion object
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileStatusSubscription: FfiConverter<MobileStatusSubscription, Pointer> {
+
+    override fun lower(value: MobileStatusSubscription): Pointer {
+        return value.uniffiClonePointer()
+    }
+
+    override fun lift(value: Pointer): MobileStatusSubscription {
+        return MobileStatusSubscription(value)
+    }
+
+    override fun read(buf: ByteBuffer): MobileStatusSubscription {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: MobileStatusSubscription) = 8UL
+
+    override fun write(value: MobileStatusSubscription, buf: ByteBuffer) {
         // The Rust code always expects pointers written as 8 bytes,
         // and will fail to compile if they don't fit.
         buf.putLong(Pointer.nativeValue(lower(value)))
@@ -2076,6 +2889,436 @@ public object FfiConverterTypeMobileTableSubscription: FfiConverter<MobileTableS
 
 
 /**
+ * Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+ * [`WarpSyncMobileClient::begin_write_tx`].
+ *
+ * Accumulates touched tables across statements and notifies reactive queries/table observers
+ * atomically on [`Self::commit`]. Dropping this object without committing guarantees a clean
+ * rollback with zero notifications.
+ */
+public interface MobileWriteTxInterface {
+    
+    /**
+     * Commits the write transaction and triggers reactive query/table notifications.
+     */
+    fun `commit`()
+    
+    /**
+     * Executes a parameterized SQL statement against co-located local tables inside this transaction.
+     */
+    fun `executeLocal`(`sql`: kotlin.String, `paramsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a SQL batch against co-located local tables inside this transaction.
+     */
+    fun `executeLocalBatch`(`sql`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` inside this
+     * transaction.
+     */
+    fun `executeLocalMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a SQL statement without synced-table write denial inside this transaction.
+     */
+    fun `executeUnchecked`(`sql`: kotlin.String, `paramsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial inside this transaction.
+     */
+    fun `executeUncheckedMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a typed SQL query inside this write transaction and returns rows as a JSON array.
+     */
+    fun `queryJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Executes a raw SQL query inside this write transaction and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+    fun `queryRawJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Rolls back the write transaction cleanly without firing notifications.
+     */
+    fun `rollback`()
+    
+    companion object
+}
+
+/**
+ * Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+ * [`WarpSyncMobileClient::begin_write_tx`].
+ *
+ * Accumulates touched tables across statements and notifies reactive queries/table observers
+ * atomically on [`Self::commit`]. Dropping this object without committing guarantees a clean
+ * rollback with zero notifications.
+ */
+open class MobileWriteTx: Disposable, AutoCloseable, MobileWriteTxInterface {
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_free_mobilewritetx(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_clone_mobilewritetx(pointer!!, status)
+        }
+    }
+
+    
+    /**
+     * Commits the write transaction and triggers reactive query/table notifications.
+     */
+    @Throws(MobileSyncException::class)override fun `commit`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_commit(
+        it, _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Executes a parameterized SQL statement against co-located local tables inside this transaction.
+     */
+    @Throws(MobileSyncException::class)override fun `executeLocal`(`sql`: kotlin.String, `paramsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a SQL batch against co-located local tables inside this transaction.
+     */
+    @Throws(MobileSyncException::class)override fun `executeLocalBatch`(`sql`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local_batch(
+        it, FfiConverterString.lower(`sql`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` inside this
+     * transaction.
+     */
+    @Throws(MobileSyncException::class)override fun `executeLocalMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local_many(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramRowsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a SQL statement without synced-table write denial inside this transaction.
+     */
+    @Throws(MobileSyncException::class)override fun `executeUnchecked`(`sql`: kotlin.String, `paramsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_unchecked(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial inside this transaction.
+     */
+    @Throws(MobileSyncException::class)override fun `executeUncheckedMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_unchecked_many(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramRowsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a typed SQL query inside this write transaction and returns rows as a JSON array.
+     */
+    @Throws(MobileSyncException::class)override fun `queryJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_query_json(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a raw SQL query inside this write transaction and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+    @Throws(MobileSyncException::class)override fun `queryRawJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_query_raw_json(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Rolls back the write transaction cleanly without firing notifications.
+     */
+    @Throws(MobileSyncException::class)override fun `rollback`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilewritetx_rollback(
+        it, _status)
+}
+    }
+    
+    
+
+    
+
+    
+    
+    companion object
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileWriteTx: FfiConverter<MobileWriteTx, Pointer> {
+
+    override fun lower(value: MobileWriteTx): Pointer {
+        return value.uniffiClonePointer()
+    }
+
+    override fun lift(value: Pointer): MobileWriteTx {
+        return MobileWriteTx(value)
+    }
+
+    override fun read(buf: ByteBuffer): MobileWriteTx {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: MobileWriteTx) = 8UL
+
+    override fun write(value: MobileWriteTx, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * UniFFI-exported WarpSync client owning its own multi-threaded Tokio runtime so
  * Swift and Kotlin applications never need to manage async runtimes.
  */
@@ -2092,9 +3335,32 @@ public interface WarpSyncMobileClientInterface {
     fun `applySchemaJson`(`schemaJson`: kotlin.String): kotlin.String
     
     /**
+     * Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+     * across multiple queries (running on the WAL read pool for file-backed databases).
+     */
+    fun `beginReadTx`(): MobileReadTx
+    
+    /**
+     * Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+     */
+    fun `beginWriteTx`(): MobileWriteTx
+    
+    /**
+     * Attaches (or replaces) the background WebSocket sync session against the open local
+     * SQLite database.
+     */
+    fun `connectSync`(`options`: MobileSyncSessionOptions)
+    
+    /**
      * Returns the stored cursor for `slice`, if any.
      */
     fun `cursor`(`slice`: kotlin.String): kotlin.ULong?
+    
+    /**
+     * Stops only the WebSocket sync session and transitions status to `Disconnected`, keeping
+     * local SQLite reads, writes, transactions, and reactive subscriptions alive.
+     */
+    fun `disconnectSync`()
     
     /**
      * Explicitly unsubscribes and evicts `slice` from local SQLite state (deleting local rows,
@@ -2115,6 +3381,25 @@ public interface WarpSyncMobileClientInterface {
     fun `executeLocalBatch`(`sql`: kotlin.String): MobileLocalWriteResult
     
     /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` atomically
+     * with authorizer protection against writes to synced or `_sync_*` tables.
+     */
+    fun `executeLocalMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a SQL statement without synced-table write denial (explicit test/migration escape
+     * hatch), still notifying reactive queries and table observers.
+     */
+    fun `executeUnchecked`(`sql`: kotlin.String, `paramsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial (explicit test/migration escape hatch), still notifying reactive
+     * queries and table observers.
+     */
+    fun `executeUncheckedMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
     fun `mutateOptimistic`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String)
@@ -2126,9 +3411,21 @@ public interface WarpSyncMobileClientInterface {
     
     /**
      * Executes a typed parameterized SQL query against the local SQLite database and returns
-     * the resulting rows as a JSON array string.
+     * the resulting rows as a JSON array string (running on the WAL read pool for file-backed DBs).
      */
     fun `queryJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String?): kotlin.String
+    
+    /**
+     * Executes a raw SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns JSON `{ "column_names": [...], "rows": [...] }`.
+     */
+    fun `queryRawJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Executes a typed SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns the resulting rows as a JSON array string.
+     */
+    fun `querySqlJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
     
     /**
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
@@ -2141,7 +3438,7 @@ public interface WarpSyncMobileClientInterface {
     fun `setSlices`(`slices`: List<kotlin.String>)
     
     /**
-     * Aborts all active query and table subscriptions and gracefully shuts down the client.
+     * Aborts all active query, table, and status subscriptions and gracefully shuts down the client.
      */
     fun `shutdown`()
     
@@ -2160,6 +3457,12 @@ public interface WarpSyncMobileClientInterface {
      * Acquires a ref-counted, priority/TTL-aware subscription handle for `slice`.
      */
     fun `subscribeSlice`(`slice`: kotlin.String, `options`: MobileSliceOptions): MobileSliceHandle
+    
+    /**
+     * Subscribes to sync status changes and pushes JSON-serialized [`SyncStatus`] updates to
+     * `observer` immediately and on every subsequent transition.
+     */
+    fun `subscribeStatus`(`observer`: StatusObserver): MobileStatusSubscription
     
     /**
      * Registers a table-level change listener invoked whenever any matching local SQLite table
@@ -2314,6 +3617,55 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+     * across multiple queries (running on the WAL read pool for file-backed databases).
+     */
+    @Throws(MobileSyncException::class)override fun `beginReadTx`(): MobileReadTx {
+            return FfiConverterTypeMobileReadTx.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_read_tx(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+     */
+    @Throws(MobileSyncException::class)override fun `beginWriteTx`(): MobileWriteTx {
+            return FfiConverterTypeMobileWriteTx.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_write_tx(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Attaches (or replaces) the background WebSocket sync session against the open local
+     * SQLite database.
+     */
+    @Throws(MobileSyncException::class)override fun `connectSync`(`options`: MobileSyncSessionOptions)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_connect_sync(
+        it, FfiConverterTypeMobileSyncSessionOptions.lower(`options`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Returns the stored cursor for `slice`, if any.
      */
     @Throws(MobileSyncException::class)override fun `cursor`(`slice`: kotlin.String): kotlin.ULong? {
@@ -2326,6 +3678,22 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     }
     )
     }
+    
+
+    
+    /**
+     * Stops only the WebSocket sync session and transitions status to `Disconnected`, keeping
+     * local SQLite reads, writes, transactions, and reactive subscriptions alive.
+     */
+    @Throws(MobileSyncException::class)override fun `disconnectSync`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_disconnect_sync(
+        it, _status)
+}
+    }
+    
     
 
     
@@ -2380,6 +3748,58 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` atomically
+     * with authorizer protection against writes to synced or `_sync_*` tables.
+     */
+    @Throws(MobileSyncException::class)override fun `executeLocalMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_local_many(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramRowsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a SQL statement without synced-table write denial (explicit test/migration escape
+     * hatch), still notifying reactive queries and table observers.
+     */
+    @Throws(MobileSyncException::class)override fun `executeUnchecked`(`sql`: kotlin.String, `paramsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial (explicit test/migration escape hatch), still notifying reactive
+     * queries and table observers.
+     */
+    @Throws(MobileSyncException::class)override fun `executeUncheckedMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult {
+            return FfiConverterTypeMobileLocalWriteResult.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramRowsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
     @Throws(MobileSyncException::class)override fun `mutateOptimistic`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String)
@@ -2412,7 +3832,7 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     
     /**
      * Executes a typed parameterized SQL query against the local SQLite database and returns
-     * the resulting rows as a JSON array string.
+     * the resulting rows as a JSON array string (running on the WAL read pool for file-backed DBs).
      */
     @Throws(MobileSyncException::class)override fun `queryJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String?): kotlin.String {
             return FfiConverterString.lift(
@@ -2420,6 +3840,40 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_json(
         it, FfiConverterString.lower(`sql`),FfiConverterOptionalString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a raw SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns JSON `{ "column_names": [...], "rows": [...] }`.
+     */
+    @Throws(MobileSyncException::class)override fun `queryRawJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_raw_json(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Executes a typed SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns the resulting rows as a JSON array string.
+     */
+    @Throws(MobileSyncException::class)override fun `querySqlJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_sql_json(
+        it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramsJson`),_status)
 }
     }
     )
@@ -2458,7 +3912,7 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
-     * Aborts all active query and table subscriptions and gracefully shuts down the client.
+     * Aborts all active query, table, and status subscriptions and gracefully shuts down the client.
      */
     @Throws(MobileSyncException::class)override fun `shutdown`()
         = 
@@ -2514,6 +3968,23 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_slice(
         it, FfiConverterString.lower(`slice`),FfiConverterTypeMobileSliceOptions.lower(`options`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Subscribes to sync status changes and pushes JSON-serialized [`SyncStatus`] updates to
+     * `observer` immediately and on every subsequent transition.
+     */
+    @Throws(MobileSyncException::class)override fun `subscribeStatus`(`observer`: StatusObserver): MobileStatusSubscription {
+            return FfiConverterTypeMobileStatusSubscription.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_status(
+        it, FfiConverterTypeStatusObserver.lower(`observer`),_status)
 }
     }
     )
@@ -2625,6 +4096,23 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_constructor_warpsyncmobileclient_connect(
         FfiConverterTypeMobileConnectOptions.lower(`options`),_status)
+}
+    )
+    }
+    
+
+        
+    /**
+     * Opens an offline-first local SQLite database without starting any WebSocket sync session.
+     *
+     * Local queries, writes, reactive subscriptions, and interactive transactions work
+     * immediately. Call [`Self::connect_sync`] later to attach live WebSocket sync.
+     */
+    @Throws(MobileSyncException::class) fun `openLocal`(`options`: MobileLocalOptions): WarpSyncMobileClient {
+            return FfiConverterTypeWarpSyncMobileClient.lift(
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_constructor_warpsyncmobileclient_open_local(
+        FfiConverterTypeMobileLocalOptions.lower(`options`),_status)
 }
     )
     }
@@ -2749,6 +4237,53 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
 
 
 /**
+ * Configuration for opening an offline-first local SQLite database via
+ * [`WarpSyncMobileClient::open_local`].
+ *
+ * `schema_json` accepts a serialized `SchemaDef`, including optional `source_name`
+ * on columns to alias wire column names (e.g. `snake_case`) to local SQLite column names.
+ */
+data class MobileLocalOptions (
+    var `dbPath`: kotlin.String?, 
+    var `schemaJson`: kotlin.String, 
+    var `sliceTables`: Map<kotlin.String, List<kotlin.String>>? = null, 
+    var `readPoolSize`: kotlin.UInt? = null
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer<MobileLocalOptions> {
+    override fun read(buf: ByteBuffer): MobileLocalOptions {
+        return MobileLocalOptions(
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalMapStringSequenceString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileLocalOptions) = (
+            FfiConverterOptionalString.allocationSize(value.`dbPath`) +
+            FfiConverterString.allocationSize(value.`schemaJson`) +
+            FfiConverterOptionalMapStringSequenceString.allocationSize(value.`sliceTables`) +
+            FfiConverterOptionalUInt.allocationSize(value.`readPoolSize`)
+    )
+
+    override fun write(value: MobileLocalOptions, buf: ByteBuffer) {
+            FfiConverterOptionalString.write(value.`dbPath`, buf)
+            FfiConverterString.write(value.`schemaJson`, buf)
+            FfiConverterOptionalMapStringSequenceString.write(value.`sliceTables`, buf)
+            FfiConverterOptionalUInt.write(value.`readPoolSize`, buf)
+    }
+}
+
+
+
+/**
  * Result of executing a local SQL statement or batch against co-located non-synced tables.
  */
 data class MobileLocalWriteResult (
@@ -2814,6 +4349,74 @@ public object FfiConverterTypeMobileSliceOptions: FfiConverterRustBuffer<MobileS
     override fun write(value: MobileSliceOptions, buf: ByteBuffer) {
             FfiConverterUByte.write(value.`priority`, buf)
             FfiConverterOptionalULong.write(value.`ttlMs`, buf)
+    }
+}
+
+
+
+/**
+ * Configuration for attaching a WebSocket sync session via
+ * [`WarpSyncMobileClient::connect_sync`].
+ */
+data class MobileSyncSessionOptions (
+    var `wsUrl`: kotlin.String, 
+    var `clientId`: kotlin.String, 
+    var `token`: kotlin.String, 
+    var `slices`: List<kotlin.String>, 
+    var `initialBackoffMs`: kotlin.UInt? = null, 
+    var `maxBackoffMs`: kotlin.UInt? = null, 
+    var `refreshBeforeExpiryMs`: kotlin.UInt? = null, 
+    var `pingIntervalMs`: kotlin.UInt? = null, 
+    var `pongTimeoutMs`: kotlin.UInt? = null, 
+    var `connectTimeoutMs`: kotlin.UInt? = null
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer<MobileSyncSessionOptions> {
+    override fun read(buf: ByteBuffer): MobileSyncSessionOptions {
+        return MobileSyncSessionOptions(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileSyncSessionOptions) = (
+            FfiConverterString.allocationSize(value.`wsUrl`) +
+            FfiConverterString.allocationSize(value.`clientId`) +
+            FfiConverterString.allocationSize(value.`token`) +
+            FfiConverterSequenceString.allocationSize(value.`slices`) +
+            FfiConverterOptionalUInt.allocationSize(value.`initialBackoffMs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxBackoffMs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`refreshBeforeExpiryMs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`pingIntervalMs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`pongTimeoutMs`) +
+            FfiConverterOptionalUInt.allocationSize(value.`connectTimeoutMs`)
+    )
+
+    override fun write(value: MobileSyncSessionOptions, buf: ByteBuffer) {
+            FfiConverterString.write(value.`wsUrl`, buf)
+            FfiConverterString.write(value.`clientId`, buf)
+            FfiConverterString.write(value.`token`, buf)
+            FfiConverterSequenceString.write(value.`slices`, buf)
+            FfiConverterOptionalUInt.write(value.`initialBackoffMs`, buf)
+            FfiConverterOptionalUInt.write(value.`maxBackoffMs`, buf)
+            FfiConverterOptionalUInt.write(value.`refreshBeforeExpiryMs`, buf)
+            FfiConverterOptionalUInt.write(value.`pingIntervalMs`, buf)
+            FfiConverterOptionalUInt.write(value.`pongTimeoutMs`, buf)
+            FfiConverterOptionalUInt.write(value.`connectTimeoutMs`, buf)
     }
 }
 
@@ -3001,6 +4604,62 @@ internal object uniffiCallbackInterfaceQueryObserver {
  * @suppress
  */
 public object FfiConverterTypeQueryObserver: FfiConverterCallbackInterface<QueryObserver>()
+
+
+
+
+
+/**
+ * Callback interface implemented by Swift/Kotlin code to observe sync status transitions.
+ */
+public interface StatusObserver {
+    
+    fun `onStatusChanged`(`statusJson`: kotlin.String)
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceStatusObserver {
+    internal object `onStatusChanged`: UniffiCallbackInterfaceStatusObserverMethod0 {
+        override fun callback(`uniffiHandle`: Long,`statusJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeStatusObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onStatusChanged`(
+                    FfiConverterString.lift(`statusJson`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeStatusObserver.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceStatusObserver.UniffiByValue(
+        `onStatusChanged`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_warpsync_uniffi_fn_init_callback_vtable_statusobserver(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeStatusObserver: FfiConverterCallbackInterface<StatusObserver>()
 
 
 

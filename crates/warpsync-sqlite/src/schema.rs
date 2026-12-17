@@ -529,16 +529,43 @@ pub fn apply_schema_sliced(
 ) -> Result<SchemaDiffReport, SqliteError> {
     validate_schema(schema)?;
 
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    ensure_internal_tables(&tx)?;
+    if conn.is_autocommit() {
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let report = apply_schema_sliced_in_tx(&tx, schema, slice_tables)?;
+        tx.commit()?;
+        Ok(report)
+    } else {
+        conn.execute_batch("SAVEPOINT _sync_apply_schema")?;
+        match apply_schema_sliced_in_tx(conn, schema, slice_tables) {
+            Ok(report) => {
+                conn.execute_batch("RELEASE SAVEPOINT _sync_apply_schema")?;
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT _sync_apply_schema;
+                     RELEASE SAVEPOINT _sync_apply_schema;",
+                );
+                Err(err)
+            }
+        }
+    }
+}
+
+fn apply_schema_sliced_in_tx(
+    tx: &Connection,
+    schema: &SchemaDef,
+    slice_tables: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<SchemaDiffReport, SqliteError> {
+    ensure_internal_tables(tx)?;
 
     let mut report = SchemaDiffReport::default();
 
-    let prev_managed: Vec<String> = match read_meta(&tx, META_MANAGED_TABLES)? {
+    let prev_managed: Vec<String> = match read_meta(tx, META_MANAGED_TABLES)? {
         Some(raw) => serde_json::from_str(&raw)?,
         None => Vec::new(),
     };
-    let prev_schema: Option<SchemaDef> = match read_meta(&tx, META_SCHEMA_JSON)? {
+    let prev_schema: Option<SchemaDef> = match read_meta(tx, META_SCHEMA_JSON)? {
         Some(raw) => Some(serde_json::from_str(&raw)?),
         None => None,
     };
@@ -548,7 +575,7 @@ pub fn apply_schema_sliced(
     // 1. Drop previously managed tables removed from SchemaDef.
     for old_name in &prev_managed {
         if !new_table_names.contains(old_name.as_str()) {
-            if is_valid_identifier(old_name) && table_exists(&tx, old_name)? {
+            if is_valid_identifier(old_name) && table_exists(tx, old_name)? {
                 tx.execute(&format!("DROP TABLE IF EXISTS \"{old_name}\""), [])?;
                 report.dropped_tables.push(old_name.clone());
             }
@@ -565,7 +592,7 @@ pub fn apply_schema_sliced(
 
     // 2. Create, alter, or rebuild tables in SchemaDef.
     for table in &schema.tables {
-        if !table_exists(&tx, &table.name)? {
+        if !table_exists(tx, &table.name)? {
             tx.execute(&create_table_sql(table), [])?;
             report.created_tables.push(table.name.clone());
             for idx in &table.indexes {
@@ -575,7 +602,7 @@ pub fn apply_schema_sliced(
             continue;
         }
 
-        let existing_cols = inspect_table_columns(&tx, &table.name)?;
+        let existing_cols = inspect_table_columns(tx, &table.name)?;
         let prev_table_def = prev_schema
             .as_ref()
             .and_then(|s| s.table(&table.name));
@@ -730,7 +757,7 @@ pub fn apply_schema_sliced(
         }
 
         // Diff indexes on this managed table.
-        let existing_indexes = inspect_table_indexes(&tx, &table.name)?;
+        let existing_indexes = inspect_table_indexes(tx, &table.name)?;
         let desired_by_name: BTreeMap<&str, &IndexDef> = table
             .indexes
             .iter()
@@ -761,13 +788,12 @@ pub fn apply_schema_sliced(
     // 3. Persist updated managed table registry and schema metadata.
     let managed_names: Vec<&str> = schema.tables.iter().map(|t| t.name.as_str()).collect();
     write_meta(
-        &tx,
+        tx,
         META_MANAGED_TABLES,
         &serde_json::to_string(&managed_names)?,
     )?;
-    write_meta(&tx, META_SCHEMA_JSON, &serde_json::to_string(schema)?)?;
+    write_meta(tx, META_SCHEMA_JSON, &serde_json::to_string(schema)?)?;
 
-    tx.commit()?;
     Ok(report)
 }
 

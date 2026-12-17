@@ -2,12 +2,15 @@ use crate::error::ClientError;
 use crate::status::{ConnectionState, SyncStatus};
 use crate::token::TokenProvider;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use serde_json::Value as JsonValue;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{
+    mpsc, oneshot, watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore,
+};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -15,14 +18,19 @@ use warpsync_protocol::{
     deserialize_server_frame, ClientFrame, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame,
     SliceId, SliceSubscription, PROTOCOL_VERSION,
 };
+use warpsync_sqlite::rusqlite::Connection as SqliteConnection;
 use warpsync_sqlite::{
-    LocalWriteResult, ReactiveSqliteClient, SchemaDef, SchemaDiffReport, SqlValue,
+    open_readonly_connection, query_raw_on_conn, query_rows_on_conn, query_rows_sql_on_conn,
+    LocalWriteResult, RawQueryResult, ReactiveSqliteClient, SchemaDef, SchemaDiffReport, SqlValue,
     SqliteClientStore, SubscriptionId, TableChangeEvent, TableSubscriptionId,
 };
 
 const MAX_TIMER_CHUNK_MS: u64 = 86_400_000; // 24h chunk to avoid Instant overflow
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const TABLE_CHANGE_CHANNEL_CAPACITY: usize = 64;
+
+/// Default number of concurrent read-only WAL SQLite connections opened for file-backed DBs.
+pub const DEFAULT_READ_POOL_SIZE: usize = 4;
 
 fn ensure_rustls_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -93,6 +101,84 @@ impl WarpSyncClientConfig {
     pub fn with_slice_tables(mut self, slice_tables: BTreeMap<String, Vec<String>>) -> Self {
         self.slice_tables = Some(slice_tables);
         self
+    }
+}
+
+/// Configuration for opening an offline-first local [`WarpSyncClient`] via
+/// [`WarpSyncClient::open_local`].
+#[derive(Debug, Clone)]
+pub struct LocalClientConfig {
+    /// `None` uses an in-memory SQLite database; `Some(path)` opens a WAL file-backed SQLite database.
+    pub db_path: Option<PathBuf>,
+    /// Declarative schema applied to local SQLite immediately on open.
+    pub schema: SchemaDef,
+    /// Optional slice-to-table ownership map used for sliced resync on breaking table rebuilds.
+    pub slice_tables: HashMap<String, Vec<String>>,
+    /// Number of read-only WAL SQLite connections opened in the read pool for file-backed DBs.
+    pub read_pool_size: usize,
+}
+
+impl Default for LocalClientConfig {
+    fn default() -> Self {
+        Self {
+            db_path: None,
+            schema: SchemaDef::default(),
+            slice_tables: HashMap::new(),
+            read_pool_size: DEFAULT_READ_POOL_SIZE,
+        }
+    }
+}
+
+/// Configuration for attaching a WebSocket sync session via [`WarpSyncClient::connect_sync`].
+#[derive(Clone)]
+pub struct SyncSessionConfig {
+    pub ws_url: String,
+    pub client_id: String,
+    pub token_provider: Arc<dyn TokenProvider>,
+    pub initial_slices: Vec<SliceId>,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub refresh_before_expiry: Duration,
+    pub ping_interval: Duration,
+    pub pong_timeout: Duration,
+    pub connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for SyncSessionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncSessionConfig")
+            .field("ws_url", &self.ws_url)
+            .field("client_id", &self.client_id)
+            .field("initial_slices", &self.initial_slices)
+            .field("initial_backoff", &self.initial_backoff)
+            .field("max_backoff", &self.max_backoff)
+            .field("refresh_before_expiry", &self.refresh_before_expiry)
+            .field("ping_interval", &self.ping_interval)
+            .field("pong_timeout", &self.pong_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
+}
+
+impl SyncSessionConfig {
+    pub fn new(
+        ws_url: impl Into<String>,
+        client_id: impl Into<String>,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Self {
+        let defaults = WarpSyncClientConfig::default();
+        Self {
+            ws_url: ws_url.into(),
+            client_id: client_id.into(),
+            token_provider,
+            initial_slices: Vec::new(),
+            initial_backoff: defaults.initial_backoff,
+            max_backoff: defaults.max_backoff,
+            refresh_before_expiry: defaults.refresh_before_expiry,
+            ping_interval: defaults.ping_interval,
+            pong_timeout: defaults.pong_timeout,
+            connect_timeout: defaults.connect_timeout,
+        }
     }
 }
 
@@ -335,11 +421,449 @@ type TableSubResult = (
 );
 type TableSubReply = oneshot::Sender<Result<TableSubResult, ClientError>>;
 
+struct ReadPool {
+    semaphore: Arc<Semaphore>,
+    conns: Arc<StdMutex<Vec<SqliteConnection>>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl ReadPool {
+    fn open(path: &Path, size: usize) -> Result<Self, ClientError> {
+        let mut conns = Vec::with_capacity(size);
+        for _ in 0..size {
+            conns.push(open_readonly_connection(path)?);
+        }
+        Ok(Self {
+            semaphore: Arc::new(Semaphore::new(size)),
+            conns: Arc::new(StdMutex::new(conns)),
+            closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.semaphore.close();
+        let mut guard = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
+    }
+
+    fn return_conn(&self, conn: SqliteConnection) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.closed.load(Ordering::Acquire) {
+            guard.push(conn);
+        }
+    }
+
+    async fn checkout(self: &Arc<Self>) -> Result<PooledConn, ClientError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        let conn = {
+            let mut guard = self.conns.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pop()
+        };
+        let Some(conn) = conn else {
+            return Err(ClientError::Closed);
+        };
+        Ok(PooledConn {
+            conn: Some(conn),
+            pool: Arc::clone(self),
+            _permit: permit,
+        })
+    }
+}
+
+struct PooledConn {
+    conn: Option<SqliteConnection>,
+    pool: Arc<ReadPool>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PooledConn {
+    fn conn(&self) -> &SqliteConnection {
+        self.conn.as_ref().expect("pooled connection present")
+    }
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            self.pool.return_conn(conn);
+        }
+    }
+}
+
+enum TxCmd {
+    Query {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<Vec<RowMap>, ClientError>>,
+    },
+    QueryRaw {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<RawQueryResult, ClientError>>,
+    },
+    ExecuteLocal {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteLocalBatch {
+        sql: String,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteLocalMany {
+        sql: String,
+        param_rows: Vec<Vec<JsonValue>>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteUnchecked {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteUncheckedMany {
+        sql: String,
+        param_rows: Vec<Vec<JsonValue>>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    Commit {
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+    Rollback {
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+}
+
+enum ReadTxCmd {
+    Query {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<Vec<RowMap>, ClientError>>,
+    },
+    QueryRaw {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<RawQueryResult, ClientError>>,
+    },
+    Finish {
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+}
+
+/// Interactive `BEGIN IMMEDIATE` write transaction handle executing on the dedicated SQLite actor.
+///
+/// Accumulates all touched tables across statements and emits reactive query / table change
+/// notifications atomically on [`Self::commit`]. Dropping this handle without committing
+/// automatically rolls back the transaction cleanly with zero notifications.
+pub struct WriteTxHandle {
+    tx: Option<mpsc::UnboundedSender<TxCmd>>,
+}
+
+impl WriteTxHandle {
+    fn sender(&self) -> Result<&mpsc::UnboundedSender<TxCmd>, ClientError> {
+        self.tx.as_ref().ok_or(ClientError::Closed)
+    }
+
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<Vec<RowMap>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::Query {
+                sql: sql.to_string(),
+                params: params.to_vec(),
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn query_raw(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<RawQueryResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::QueryRaw {
+                sql: sql.to_string(),
+                params: params.to_vec(),
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn execute_local(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::ExecuteLocal {
+                sql: sql.to_string(),
+                params: params.to_vec(),
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn execute_local_batch(&self, sql: &str) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::ExecuteLocalBatch {
+                sql: sql.to_string(),
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn execute_local_many(
+        &self,
+        sql: &str,
+        param_rows: Vec<Vec<JsonValue>>,
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::ExecuteLocalMany {
+                sql: sql.to_string(),
+                param_rows,
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn execute_unchecked(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::ExecuteUnchecked {
+                sql: sql.to_string(),
+                params: params.to_vec(),
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn execute_unchecked_many(
+        &self,
+        sql: &str,
+        param_rows: Vec<Vec<JsonValue>>,
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.sender()?
+            .send(TxCmd::ExecuteUncheckedMany {
+                sql: sql.to_string(),
+                param_rows,
+                reply,
+            })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn commit(mut self) -> Result<(), ClientError> {
+        let tx = self.tx.take().ok_or(ClientError::Closed)?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(TxCmd::Commit { reply })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    pub async fn rollback(mut self) -> Result<(), ClientError> {
+        let tx = self.tx.take().ok_or(ClientError::Closed)?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(TxCmd::Rollback { reply })
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+}
+
+impl Drop for WriteTxHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+    }
+}
+
+enum ReadTxInner {
+    Pooled(Box<AsyncMutex<Option<PooledConn>>>),
+    Actor(Option<mpsc::UnboundedSender<ReadTxCmd>>),
+}
+
+/// Interactive `BEGIN DEFERRED` read transaction handle providing a consistent snapshot across
+/// multiple queries.
+///
+/// For file-backed WAL databases, runs on a dedicated connection checked out from the read pool
+/// without blocking the `SqliteActor` write thread. Calling [`Self::finish`] or dropping this
+/// handle rolls back the read transaction and returns the connection to the pool immediately.
+pub struct ReadTxHandle {
+    inner: ReadTxInner,
+}
+
+impl ReadTxHandle {
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<Vec<RowMap>, ClientError> {
+        match &self.inner {
+            ReadTxInner::Pooled(mutex) => {
+                let mut guard = mutex.lock().await;
+                let pooled = guard.take().ok_or(ClientError::Closed)?;
+                let sql_owned = sql.to_string();
+                let params_owned = params.to_vec();
+                let (pooled, res) = tokio::task::spawn_blocking(move || {
+                    let res = query_rows_on_conn(pooled.conn(), &sql_owned, &params_owned)
+                        .map_err(ClientError::from);
+                    (pooled, res)
+                })
+                .await
+                .map_err(|err| ClientError::Transport(format!("read tx task failed: {err}")))?;
+                *guard = Some(pooled);
+                res
+            }
+            ReadTxInner::Actor(tx_opt) => {
+                let tx = tx_opt.as_ref().ok_or(ClientError::Closed)?;
+                let (reply, rx) = oneshot::channel();
+                tx.send(ReadTxCmd::Query {
+                    sql: sql.to_string(),
+                    params: params.to_vec(),
+                    reply,
+                })
+                .map_err(|_| ClientError::Closed)?;
+                rx.await.map_err(|_| ClientError::Closed)?
+            }
+        }
+    }
+
+    pub async fn query_raw(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<RawQueryResult, ClientError> {
+        match &self.inner {
+            ReadTxInner::Pooled(mutex) => {
+                let mut guard = mutex.lock().await;
+                let pooled = guard.take().ok_or(ClientError::Closed)?;
+                let sql_owned = sql.to_string();
+                let params_owned = params.to_vec();
+                let (pooled, res) = tokio::task::spawn_blocking(move || {
+                    let res = query_raw_on_conn(pooled.conn(), &sql_owned, &params_owned)
+                        .map_err(ClientError::from);
+                    (pooled, res)
+                })
+                .await
+                .map_err(|err| ClientError::Transport(format!("read tx task failed: {err}")))?;
+                *guard = Some(pooled);
+                res
+            }
+            ReadTxInner::Actor(tx_opt) => {
+                let tx = tx_opt.as_ref().ok_or(ClientError::Closed)?;
+                let (reply, rx) = oneshot::channel();
+                tx.send(ReadTxCmd::QueryRaw {
+                    sql: sql.to_string(),
+                    params: params.to_vec(),
+                    reply,
+                })
+                .map_err(|_| ClientError::Closed)?;
+                rx.await.map_err(|_| ClientError::Closed)?
+            }
+        }
+    }
+
+    pub async fn finish(mut self) -> Result<(), ClientError> {
+        match &mut self.inner {
+            ReadTxInner::Pooled(mutex) => {
+                let mut guard = mutex.lock().await;
+                if let Some(pooled) = guard.take() {
+                    tokio::task::spawn_blocking(move || {
+                        let res = if !pooled.conn().is_autocommit() {
+                            pooled
+                                .conn()
+                                .execute_batch("ROLLBACK")
+                                .map_err(warpsync_sqlite::SqliteError::from)
+                                .map_err(ClientError::from)
+                        } else {
+                            Ok(())
+                        };
+                        drop(pooled);
+                        res
+                    })
+                    .await
+                    .map_err(|err| {
+                        ClientError::Transport(format!("read tx finish failed: {err}"))
+                    })??;
+                }
+                Ok(())
+            }
+            ReadTxInner::Actor(tx_opt) => {
+                if let Some(tx) = tx_opt.take() {
+                    let (reply, rx) = oneshot::channel();
+                    tx.send(ReadTxCmd::Finish { reply })
+                        .map_err(|_| ClientError::Closed)?;
+                    rx.await.map_err(|_| ClientError::Closed)??;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Drop for ReadTxHandle {
+    fn drop(&mut self) {
+        match &mut self.inner {
+            ReadTxInner::Pooled(mutex) => {
+                if let Ok(mut guard) = mutex.try_lock() {
+                    // Dropping PooledConn synchronously rolls back & returns conn to ReadPool.
+                    let _ = guard.take();
+                }
+            }
+            ReadTxInner::Actor(tx_opt) => {
+                tx_opt.take();
+            }
+        }
+    }
+}
+
 enum ActorCmd {
     Query {
         sql: String,
         params: Vec<SqlValue>,
         reply: oneshot::Sender<Result<Vec<RowMap>, ClientError>>,
+    },
+    QueryRowsJson {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<Vec<RowMap>, ClientError>>,
+    },
+    QueryRaw {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<RawQueryResult, ClientError>>,
     },
     SubscribeQuery {
         sql: String,
@@ -355,12 +879,35 @@ enum ActorCmd {
     UnsubscribeTables(TableSubscriptionId),
     ExecuteLocal {
         sql: String,
-        params: Vec<serde_json::Value>,
+        params: Vec<JsonValue>,
         reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
     },
     ExecuteLocalBatch {
         sql: String,
         reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteLocalMany {
+        sql: String,
+        param_rows: Vec<Vec<JsonValue>>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteUnchecked {
+        sql: String,
+        params: Vec<JsonValue>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteUncheckedMany {
+        sql: String,
+        param_rows: Vec<Vec<JsonValue>>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    BeginWriteTx {
+        tx_cmd_rx: mpsc::UnboundedReceiver<TxCmd>,
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+    BeginReadTx {
+        tx_cmd_rx: mpsc::UnboundedReceiver<ReadTxCmd>,
+        reply: oneshot::Sender<Result<(), ClientError>>,
     },
     MutateOptimistic {
         request_id: RequestId,
@@ -434,6 +981,20 @@ impl SqliteActor {
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
                 }
+                ActorCmd::QueryRowsJson { sql, params, reply } => {
+                    let res = self
+                        .reactive
+                        .query_rows_json(&sql, &params)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::QueryRaw { sql, params, reply } => {
+                    let res = self
+                        .reactive
+                        .query_raw(&sql, &params)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
                 ActorCmd::SubscribeQuery {
                     sql,
                     params,
@@ -491,6 +1052,190 @@ impl SqliteActor {
                         .execute_local_batch(&sql)
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
+                }
+                ActorCmd::ExecuteLocalMany {
+                    sql,
+                    param_rows,
+                    reply,
+                } => {
+                    let res = self
+                        .reactive
+                        .execute_local_many(&sql, &param_rows)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ExecuteUnchecked { sql, params, reply } => {
+                    let res = self
+                        .reactive
+                        .execute_unchecked(&sql, &params)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ExecuteUncheckedMany {
+                    sql,
+                    param_rows,
+                    reply,
+                } => {
+                    let res = self
+                        .reactive
+                        .execute_unchecked_many(&sql, &param_rows)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::BeginWriteTx {
+                    mut tx_cmd_rx,
+                    reply,
+                } => {
+                    if let Err(err) = self.reactive.begin_immediate() {
+                        let _ = reply.send(Err(ClientError::from(err)));
+                        continue;
+                    }
+                    if reply.send(Ok(())).is_err() {
+                        let _ = self.reactive.rollback_tx();
+                        continue;
+                    }
+
+                    let mut touched = BTreeSet::new();
+                    let mut finished = false;
+                    while let Some(tx_cmd) = tx_cmd_rx.blocking_recv() {
+                        match tx_cmd {
+                            TxCmd::Query { sql, params, reply } => {
+                                let res = self
+                                    .reactive
+                                    .query_rows_json(&sql, &params)
+                                    .map_err(ClientError::from);
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::QueryRaw { sql, params, reply } => {
+                                let res = self
+                                    .reactive
+                                    .query_raw(&sql, &params)
+                                    .map_err(ClientError::from);
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::ExecuteLocal { sql, params, reply } => {
+                                let res = self
+                                    .reactive
+                                    .execute_local(&sql, &params)
+                                    .map_err(ClientError::from);
+                                if let Ok(ref w) = res {
+                                    touched.extend(w.touched_tables.iter().cloned());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::ExecuteLocalBatch { sql, reply } => {
+                                let res = self
+                                    .reactive
+                                    .execute_local_batch(&sql)
+                                    .map_err(ClientError::from);
+                                if let Ok(ref w) = res {
+                                    touched.extend(w.touched_tables.iter().cloned());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::ExecuteLocalMany {
+                                sql,
+                                param_rows,
+                                reply,
+                            } => {
+                                let res = self
+                                    .reactive
+                                    .execute_local_many(&sql, &param_rows)
+                                    .map_err(ClientError::from);
+                                if let Ok(ref w) = res {
+                                    touched.extend(w.touched_tables.iter().cloned());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::ExecuteUnchecked { sql, params, reply } => {
+                                let res = self
+                                    .reactive
+                                    .execute_unchecked(&sql, &params)
+                                    .map_err(ClientError::from);
+                                if let Ok(ref w) = res {
+                                    touched.extend(w.touched_tables.iter().cloned());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::ExecuteUncheckedMany {
+                                sql,
+                                param_rows,
+                                reply,
+                            } => {
+                                let res = self
+                                    .reactive
+                                    .execute_unchecked_many(&sql, &param_rows)
+                                    .map_err(ClientError::from);
+                                if let Ok(ref w) = res {
+                                    touched.extend(w.touched_tables.iter().cloned());
+                                }
+                                let _ = reply.send(res);
+                            }
+                            TxCmd::Commit { reply } => {
+                                let res = self
+                                    .reactive
+                                    .commit_tx_and_notify(&touched)
+                                    .map_err(ClientError::from);
+                                if res.is_err() {
+                                    let _ = self.reactive.rollback_tx();
+                                }
+                                let _ = reply.send(res);
+                                finished = true;
+                                break;
+                            }
+                            TxCmd::Rollback { reply } => {
+                                let res = self.reactive.rollback_tx().map_err(ClientError::from);
+                                let _ = reply.send(res);
+                                finished = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !finished {
+                        let _ = self.reactive.rollback_tx();
+                    }
+                }
+                ActorCmd::BeginReadTx {
+                    mut tx_cmd_rx,
+                    reply,
+                } => {
+                    if let Err(err) = self.reactive.begin_deferred() {
+                        let _ = reply.send(Err(ClientError::from(err)));
+                        continue;
+                    }
+                    if reply.send(Ok(())).is_err() {
+                        let _ = self.reactive.rollback_tx();
+                        continue;
+                    }
+
+                    let mut finished = false;
+                    while let Some(tx_cmd) = tx_cmd_rx.blocking_recv() {
+                        match tx_cmd {
+                            ReadTxCmd::Query { sql, params, reply } => {
+                                let res = self
+                                    .reactive
+                                    .query_rows_json(&sql, &params)
+                                    .map_err(ClientError::from);
+                                let _ = reply.send(res);
+                            }
+                            ReadTxCmd::QueryRaw { sql, params, reply } => {
+                                let res = self
+                                    .reactive
+                                    .query_raw(&sql, &params)
+                                    .map_err(ClientError::from);
+                                let _ = reply.send(res);
+                            }
+                            ReadTxCmd::Finish { reply } => {
+                                let res = self.reactive.rollback_tx().map_err(ClientError::from);
+                                let _ = reply.send(res);
+                                finished = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !finished {
+                        let _ = self.reactive.rollback_tx();
+                    }
                 }
                 ActorCmd::MutateOptimistic {
                     request_id,
@@ -967,14 +1712,51 @@ fn apply_priorities_and_sort(
     subs.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.slice.cmp(&b.slice)));
 }
 
+struct ActiveSupervisor {
+    stop_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
+struct StopSignal {
+    session_stop: watch::Receiver<bool>,
+    client_shutdown: watch::Receiver<bool>,
+}
+
+impl StopSignal {
+    fn is_stopped(&self) -> bool {
+        *self.session_stop.borrow() || *self.client_shutdown.borrow()
+    }
+
+    async fn wait(&mut self) {
+        if self.is_stopped() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                res = self.session_stop.changed() => {
+                    if res.is_err() || *self.session_stop.borrow() {
+                        return;
+                    }
+                }
+                res = self.client_shutdown.changed() => {
+                    if res.is_err() || *self.client_shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ClientInner {
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
-    control_tx: mpsc::UnboundedSender<SupervisorControl>,
+    read_pool: Option<Arc<ReadPool>>,
+    active_control_tx: StdMutex<Option<mpsc::UnboundedSender<SupervisorControl>>>,
     slice_manager: Arc<StdMutex<SliceManager>>,
     runtime_handle: tokio::runtime::Handle,
     status_tx: watch::Sender<SyncStatus>,
     shutdown_tx: watch::Sender<bool>,
-    supervisor_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    supervisor: AsyncMutex<Option<ActiveSupervisor>>,
     actor_handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
     is_shutdown: AtomicBool,
 }
@@ -983,6 +1765,9 @@ impl Drop for ClientInner {
     fn drop(&mut self) {
         self.is_shutdown.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
+        if let Some(pool) = &self.read_pool {
+            pool.close();
+        }
         self.slice_manager
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -990,34 +1775,36 @@ impl Drop for ClientInner {
     }
 }
 
-/// Async reconnecting WarpSync client backed by a dedicated SQLite actor thread
-/// and an automatic WebSocket supervisor task.
+/// Async reconnecting WarpSync client backed by a dedicated SQLite actor thread,
+/// an optional concurrent WAL read pool for file-backed DBs, and an attachable WebSocket
+/// sync supervisor task.
 #[derive(Clone)]
 pub struct WarpSyncClient {
     inner: Arc<ClientInner>,
 }
 
 impl WarpSyncClient {
-    /// Opens the local SQLite store on a dedicated OS thread and spawns the background
-    /// reconnecting WebSocket supervisor task.
-    pub async fn connect(
-        config: WarpSyncClientConfig,
-        schema: SchemaDef,
-        token_provider: Arc<dyn TokenProvider>,
-    ) -> Result<Self, ClientError> {
+    /// Opens the local SQLite store immediately (offline-first) without starting any network
+    /// connection, applying `config.schema` and creating a WAL read pool for file-backed DBs.
+    ///
+    /// Local queries, local writes, reactive subscriptions, and interactive transactions work
+    /// immediately while offline. Call [`Self::connect_sync`] to attach live WebSocket sync.
+    pub async fn open_local(config: LocalClientConfig) -> Result<Self, ClientError> {
         let (actor_tx, actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
         let (init_tx, init_rx) = oneshot::channel::<Result<usize, ClientError>>();
 
         let db_path = config.db_path.clone();
-        let slice_tables = config.slice_tables.clone();
-        let thread_name = if config.client_id.is_empty() {
-            "warpsync-sqlite".to_string()
+        let db_path_for_pool = config.db_path;
+        let schema = config.schema;
+        let slice_tables: Option<BTreeMap<String, Vec<String>>> = if config.slice_tables.is_empty() {
+            None
         } else {
-            format!("warpsync-sqlite-{}", config.client_id)
+            Some(config.slice_tables.into_iter().collect())
         };
+        let read_pool_size = config.read_pool_size;
 
         let actor_join = std::thread::Builder::new()
-            .name(thread_name)
+            .name("warpsync-sqlite".to_string())
             .spawn(move || {
                 let store_res = match (db_path, slice_tables) {
                     (Some(path), Some(st)) => {
@@ -1069,8 +1856,38 @@ impl WarpSyncClient {
             }
         };
 
+        let read_pool = if let Some(path) = db_path_for_pool {
+            if read_pool_size > 0 {
+                let pool_res = tokio::task::spawn_blocking(move || {
+                    ReadPool::open(&path, read_pool_size)
+                })
+                .await
+                .map_err(|err| {
+                    ClientError::Transport(format!("failed to open sqlite read pool: {err}"))
+                })?;
+                match pool_res {
+                    Ok(pool) => Some(Arc::new(pool)),
+                    Err(err) => {
+                        let (reply, rx) = oneshot::channel();
+                        if actor_tx.send(ActorCmd::Shutdown { reply }).is_ok() {
+                            let _ = rx.await;
+                        }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = actor_join.join();
+                        })
+                        .await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let initial_status = SyncStatus {
-            state: ConnectionState::Connecting,
+            state: ConnectionState::Disconnected,
             connected: false,
             active_slices: Vec::new(),
             synced_slices: Vec::new(),
@@ -1080,48 +1897,251 @@ impl WarpSyncClient {
         };
 
         let (status_tx, _status_rx) = watch::channel(initial_status);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
         let runtime_handle = tokio::runtime::Handle::current();
-
-        let supervisor_ctx = SupervisorContext {
-            config,
-            token_provider,
-            actor_tx: actor_tx.clone(),
-            slice_manager: Arc::clone(&slice_manager),
-            status_tx: status_tx.clone(),
-            shutdown_rx,
-            control_rx,
-        };
-
-        let supervisor_handle = tokio::spawn(run_supervisor(supervisor_ctx));
 
         Ok(Self {
             inner: Arc::new(ClientInner {
                 actor_tx,
-                control_tx,
+                read_pool,
+                active_control_tx: StdMutex::new(None),
                 slice_manager,
                 runtime_handle,
                 status_tx,
                 shutdown_tx,
-                supervisor_handle: AsyncMutex::new(Some(supervisor_handle)),
+                supervisor: AsyncMutex::new(None),
                 actor_handle: StdMutex::new(Some(actor_join)),
                 is_shutdown: AtomicBool::new(false),
             }),
         })
     }
 
+    /// Attaches (or replaces) the background WebSocket sync supervisor against the existing
+    /// local SQLite actor and read pool.
+    ///
+    /// If a sync supervisor is already running, it is stopped cleanly first without touching the
+    /// SQLite actor, read pool, or active reactive subscriptions.
+    pub async fn connect_sync(&self, config: SyncSessionConfig) -> Result<(), ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+
+        let mut sup_guard = self.inner.supervisor.lock().await;
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+
+        if let Some(prev) = sup_guard.take() {
+            *self
+                .inner
+                .active_control_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = prev.stop_tx.send(true);
+            let _ = prev.handle.await;
+        }
+
+        if !config.initial_slices.is_empty() {
+            let mut mgr = self
+                .inner
+                .slice_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for s in &config.initial_slices {
+                mgr.pending_evictions.remove(s);
+                mgr.rejected_slices.remove(s);
+            }
+            mgr.pinned_slices = Some(config.initial_slices.clone());
+        }
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        *self
+            .inner
+            .active_control_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(control_tx);
+
+        update_status(&self.inner.status_tx, |s| {
+            s.state = ConnectionState::Connecting;
+            s.connected = false;
+            s.synced_slices.clear();
+            s.reconnect_attempts = 0;
+            s.last_error = None;
+        });
+
+        let supervisor_ctx = SupervisorContext {
+            config,
+            actor_tx: self.inner.actor_tx.clone(),
+            slice_manager: Arc::clone(&self.inner.slice_manager),
+            status_tx: self.inner.status_tx.clone(),
+            stop: StopSignal {
+                session_stop: stop_rx,
+                client_shutdown: self.inner.shutdown_tx.subscribe(),
+            },
+            control_rx,
+        };
+
+        let handle = tokio::spawn(run_supervisor(supervisor_ctx));
+        *sup_guard = Some(ActiveSupervisor { stop_tx, handle });
+        Ok(())
+    }
+
+    /// Cleanly stops ONLY the WebSocket sync supervisor task and resets status to
+    /// [`ConnectionState::Disconnected`], keeping the local SQLite actor, read pool, reactive
+    /// subscriptions, and local reads/writes alive.
+    pub async fn disconnect_sync(&self) -> Result<(), ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+
+        let mut sup_guard = self.inner.supervisor.lock().await;
+        *self
+            .inner
+            .active_control_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+
+        if let Some(active) = sup_guard.take() {
+            let _ = active.stop_tx.send(true);
+            let _ = active.handle.await;
+        }
+
+        update_status(&self.inner.status_tx, |s| {
+            s.state = ConnectionState::Disconnected;
+            s.connected = false;
+            s.active_slices.clear();
+            s.synced_slices.clear();
+            s.reconnect_attempts = 0;
+            s.last_error = None;
+        });
+
+        Ok(())
+    }
+
+    /// Opens the local SQLite store on a dedicated OS thread and spawns the background
+    /// reconnecting WebSocket supervisor task.
+    pub async fn connect(
+        config: WarpSyncClientConfig,
+        schema: SchemaDef,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Result<Self, ClientError> {
+        let slice_tables: HashMap<String, Vec<String>> = config
+            .slice_tables
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let client = Self::open_local(LocalClientConfig {
+            db_path: config.db_path,
+            schema,
+            slice_tables,
+            read_pool_size: DEFAULT_READ_POOL_SIZE,
+        })
+        .await?;
+
+        let sync_config = SyncSessionConfig {
+            ws_url: config.ws_url,
+            client_id: config.client_id,
+            token_provider,
+            initial_slices: Vec::new(),
+            initial_backoff: config.initial_backoff,
+            max_backoff: config.max_backoff,
+            refresh_before_expiry: config.refresh_before_expiry,
+            ping_interval: config.ping_interval,
+            pong_timeout: config.pong_timeout,
+            connect_timeout: config.connect_timeout,
+        };
+        client.connect_sync(sync_config).await?;
+        Ok(client)
+    }
+
     /// Executes a typed SQL query against the local SQLite database.
+    ///
+    /// For file-backed databases, executes concurrently on the WAL read pool without blocking the
+    /// SQLite write actor thread. For `:memory:` databases, routes through the SQLite actor.
     pub async fn query(
         &self,
         sql: impl Into<String>,
         params: Vec<SqlValue>,
     ) -> Result<Vec<RowMap>, ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        let sql = sql.into();
+        if let Some(pool) = &self.inner.read_pool {
+            let pooled = pool.checkout().await?;
+            return tokio::task::spawn_blocking(move || {
+                query_rows_sql_on_conn(pooled.conn(), &sql, &params).map_err(ClientError::from)
+            })
+            .await
+            .map_err(|err| ClientError::Transport(format!("read pool task failed: {err}")))?;
+        }
         let (reply, rx) = oneshot::channel();
-        self.send_actor(ActorCmd::Query {
-            sql: sql.into(),
-            params,
+        self.send_actor(ActorCmd::Query { sql, params, reply })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Executes a typed SQL query using JSON bind parameters and returns each row as a `RowMap`.
+    ///
+    /// For file-backed databases, executes concurrently on the WAL read pool without blocking the
+    /// SQLite write actor thread. For `:memory:` databases, routes through the SQLite actor.
+    pub async fn query_rows(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<Vec<RowMap>, ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        if let Some(pool) = &self.inner.read_pool {
+            let pooled = pool.checkout().await?;
+            let sql_owned = sql.to_string();
+            let params_owned = params.to_vec();
+            return tokio::task::spawn_blocking(move || {
+                query_rows_on_conn(pooled.conn(), &sql_owned, &params_owned)
+                    .map_err(ClientError::from)
+            })
+            .await
+            .map_err(|err| ClientError::Transport(format!("read pool task failed: {err}")))?;
+        }
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::QueryRowsJson {
+            sql: sql.to_string(),
+            params: params.to_vec(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Executes a typed SQL query using JSON bind parameters and returns column names + positional
+    /// JSON rows.
+    ///
+    /// For file-backed databases, executes concurrently on the WAL read pool without blocking the
+    /// SQLite write actor thread. For `:memory:` databases, routes through the SQLite actor.
+    pub async fn query_raw(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<RawQueryResult, ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        if let Some(pool) = &self.inner.read_pool {
+            let pooled = pool.checkout().await?;
+            let sql_owned = sql.to_string();
+            let params_owned = params.to_vec();
+            return tokio::task::spawn_blocking(move || {
+                query_raw_on_conn(pooled.conn(), &sql_owned, &params_owned)
+                    .map_err(ClientError::from)
+            })
+            .await
+            .map_err(|err| ClientError::Transport(format!("read pool task failed: {err}")))?;
+        }
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::QueryRaw {
+            sql: sql.to_string(),
+            params: params.to_vec(),
             reply,
         })?;
         rx.await.map_err(|_| ClientError::Closed)?
@@ -1202,6 +2222,104 @@ impl WarpSyncClient {
             reply,
         })?;
         rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `param_rows` atomically on the
+    /// dedicated SQLite actor thread with authorizer protection.
+    pub async fn execute_local_many(
+        &self,
+        sql: &str,
+        param_rows: Vec<Vec<JsonValue>>,
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ExecuteLocalMany {
+            sql: sql.to_string(),
+            param_rows,
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Executes a SQL statement without synced-table write denial (explicit test/migration escape
+    /// hatch), still notifying reactive queries and table listeners.
+    pub async fn execute_unchecked(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ExecuteUnchecked {
+            sql: sql.to_string(),
+            params: params.to_vec(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Executes a parameterized SQL statement once per row in `param_rows` without synced-table
+    /// write denial (explicit test/migration escape hatch), still notifying reactive queries and
+    /// table listeners.
+    pub async fn execute_unchecked_many(
+        &self,
+        sql: &str,
+        param_rows: Vec<Vec<JsonValue>>,
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ExecuteUncheckedMany {
+            sql: sql.to_string(),
+            param_rows,
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+    ///
+    /// Dropping the returned [`WriteTxHandle`] without calling [`WriteTxHandle::commit`]
+    /// automatically rolls back the transaction cleanly.
+    pub async fn begin_write_tx(&self) -> Result<WriteTxHandle, ClientError> {
+        let (tx_cmd_tx, tx_cmd_rx) = mpsc::unbounded_channel();
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::BeginWriteTx { tx_cmd_rx, reply })?;
+        rx.await.map_err(|_| ClientError::Closed)??;
+        Ok(WriteTxHandle {
+            tx: Some(tx_cmd_tx),
+        })
+    }
+
+    /// Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+    /// across multiple queries.
+    ///
+    /// For file-backed databases, checks out a read-only WAL connection from the read pool so it
+    /// runs concurrently without blocking the SQLite write actor. For `:memory:` databases, runs
+    /// on the SQLite actor.
+    pub async fn begin_read_tx(&self) -> Result<ReadTxHandle, ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        if let Some(pool) = &self.inner.read_pool {
+            let pooled = pool.checkout().await?;
+            let pooled = tokio::task::spawn_blocking(move || -> Result<PooledConn, ClientError> {
+                pooled
+                    .conn()
+                    .execute_batch("BEGIN DEFERRED")
+                    .map_err(warpsync_sqlite::SqliteError::from)?;
+                Ok(pooled)
+            })
+            .await
+            .map_err(|err| ClientError::Transport(format!("read tx begin failed: {err}")))??;
+            return Ok(ReadTxHandle {
+                inner: ReadTxInner::Pooled(Box::new(AsyncMutex::new(Some(pooled)))),
+            });
+        }
+
+        let (tx_cmd_tx, tx_cmd_rx) = mpsc::unbounded_channel();
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::BeginReadTx { tx_cmd_rx, reply })?;
+        rx.await.map_err(|_| ClientError::Closed)??;
+        Ok(ReadTxHandle {
+            inner: ReadTxInner::Actor(Some(tx_cmd_tx)),
+        })
     }
 
     /// Enqueues a Zero-style optimistic mutation locally in SQLite and updates reactive queries immediately.
@@ -1561,7 +2679,8 @@ impl WarpSyncClient {
         }
     }
 
-    /// Gracefully closes the WebSocket connection, stops the supervisor task, and joins the SQLite actor thread.
+    /// Gracefully closes the WebSocket connection, stops the supervisor task, clears the read
+    /// pool, and joins the SQLite actor thread.
     pub async fn shutdown(&self) -> Result<(), ClientError> {
         self.inner.is_shutdown.store(true, Ordering::Release);
         let _ = self.inner.shutdown_tx.send(true);
@@ -1571,8 +2690,20 @@ impl WarpSyncClient {
             .unwrap_or_else(|p| p.into_inner())
             .abort_all_timers();
 
-        if let Some(handle) = self.inner.supervisor_handle.lock().await.take() {
-            let _ = handle.await;
+        {
+            *self
+                .inner
+                .active_control_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            if let Some(active) = self.inner.supervisor.lock().await.take() {
+                let _ = active.stop_tx.send(true);
+                let _ = active.handle.await;
+            }
+        }
+
+        if let Some(pool) = &self.inner.read_pool {
+            pool.close();
         }
 
         let (reply, rx) = oneshot::channel();
@@ -1621,13 +2752,20 @@ async fn notify_supervisor_and_wait_inner(
     if inner.is_shutdown.load(Ordering::Acquire) {
         return Err(ClientError::Closed);
     }
+    let maybe_ctrl_tx = inner
+        .active_control_tx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(ctrl_tx) = maybe_ctrl_tx else {
+        return Ok(());
+    };
     let was_connected = inner.status_tx.borrow().connected;
     if was_connected {
         let (ack_tx, ack_rx) = oneshot::channel();
-        inner
-            .control_tx
-            .send(make_msg(Some(ack_tx)))
-            .map_err(|_| ClientError::Closed)?;
+        if ctrl_tx.send(make_msg(Some(ack_tx))).is_err() {
+            return Ok(());
+        }
         let mut status_rx = inner.status_tx.subscribe();
         let mut shutdown_rx = inner.shutdown_tx.subscribe();
         tokio::select! {
@@ -1636,10 +2774,7 @@ async fn notify_supervisor_and_wait_inner(
             _ = shutdown_rx.wait_for(|&shut| shut) => {}
         }
     } else {
-        inner
-            .control_tx
-            .send(make_msg(None))
-            .map_err(|_| ClientError::Closed)?;
+        let _ = ctrl_tx.send(make_msg(None));
     }
     Ok(())
 }
@@ -1742,7 +2877,21 @@ fn release_slice_handle_locked(
                     }
                 };
                 if should_notify {
-                    let _ = inner.control_tx.send(SupervisorControl::SlicesChanged(None));
+                    let maybe_ctrl_tx = inner
+                        .active_control_tx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(ctrl_tx) = maybe_ctrl_tx {
+                        let _ = ctrl_tx.send(SupervisorControl::SlicesChanged(None));
+                    } else {
+                        let _ = flush_offline_evictions(
+                            &inner.actor_tx,
+                            &inner.slice_manager,
+                            &inner.status_tx,
+                        )
+                        .await;
+                    }
                 }
             });
 
@@ -1761,7 +2910,14 @@ fn release_slice_handle_locked(
 
 fn release_slice_handle_sync(inner: &Arc<ClientInner>, slice: &SliceId, handle_id: u64) {
     if release_slice_handle_locked(inner, slice, handle_id, false) {
-        let _ = inner.control_tx.send(SupervisorControl::SlicesChanged(None));
+        if let Some(ctrl_tx) = inner
+            .active_control_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            let _ = ctrl_tx.send(SupervisorControl::SlicesChanged(None));
+        }
     }
 }
 
@@ -1801,12 +2957,11 @@ async fn release_slice_handle_async(
 }
 
 struct SupervisorContext {
-    config: WarpSyncClientConfig,
-    token_provider: Arc<dyn TokenProvider>,
+    config: SyncSessionConfig,
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     slice_manager: Arc<StdMutex<SliceManager>>,
     status_tx: watch::Sender<SyncStatus>,
-    shutdown_rx: watch::Receiver<bool>,
+    stop: StopSignal,
     control_rx: mpsc::UnboundedReceiver<SupervisorControl>,
 }
 
@@ -1820,7 +2975,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
     let mut reconnect_attempts: u32 = 0;
 
     loop {
-        if *ctx.shutdown_rx.borrow() {
+        if ctx.stop.is_stopped() {
             break;
         }
 
@@ -1885,7 +3040,7 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
 
                 if sleep_with_shutdown(
                     delay,
-                    &mut ctx.shutdown_rx,
+                    &mut ctx.stop,
                     &mut ctx.control_rx,
                     &ctx.actor_tx,
                     &ctx.slice_manager,
@@ -1918,8 +3073,8 @@ async fn run_session(
     // 1. Fetch fresh token from TokenProvider.
     let session = tokio::select! {
         biased;
-        _ = wait_shutdown(&mut ctx.shutdown_rx) => return SessionOutcome::Shutdown,
-        res = ctx.token_provider.fetch_token() => match res {
+        _ = ctx.stop.wait() => return SessionOutcome::Shutdown,
+        res = ctx.config.token_provider.fetch_token() => match res {
             Ok(session) => session,
             Err(err) => return SessionOutcome::Reconnect(err),
         }
@@ -1944,7 +3099,7 @@ async fn run_session(
     let connect_fut = tokio_tungstenite::connect_async(&ws_url);
     let ws_stream = tokio::select! {
         biased;
-        _ = wait_shutdown(&mut ctx.shutdown_rx) => return SessionOutcome::Shutdown,
+        _ = ctx.stop.wait() => return SessionOutcome::Shutdown,
         res = tokio::time::timeout(ctx.config.connect_timeout, connect_fut) => match res {
             Ok(Ok((stream, _resp))) => stream,
             Ok(Err(err)) => return SessionOutcome::Reconnect(ClientError::Transport(err.to_string())),
@@ -1967,7 +3122,7 @@ async fn run_session(
     // 4. Wait for ServerFrame::Ready.
     let (slices_granted, expires_at_ms) = tokio::select! {
         biased;
-        _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+        _ = ctx.stop.wait() => {
             close_ws_cleanly(&mut ws_tx).await;
             return SessionOutcome::Shutdown;
         }
@@ -2084,7 +3239,7 @@ async fn run_session(
     loop {
         tokio::select! {
             biased;
-            _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+            _ = ctx.stop.wait() => {
                 close_ws_cleanly(&mut ws_tx).await;
                 return SessionOutcome::Shutdown;
             }
@@ -2819,7 +3974,7 @@ async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 
 async fn sleep_with_shutdown(
     delay: Duration,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    stop: &mut StopSignal,
     control_rx: &mut mpsc::UnboundedReceiver<SupervisorControl>,
     actor_tx: &mpsc::UnboundedSender<ActorCmd>,
     slice_manager: &StdMutex<SliceManager>,
@@ -2828,15 +3983,13 @@ async fn sleep_with_shutdown(
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     loop {
-        if *shutdown_rx.borrow() {
+        if stop.is_stopped() {
             return true;
         }
         tokio::select! {
             biased;
-            res = shutdown_rx.changed() => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    return true;
-                }
+            _ = stop.wait() => {
+                return true;
             }
             _ = &mut sleep => return false,
             maybe_ctrl = control_rx.recv() => {

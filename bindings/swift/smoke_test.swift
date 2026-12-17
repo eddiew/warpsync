@@ -116,6 +116,55 @@ final class SmokeTableObserver: TableChangeObserver {
     }
 }
 
+final class SmokeStatusObserver: StatusObserver {
+    private var events: [[String: Any]] = []
+    private let condition = NSCondition()
+
+    func onStatusChanged(statusJson: String) {
+        condition.lock()
+        if let data = statusJson.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            events.append(parsed)
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func mark() -> Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return events.count
+    }
+
+    func waitFor(
+        since startIndex: Int,
+        timeoutSecs: TimeInterval = 10.0,
+        label: String,
+        predicate: ([String: Any]) -> Bool
+    ) throws -> [String: Any] {
+        let deadline = Date().addingTimeInterval(timeoutSecs)
+        condition.lock()
+        defer { condition.unlock() }
+
+        while true {
+            if startIndex < events.count {
+                for i in startIndex..<events.count {
+                    if predicate(events[i]) {
+                        return events[i]
+                    }
+                }
+            }
+            if Date() >= deadline {
+                let latest = events.last.map { "\($0)" } ?? "<none>"
+                throw SmokeFailure.message(
+                    "Timed out waiting for status observer (\(label)); total events=\(events.count), latest=\(latest)"
+                )
+            }
+            condition.wait(until: deadline)
+        }
+    }
+}
+
 func parseJsonArray(_ raw: String) throws -> [[String: Any]] {
     guard let data = raw.data(using: .utf8),
           let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -211,7 +260,10 @@ func run() throws {
             paramsJson: #"["ws1", true]"#
         )
     )
-    try assertTrue(doneRows.count == 1 && (doneRows[0]["id"] as? String) == "t2", "expected t2 done row")
+    try assertTrue(
+        doneRows.count == 1 && (doneRows[0]["id"] as? String) == "t2" && (doneRows[0]["done"] as? Int) == 1,
+        "expected t2 done=1 row, got \(doneRows)"
+    )
 
     // Idempotent applySchemaJson + updateToken sanity checks.
     let diff = try parseJsonObject(try client.applySchemaJson(schemaJson: schemaJson))
@@ -478,6 +530,210 @@ func run() throws {
     try assertTrue(!client.unsubscribeQuery(subscriptionId: subId), "expected second unsubscribeQuery to return false")
 
     try client.shutdown()
+
+    // 10. Stage 2B: Offline-first openLocal -> direct/raw/batch/unchecked SQL -> interactive
+    //     MobileWriteTx (commit, rollback, drop-rollback) & MobileReadTx (snapshot isolation) ->
+    //     subscribeStatus -> connectSync -> disconnectSync.
+    let offlineDbPath = dbPath + ".stage2b.sqlite"
+    let offlineClient = try WarpSyncMobileClient.openLocal(
+        options: MobileLocalOptions(
+            dbPath: offlineDbPath,
+            schemaJson: schemaJson,
+            sliceTables: ["workspace": ["tasks"]],
+            readPoolSize: 2
+        )
+    )
+    defer {
+        _ = try? offlineClient.shutdown()
+    }
+
+    let offlineInitStatus = try parseJsonObject(try offlineClient.statusJson())
+    try assertTrue(
+        (offlineInitStatus["state"] as? String) == "Disconnected" &&
+        (offlineInitStatus["connected"] as? Bool) == false,
+        "expected Disconnected initial status for openLocal, got \(offlineInitStatus)"
+    )
+
+    let statusObserver = SmokeStatusObserver()
+    let statusSub = try offlineClient.subscribeStatus(observer: statusObserver)
+    _ = try statusObserver.waitFor(since: 0, label: "initial Disconnected status") { st in
+        (st["state"] as? String) == "Disconnected"
+    }
+
+    // Batch local writes & raw/SQL queries over the WAL read pool while offline.
+    _ = try offlineClient.executeLocalBatch(
+        sql: "CREATE TABLE stage2b_kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL);"
+    )
+    let manyRes = try offlineClient.executeLocalMany(
+        sql: "INSERT INTO stage2b_kv (k, v) VALUES (?1, ?2)",
+        paramRowsJson: #"[["a", 1], ["b", 2]]"#
+    )
+    try assertTrue(manyRes.rowsAffected == 2, "expected executeLocalMany rowsAffected=2, got \(manyRes.rowsAffected)")
+
+    let sqlRows = try parseJsonArray(
+        try offlineClient.querySqlJson(
+            sql: "SELECT k, v FROM stage2b_kv WHERE v >= ?1 ORDER BY k ASC",
+            paramsJson: "[2]"
+        )
+    )
+    try assertTrue(sqlRows.count == 1 && (sqlRows[0]["k"] as? String) == "b", "unexpected querySqlJson rows: \(sqlRows)")
+
+    let rawKv = try parseJsonObject(
+        try offlineClient.queryRawJson(
+            sql: "SELECT k, v FROM stage2b_kv ORDER BY k ASC",
+            paramsJson: "[]"
+        )
+    )
+    try assertTrue((rawKv["column_names"] as? [String]) == ["k", "v"], "unexpected raw column_names: \(rawKv)")
+    try assertTrue((rawKv["rows"] as? [[Any]])?.count == 2, "expected 2 raw kv rows, got \(rawKv)")
+
+    // Unchecked writes (single & many) against synced table.
+    let unchk1 = try offlineClient.executeUnchecked(
+        sql: "INSERT INTO tasks (id, workspace_id, title, done, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
+        paramsJson: #"["local-u1", "ws-local", "Unchecked local", 0, 7]"#
+    )
+    try assertTrue(unchk1.rowsAffected == 1, "expected executeUnchecked rowsAffected=1")
+    let unchkMany = try offlineClient.executeUncheckedMany(
+        sql: "INSERT INTO tasks (id, workspace_id, title, done, priority) VALUES (?1, ?2, ?3, ?4, ?5)",
+        paramRowsJson: #"[["local-u2", "ws-local", "Unchecked local 2", 1, 8]]"#
+    )
+    try assertTrue(unchkMany.rowsAffected == 1, "expected executeUncheckedMany rowsAffected=1")
+    _ = try offlineClient.executeUnchecked(
+        sql: "DELETE FROM tasks WHERE workspace_id = ?1",
+        paramsJson: #"["ws-local"]"#
+    )
+
+    // Interactive MobileWriteTx: commit path.
+    let wtxCommit = try offlineClient.beginWriteTx()
+    _ = try wtxCommit.executeLocal(
+        sql: "INSERT INTO stage2b_kv (k, v) VALUES (?1, ?2)",
+        paramsJson: #"["c", 3]"#
+    )
+    let inTxRaw = try parseJsonObject(
+        try wtxCommit.queryRawJson(
+            sql: "SELECT COUNT(*) AS cnt FROM stage2b_kv",
+            paramsJson: "[]"
+        )
+    )
+    try assertTrue(
+        ((inTxRaw["rows"] as? [[Any]])?.first?.first as? Int) == 3,
+        "expected 3 rows inside uncommitted write tx, got \(inTxRaw)"
+    )
+    try wtxCommit.commit()
+
+    // Interactive MobileWriteTx: explicit rollback path.
+    let wtxRollback = try offlineClient.beginWriteTx()
+    _ = try wtxRollback.executeLocal(
+        sql: "INSERT INTO stage2b_kv (k, v) VALUES (?1, ?2)",
+        paramsJson: #"["rb", 99]"#
+    )
+    try wtxRollback.rollback()
+
+    // Interactive MobileWriteTx: drop without commit guarantees rollback.
+    do {
+        let wtxDropped = try offlineClient.beginWriteTx()
+        _ = try wtxDropped.executeLocal(
+            sql: "INSERT INTO stage2b_kv (k, v) VALUES (?1, ?2)",
+            paramsJson: #"["dropped", 100]"#
+        )
+    }
+
+    let kvAfterTx = try parseJsonObject(
+        try offlineClient.queryRawJson(
+            sql: "SELECT COUNT(*) FROM stage2b_kv",
+            paramsJson: ""
+        )
+    )
+    try assertTrue(
+        ((kvAfterTx["rows"] as? [[Any]])?.first?.first as? Int) == 3,
+        "expected 3 kv rows after commit + rollback + drop-rollback, got \(kvAfterTx)"
+    )
+
+    // Interactive MobileReadTx: snapshot isolation across concurrent write + idempotent finish.
+    let readTx = try offlineClient.beginReadTx()
+    let readSnap1 = try parseJsonArray(
+        try readTx.queryJson(sql: "SELECT COUNT(*) AS cnt FROM stage2b_kv", paramsJson: "[]")
+    )
+    try assertTrue((readSnap1.first?["cnt"] as? Int) == 3, "expected snapshot count=3, got \(readSnap1)")
+
+    _ = try offlineClient.executeLocal(
+        sql: "INSERT INTO stage2b_kv (k, v) VALUES (?1, ?2)",
+        paramsJson: #"["d", 4]"#
+    )
+    let readSnap2 = try parseJsonObject(
+        try readTx.queryRawJson(sql: "SELECT COUNT(*) FROM stage2b_kv", paramsJson: "[]")
+    )
+    try assertTrue(
+        ((readSnap2["rows"] as? [[Any]])?.first?.first as? Int) == 3,
+        "expected readTx snapshot isolation to still see 3 rows, got \(readSnap2)"
+    )
+    readTx.finish()
+    readTx.finish()
+
+    // Attach live WebSocket sync via connectSync and verify StatusObserver sees Synced + synced rows arrive.
+    let beforeConnectStatus = statusObserver.mark()
+    try offlineClient.connectSync(
+        options: MobileSyncSessionOptions(
+            wsUrl: wsUrl,
+            clientId: "swift-stage2b-offline-1",
+            token: token,
+            slices: ["workspace:ws1"],
+            initialBackoffMs: 100,
+            maxBackoffMs: 2000,
+            refreshBeforeExpiryMs: 30000,
+            pingIntervalMs: 15000,
+            pongTimeoutMs: 5000,
+            connectTimeoutMs: 5000
+        )
+    )
+    try offlineClient.waitSynced(timeoutMs: 10_000)
+
+    let syncedStatus = try statusObserver.waitFor(since: beforeConnectStatus, label: "connectSync Synced") { st in
+        (st["state"] as? String) == "Synced" && (st["connected"] as? Bool) == true
+    }
+    try assertTrue(
+        (syncedStatus["synced_slices"] as? [String]) == ["workspace:ws1"],
+        "expected workspace:ws1 in StatusObserver synced_slices: \(syncedStatus)"
+    )
+
+    let syncedRawTasks = try parseJsonObject(
+        try offlineClient.queryRawJson(
+            sql: "SELECT id, title FROM tasks WHERE workspace_id = ?1 ORDER BY id ASC",
+            paramsJson: #"["ws1"]"#
+        )
+    )
+    try assertTrue(
+        (syncedRawTasks["column_names"] as? [String]) == ["id", "title"],
+        "unexpected synced raw column_names: \(syncedRawTasks)"
+    )
+    try assertTrue(
+        (syncedRawTasks["rows"] as? [[Any]])?.count == 4,
+        "expected 4 synced ws1 tasks via queryRawJson, got \(syncedRawTasks)"
+    )
+
+    // Detach WebSocket sync via disconnectSync and verify StatusObserver sees Disconnected while local SQL works.
+    let beforeDisconnectStatus = statusObserver.mark()
+    try offlineClient.disconnectSync()
+    _ = try statusObserver.waitFor(since: beforeDisconnectStatus, label: "disconnectSync Disconnected") { st in
+        (st["state"] as? String) == "Disconnected" && (st["connected"] as? Bool) == false
+    }
+
+    _ = try offlineClient.executeLocal(
+        sql: "INSERT INTO stage2b_kv (k, v) VALUES (?1, ?2)",
+        paramsJson: #"["after_disconnect", 5]"#
+    )
+    let kvAfterDisconnect = try parseJsonObject(
+        try offlineClient.queryRawJson(sql: "SELECT COUNT(*) FROM stage2b_kv", paramsJson: "[]")
+    )
+    try assertTrue(
+        ((kvAfterDisconnect["rows"] as? [[Any]])?.first?.first as? Int) == 5,
+        "expected 5 kv rows after disconnectSync local write, got \(kvAfterDisconnect)"
+    )
+
+    statusSub.unsubscribe()
+    statusSub.unsubscribe()
+    try offlineClient.shutdown()
+
     print("SWIFT_SMOKE_PASS")
     fflush(stdout)
 }

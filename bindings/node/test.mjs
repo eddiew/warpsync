@@ -6,8 +6,18 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 
-import { WarpSyncClient, SliceSubscriptionHandle, upsert, patch, del } from './index.mjs';
+import {
+  WarpSyncClient,
+  SliceSubscriptionHandle,
+  WriteTransactionHandle,
+  ReadTransactionHandle,
+  upsert,
+  patch,
+  del,
+} from './index.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -420,8 +430,10 @@ async function main() {
     const allRows = await client.query(selectAllSql);
     const syncRows = client.querySync(selectAllSql);
     const actorRows = await client._native.query(selectAllSql, null);
+    const asyncPoolRows = await client.queryAsync(selectAllSql);
     assert.deepEqual(syncRows, allRows, 'querySync and async query must return identical rows');
     assert.deepEqual(syncRows, actorRows, 'querySync and actor query must return identical rows');
+    assert.deepEqual(syncRows, asyncPoolRows, 'querySync and queryAsync must return identical rows');
 
     assert.equal(allRows.length, 3);
     assert.deepEqual(
@@ -429,25 +441,27 @@ async function main() {
       ['t1', 't2', 't3'],
     );
     for (const row of allRows) {
-      assert.equal(typeof row.done, 'boolean', `expected boolean done on ${row.id}`);
+      assert.equal(typeof row.done, 'number', `expected raw SQLite integer done on ${row.id}`);
       assert.equal(typeof row.priority, 'number', `expected numeric priority on ${row.id}`);
     }
-    assert.equal(allRows[0].done, false);
+    assert.equal(allRows[0].done, 0);
     assert.equal(allRows[0].score, 1.5);
-    assert.deepEqual(allRows[0].meta, { tags: ['core', 'v1'], est: 5 });
+    assert.equal(typeof allRows[0].meta, 'string', 'expected JSON column as raw SQLite TEXT string');
+    assert.deepEqual(JSON.parse(allRows[0].meta), { tags: ['core', 'v1'], est: 5 });
     assert.equal(allRows[0].notes, null);
 
-    assert.equal(allRows[1].done, true);
+    assert.equal(allRows[1].done, 1);
     assert.equal(allRows[1].score, null);
     assert.equal(allRows[1].meta, null);
     assert.equal(allRows[1].notes, 'Shipped fast');
 
-    assert.equal(allRows[2].done, false);
+    assert.equal(allRows[2].done, 0);
     assert.equal(allRows[2].score, 9.25);
-    assert.deepEqual(allRows[2].meta, { tags: ['napi'], nested: { ok: true } });
+    assert.equal(typeof allRows[2].meta, 'string', 'expected JSON column as raw SQLite TEXT string');
+    assert.deepEqual(JSON.parse(allRows[2].meta), { tags: ['napi'], nested: { ok: true } });
     assert.equal(allRows[2].notes, 'Direct WAL');
 
-    // Parameterized query check (boolean / string / integer / real / null params) on both query and querySync.
+    // Parameterized query check (boolean / string / integer / real / null / undefined params) on both query and querySync.
     const doneRows = await client.query(
       'SELECT id, title, done FROM tasks WHERE workspace_id = ?1 AND done = ?2 ORDER BY id ASC',
       ['ws1', true],
@@ -459,11 +473,11 @@ async function main() {
     assert.deepEqual(doneRowsSync, doneRows);
     assert.equal(doneRows.length, 1);
     assert.equal(doneRows[0].id, 't2');
-    assert.equal(doneRows[0].done, true);
+    assert.equal(doneRows[0].done, 1);
 
     const scoreFilteredSync = client.querySync(
       'SELECT id, score, notes FROM tasks WHERE score >= ?1 AND (?2 IS NULL OR notes = ?2) ORDER BY id ASC',
-      [1.5, null],
+      [1.5, undefined],
     );
     assert.deepEqual(
       scoreFilteredSync.map((r) => r.id),
@@ -524,7 +538,8 @@ async function main() {
       initialEmission.map((r) => r.id),
       ['t1', 't3'],
     );
-    assert.equal(typeof initialEmission[0].done, 'boolean');
+    assert.equal(typeof initialEmission[0].done, 'number');
+    assert.equal(initialEmission[0].done, 0);
     console.log('[e2e] Initial reactive query callback fired with 2 open tasks');
 
     // 8. Optimistic mutation updates reactive callback and direct WAL querySync immediately BEFORE Postgres commit.
@@ -548,15 +563,14 @@ async function main() {
       ['t-opt'],
     );
     assert.equal(optSyncRows.length, 1);
-    assert.deepEqual(optSyncRows[0], {
-      id: 't-opt',
-      title: 'Optimistic draft title',
-      done: false,
-      priority: 10,
-      score: 4.5,
-      meta: { optimistic: true, rev: 1 },
-      notes: null,
-    });
+    assert.equal(optSyncRows[0].id, 't-opt');
+    assert.equal(optSyncRows[0].title, 'Optimistic draft title');
+    assert.equal(optSyncRows[0].done, 0);
+    assert.equal(optSyncRows[0].priority, 10);
+    assert.equal(optSyncRows[0].score, 4.5);
+    assert.equal(typeof optSyncRows[0].meta, 'string');
+    assert.deepEqual(JSON.parse(optSyncRows[0].meta), { optimistic: true, rev: 1 });
+    assert.equal(optSyncRows[0].notes, null);
     const optAsyncRows = await client.query(
       'SELECT id, title, done, priority, score, meta, notes FROM tasks WHERE id = ?1',
       ['t-opt'],
@@ -762,14 +776,14 @@ async function main() {
           id: 'pi-1',
           projectId: 'p1',
           itemTitle: 'Alpha roadmap',
-          isArchived: false,
+          isArchived: 0,
           sortOrder: 1,
         },
         {
           id: 'pi-2',
           projectId: 'p1',
           itemTitle: 'Archived milestone',
-          isArchived: true,
+          isArchived: 1,
           sortOrder: 2,
         },
       ]);
@@ -1029,7 +1043,7 @@ async function main() {
         {
           id: 'pi-1',
           itemTitle: 'Alpha roadmap',
-          isArchived: false,
+          isArchived: 0,
           body: 'Supercharged local search note',
         },
       ]);
@@ -1142,6 +1156,386 @@ async function main() {
       console.log('[e2e] Phase 6 subscribeTables verified — PASS');
     } finally {
       await p6Client.shutdown();
+    }
+
+    // =========================================================================
+    // 14. v0.2.0 Single-Engine SQLite N-API Suite:
+    //     - WarpSyncClient.openLocal (offline reads, queryAsync, queryRaw, undefined params)
+    //     - executeLocalMany, executeUnchecked, executeUncheckedMany
+    //     - Diff triggers on synced tables writing to a local diff table
+    //     - beginWriteTx (commit, explicit rollback, drop-rollback) & beginReadTx (snapshot isolation)
+    //     - connectSync -> live sync -> updateToken -> disconnectSync -> offline R/W -> reconnect
+    //     - Concurrent stress test (parallel write tx + parallel reads + live deltas) -> integrity_check === 'ok'
+    // =========================================================================
+    const v02DbPath = path.join(tmpRoot, 'client-v02-single-engine.sqlite');
+    const v02Client = await WarpSyncClient.openLocal({
+      dbPath: v02DbPath,
+      schema: phase6Schema,
+      sliceTables: { project: ['projectItems'] },
+      readPoolSize: 4,
+    });
+
+    try {
+      // 14a. Offline initial status + subscribeStatus push stream
+      const initStatus = v02Client.status();
+      assert.equal(initStatus.state, 'Disconnected');
+      assert.equal(initStatus.connected, false);
+      assert.equal(v02Client._native.hasDirectReader(), true);
+
+      const statusRecorder = new CallbackRecorder();
+      const unsubStatus = v02Client.subscribeStatus(statusRecorder.push);
+      try {
+        await statusRecorder.waitForSince(
+          0,
+          (st) => st.state === 'Disconnected' && st.connected === false,
+          'initial Disconnected status',
+        );
+
+        // 14b. Local schema + diff triggers on synced `projectItems` table + executeLocalMany + undefined param normalization
+        await v02Client.executeLocalBatch(`
+          CREATE TABLE local_kv (
+            k TEXT PRIMARY KEY NOT NULL,
+            v INTEGER NOT NULL,
+            note TEXT
+          );
+          CREATE TABLE _ws_diff_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            op TEXT NOT NULL,
+            row_id TEXT NOT NULL,
+            title TEXT
+          );
+          CREATE TRIGGER trg_project_items_ai AFTER INSERT ON projectItems BEGIN
+            INSERT INTO _ws_diff_log (op, row_id, title) VALUES ('I', NEW.id, NEW.itemTitle);
+          END;
+          CREATE TRIGGER trg_project_items_au AFTER UPDATE ON projectItems BEGIN
+            INSERT INTO _ws_diff_log (op, row_id, title) VALUES ('U', NEW.id, NEW.itemTitle);
+          END;
+          CREATE TRIGGER trg_project_items_ad AFTER DELETE ON projectItems BEGIN
+            INSERT INTO _ws_diff_log (op, row_id, title) VALUES ('D', OLD.id, OLD.itemTitle);
+          END;
+        `);
+
+        const manyRes = await v02Client.executeLocalMany(
+          'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+          [
+            ['k1', 10, 'first'],
+            ['k2', 20, undefined],
+            ['k3', 30, null],
+          ],
+        );
+        assert.equal(manyRes.rowsAffected, 3);
+        assert.ok(manyRes.touchedTables.includes('local_kv'));
+
+        const kvAsync = await v02Client.queryAsync(
+          'SELECT k, v, note FROM local_kv WHERE (?1 IS NULL OR k = ?1) ORDER BY k ASC',
+          [undefined],
+        );
+        assert.deepEqual(kvAsync, [
+          { k: 'k1', v: 10, note: 'first' },
+          { k: 'k2', v: 20, note: null },
+          { k: 'k3', v: 30, note: null },
+        ]);
+
+        const kvRaw = await v02Client.queryRaw(
+          'SELECT k, v, note FROM local_kv ORDER BY k ASC',
+          [],
+        );
+        assert.deepEqual(kvRaw, {
+          columnNames: ['k', 'v', 'note'],
+          rows: [
+            ['k1', 10, 'first'],
+            ['k2', 20, null],
+            ['k3', 30, null],
+          ],
+        });
+
+        // 14c. executeUnchecked & executeUncheckedMany against synced table fire diff triggers & return raw scalars
+        const unchk1 = await v02Client.executeUnchecked(
+          'INSERT INTO projectItems (id, projectId, itemTitle, isArchived, sortOrder) VALUES (?1, ?2, ?3, ?4, ?5)',
+          ['local-pi-1', 'p-local', 'Seeded unchecked 1', false, 1],
+        );
+        assert.equal(unchk1.rowsAffected, 1);
+        const unchkMany = await v02Client.executeUncheckedMany(
+          'INSERT INTO projectItems (id, projectId, itemTitle, isArchived, sortOrder) VALUES (?1, ?2, ?3, ?4, ?5)',
+          [
+            ['local-pi-2', 'p-local', 'Seeded unchecked 2', true, 2],
+            ['local-pi-3', 'p-local', 'Seeded unchecked 3', false, 3],
+          ],
+        );
+        assert.equal(unchkMany.rowsAffected, 2);
+
+        const rawSeeded = await v02Client.queryRaw(
+          'SELECT id, isArchived, sortOrder FROM projectItems ORDER BY id ASC',
+        );
+        assert.deepEqual(rawSeeded, {
+          columnNames: ['id', 'isArchived', 'sortOrder'],
+          rows: [
+            ['local-pi-1', 0, 1],
+            ['local-pi-2', 1, 2],
+            ['local-pi-3', 0, 3],
+          ],
+        });
+
+        // Verify diff trigger fired for all 3 unchecked inserts on synced table.
+        const diffAfterSeed = await v02Client.queryRaw(
+          'SELECT op, row_id FROM _ws_diff_log ORDER BY seq ASC',
+        );
+        assert.deepEqual(diffAfterSeed.rows, [
+          ['I', 'local-pi-1'],
+          ['I', 'local-pi-2'],
+          ['I', 'local-pi-3'],
+        ]);
+
+        // Clean up local seeded rows before connecting live sync.
+        await v02Client.executeUnchecked('DELETE FROM projectItems WHERE projectId = ?1', [
+          'p-local',
+        ]);
+        await v02Client.executeLocal('DELETE FROM _ws_diff_log');
+
+        // 14d. beginWriteTx: commit + explicit rollback + drop-rollback (via GC)
+        const wtxCommit = await v02Client.beginWriteTx();
+        assert.ok(wtxCommit instanceof WriteTransactionHandle);
+        await wtxCommit.executeLocal(
+          'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+          ['tx-1', 100, undefined],
+        );
+        await wtxCommit.executeLocalMany(
+          'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+          [
+            ['tx-2', 200, 'batch'],
+            ['tx-3', 300, null],
+          ],
+        );
+        await wtxCommit.executeLocalBatch(
+          "INSERT INTO local_kv (k, v, note) VALUES ('tx-4', 400, 'from-batch');",
+        );
+        const insideTxRows = await wtxCommit.query(
+          'SELECT k, v FROM local_kv WHERE k LIKE ?1 ORDER BY k ASC',
+          ['tx-%'],
+        );
+        assert.equal(insideTxRows.length, 4);
+        const insideTxRaw = await wtxCommit.queryRaw(
+          'SELECT COUNT(*) AS cnt FROM local_kv',
+        );
+        assert.deepEqual(insideTxRaw.rows, [[7]]);
+        await wtxCommit.commit();
+        await assert.rejects(() => wtxCommit.commit(), /closed/i);
+        await assert.rejects(() => wtxCommit.query('SELECT 1'), /closed/i);
+
+        // Explicit rollback discards all writes cleanly.
+        const wtxRollback = await v02Client.beginWriteTx();
+        await wtxRollback.executeLocal(
+          'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+          ['rb-1', 999, 'rolled-back'],
+        );
+        await wtxRollback.rollback();
+        await assert.rejects(() => wtxRollback.rollback(), /closed/i);
+
+        // Drop without commit/rollback: trigger V8 GC and verify automatic rollback releases actor lock.
+        v8.setFlagsFromString('--expose_gc');
+        const forceGc = vm.runInNewContext('gc');
+        await (async () => {
+          let abandoned = await v02Client.beginWriteTx();
+          await abandoned.executeLocal(
+            'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+            ['drop-rb-1', 777, 'abandoned'],
+          );
+          abandoned = null;
+        })();
+        for (let i = 0; i < 10; i++) {
+          forceGc();
+          await sleep(15);
+        }
+
+        const afterDropCheck = await v02Client.queryRaw(
+          "SELECT COUNT(*) FROM local_kv WHERE k IN ('rb-1', 'drop-rb-1')",
+        );
+        assert.deepEqual(afterDropCheck.rows, [[0]], 'rolled-back and dropped write tx rows must not persist');
+
+        // 14e. beginReadTx: consistent snapshot isolation across concurrent writes + idempotent finish
+        const rtx = await v02Client.beginReadTx();
+        assert.ok(rtx instanceof ReadTransactionHandle);
+        const snap1 = await rtx.query('SELECT COUNT(*) AS cnt FROM local_kv');
+        assert.equal(snap1[0].cnt, 7);
+
+        // Write concurrently on the writer actor while read tx holds its snapshot.
+        await v02Client.executeLocal(
+          'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+          ['after-snap', 800, 'new'],
+        );
+        const snap2 = await rtx.queryRaw('SELECT COUNT(*) FROM local_kv');
+        assert.deepEqual(snap2.rows, [[7]], 'ReadTransactionHandle must keep snapshot isolation');
+        await rtx.finish();
+        await rtx.finish(); // idempotent
+
+        const postFinishCount = await v02Client.queryRaw('SELECT COUNT(*) FROM local_kv');
+        assert.deepEqual(postFinishCount.rows, [[8]]);
+        console.log('[e2e] v0.2.0 openLocal, queryAsync, queryRaw, executeLocalMany, executeUnchecked, diff triggers, WriteTx & ReadTx verified');
+
+        // 14f. connectSync -> live sync -> updateToken -> disconnectSync -> offline R/W -> reconnect
+        const markBeforeConnect = statusRecorder.mark();
+        await v02Client.connectSync({
+          wsUrl: `ws://127.0.0.1:${serverPort}/sync/ws`,
+          clientId: 'node-e2e-v02-single-engine',
+          token: phase6IdentityToken,
+          slices: ['project:p1'],
+          connectTimeoutMs: 5000,
+        });
+        await v02Client.waitSynced(5000);
+        await statusRecorder.waitForSince(
+          markBeforeConnect,
+          (st) => st.state === 'Synced' && st.connected === true,
+          'v02 connectSync Synced',
+        );
+
+        // updateToken works cleanly after connectSync.
+        await v02Client.updateToken(phase6IdentityToken, ['project:p1']);
+
+        const syncedP1 = await v02Client.queryAsync(
+          'SELECT id, itemTitle, isArchived FROM projectItems WHERE projectId = ?1 ORDER BY id ASC',
+          ['p1'],
+        );
+        assert.ok(syncedP1.length >= 3, `expected >=3 p1 rows after connectSync, got ${syncedP1.length}`);
+        assert.equal(syncedP1.find((r) => r.id === 'pi-2')?.isArchived, 1);
+
+        // Diff trigger fired for snapshot inserts onto synced `projectItems` table!
+        const diffFromSync = await v02Client.queryRaw(
+          'SELECT COUNT(*) FROM _ws_diff_log WHERE op = ?1',
+          ['I'],
+        );
+        assert.ok(diffFromSync.rows[0][0] >= 3, 'diff trigger must capture sync snapshot inserts');
+
+        // disconnectSync stops WebSocket while keeping local SQLite alive.
+        const markBeforeDisconnect = statusRecorder.mark();
+        await v02Client.disconnectSync();
+        await statusRecorder.waitForSince(
+          markBeforeDisconnect,
+          (st) => st.state === 'Disconnected' && st.connected === false,
+          'v02 disconnectSync Disconnected',
+        );
+
+        // Offline local writes & reads still work cleanly after disconnectSync.
+        await v02Client.executeLocal(
+          'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+          ['offline-after-disc', 900, 'works'],
+        );
+        const offlineRead = await v02Client.queryRaw(
+          'SELECT v FROM local_kv WHERE k = ?1',
+          ['offline-after-disc'],
+        );
+        assert.deepEqual(offlineRead.rows, [[900]]);
+
+        // Reconnect via connectSync and verify live delta delivery + concurrent stress test!
+        const markBeforeReconnect = statusRecorder.mark();
+        await v02Client.connectSync({
+          wsUrl: `ws://127.0.0.1:${serverPort}/sync/ws`,
+          clientId: 'node-e2e-v02-single-engine',
+          token: phase6IdentityToken,
+          slices: ['project:p1'],
+          connectTimeoutMs: 5000,
+        });
+        await v02Client.waitSynced(5000);
+        await statusRecorder.waitForSince(
+          markBeforeReconnect,
+          (st) => st.state === 'Synced' && st.connected === true,
+          'v02 reconnect Synced',
+        );
+
+        // 14g. Concurrent stress test: parallel beginWriteTx + parallel queryAsync/queryRaw/beginReadTx + live sync deltas
+        const stressWriteWorkers = Array.from({ length: 4 }, (_, w) =>
+          (async () => {
+            for (let i = 0; i < 15; i++) {
+              const tx = await v02Client.beginWriteTx();
+              await tx.executeLocal(
+                'INSERT INTO local_kv (k, v, note) VALUES (?1, ?2, ?3)',
+                [`stress-w${w}-${i}`, w * 100 + i, `worker-${w}`],
+              );
+              const check = await tx.queryRaw(
+                'SELECT v FROM local_kv WHERE k = ?1',
+                [`stress-w${w}-${i}`],
+              );
+              assert.deepEqual(check.rows, [[w * 100 + i]]);
+              await tx.commit();
+            }
+          })(),
+        );
+
+        const stressReadWorkers = Array.from({ length: 4 }, () =>
+          (async () => {
+            for (let i = 0; i < 20; i++) {
+              const rows = await v02Client.queryAsync(
+                'SELECT id, itemTitle FROM projectItems ORDER BY id ASC',
+              );
+              assert.ok(rows.length >= 3);
+              const rawCount = await v02Client.queryRaw('SELECT COUNT(*) FROM local_kv');
+              assert.ok(rawCount.rows[0][0] >= 9);
+              const r = await v02Client.beginReadTx();
+              const snapA = await r.queryRaw('SELECT COUNT(*) FROM local_kv');
+              const snapB = await r.queryRaw('SELECT COUNT(*) FROM local_kv');
+              assert.deepEqual(snapA.rows, snapB.rows);
+              await r.finish();
+            }
+          })(),
+        );
+
+        const stressLiveDeltas = (async () => {
+          for (let d = 1; d <= 5; d++) {
+            const rowId = `pi-stress-${d}`;
+            runPsql(`
+              BEGIN;
+              INSERT INTO project_items (id, project_id, item_title, is_archived, sort_order)
+              VALUES ('${rowId}', 'p1', 'Stress delta ${d}', false, ${100 + d});
+              INSERT INTO sync_outbox (xid, slice, ops, request_id)
+              VALUES (
+                pg_current_xact_id()::text::bigint,
+                'project:p1',
+                '[{"op":"upsert","table":"projectItems","id":"${rowId}","row":{"id":"${rowId}","project_id":"p1","item_title":"Stress delta ${d}","is_archived":false,"sort_order":${100 + d}}}]'::jsonb,
+                'req-stress-${d}'
+              );
+              COMMIT;
+            `);
+            const res = await fetch(`http://127.0.0.1:${serverPort}/internal/wakeup`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${internalSecret}` },
+            });
+            assert.equal(res.status, 200);
+            await sleep(20);
+          }
+        })();
+
+        await Promise.all([...stressWriteWorkers, ...stressReadWorkers, stressLiveDeltas]);
+
+        // Wait until all 5 stress deltas have arrived locally.
+        const stressDeadline = Date.now() + 5000;
+        let stressSyncedCount = 0;
+        while (Date.now() < stressDeadline) {
+          const res = await v02Client.queryRaw(
+            "SELECT COUNT(*) FROM projectItems WHERE id LIKE 'pi-stress-%'",
+          );
+          stressSyncedCount = res.rows[0][0];
+          if (stressSyncedCount === 5) break;
+          await sleep(25);
+        }
+        assert.equal(stressSyncedCount, 5, 'all 5 live stress deltas must arrive');
+
+        const totalStressKv = await v02Client.queryRaw(
+          "SELECT COUNT(*) FROM local_kv WHERE k LIKE 'stress-%'",
+        );
+        assert.equal(totalStressKv.rows[0][0], 60, 'all 4x15 concurrent WriteTx commits must persist');
+
+        // PRAGMA integrity_check MUST strictly equal 'ok'!
+        const integrity = await v02Client.queryRaw('PRAGMA integrity_check');
+        assert.deepEqual(
+          integrity.rows,
+          [['ok']],
+          `PRAGMA integrity_check failed: ${JSON.stringify(integrity)}`,
+        );
+        console.log('[e2e] v0.2.0 connectSync/disconnectSync/reconnect & concurrent stress test (PRAGMA integrity_check = ok) — PASS');
+      } finally {
+        unsubStatus();
+      }
+    } finally {
+      await v02Client.shutdown();
     }
   } finally {
     if (unsub) {

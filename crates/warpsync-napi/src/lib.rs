@@ -14,15 +14,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    LocalWriteResult, SliceHandle, SliceOptions, StaticTokenProvider, WarpSyncClient,
-    WarpSyncClientConfig,
+    LocalClientConfig, LocalWriteResult, ReadTxHandle, SliceHandle, SliceOptions,
+    StaticTokenProvider, SyncSessionConfig, WarpSyncClient, WarpSyncClientConfig, WriteTxHandle,
+    DEFAULT_READ_POOL_SIZE,
 };
 use warpsync_protocol::{RequestId, RowMap, RowOp, SliceId};
 use warpsync_sqlite::codec::base64_encode;
 use warpsync_sqlite::{
-    ColumnDef, ColumnType, IndexDef, SchemaDef, SchemaDiffReport, SqlValue, TableDef,
+    ColumnDef, ColumnType, IndexDef, RawQueryResult, SchemaDef, SchemaDiffReport, SqlValue,
+    TableDef,
 };
 
 const READ_CONN_STMT_CACHE_CAPACITY: usize = 256;
@@ -37,6 +40,30 @@ pub struct ConnectOptions {
     pub slices: Vec<String>,
     pub schema: serde_json::Value,
     pub slice_tables: Option<HashMap<String, Vec<String>>>,
+    pub initial_backoff_ms: Option<u32>,
+    pub max_backoff_ms: Option<u32>,
+    pub refresh_before_expiry_ms: Option<u32>,
+    pub ping_interval_ms: Option<u32>,
+    pub pong_timeout_ms: Option<u32>,
+    pub connect_timeout_ms: Option<u32>,
+}
+
+/// Offline-first local SQLite options passed to [`NativeWarpSyncClient::open_local`].
+#[napi(object)]
+pub struct LocalOpenOptions {
+    pub db_path: Option<String>,
+    pub schema: serde_json::Value,
+    pub slice_tables: Option<HashMap<String, Vec<String>>>,
+    pub read_pool_size: Option<u32>,
+}
+
+/// WebSocket sync session options passed to [`NativeWarpSyncClient::connect_sync`].
+#[napi(object)]
+pub struct SyncSessionOptions {
+    pub ws_url: String,
+    pub client_id: String,
+    pub token: String,
+    pub slices: Vec<String>,
     pub initial_backoff_ms: Option<u32>,
     pub max_backoff_ms: Option<u32>,
     pub refresh_before_expiry_ms: Option<u32>,
@@ -200,30 +227,304 @@ impl From<SchemaDiffReport> for SchemaDiffReportJson {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DeclKind {
-    Boolean,
-    Json,
-    Real,
-    Blob,
-    Default,
+/// Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+/// [`NativeWarpSyncClient::begin_write_tx`].
+///
+/// Accumulates touched tables across statements and notifies reactive queries/table observers
+/// atomically on [`Self::commit`]. Dropping this object without committing automatically rolls
+/// back the transaction with zero notifications.
+#[napi]
+pub struct NativeWriteTx {
+    tx: Arc<AsyncMutex<Option<WriteTxHandle>>>,
 }
 
-#[inline]
-fn parse_decl_kind(decl_type: Option<&str>) -> DeclKind {
-    let Some(dt) = decl_type else {
-        return DeclKind::Default;
-    };
-    if dt.eq_ignore_ascii_case("BOOLEAN") {
-        DeclKind::Boolean
-    } else if dt.eq_ignore_ascii_case("JSON_TEXT") || dt.eq_ignore_ascii_case("JSON") {
-        DeclKind::Json
-    } else if dt.eq_ignore_ascii_case("REAL") {
-        DeclKind::Real
-    } else if dt.eq_ignore_ascii_case("BLOB") {
-        DeclKind::Blob
-    } else {
-        DeclKind::Default
+#[napi]
+impl NativeWriteTx {
+    /// Executes a SQL query inside this write transaction and returns raw SQLite scalar row objects.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<Record<string, unknown>[]>"
+    )]
+    pub fn query(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+                handle.query(&sql, &json_params).await.map_err(client_err)
+            },
+            |&mut env, rows| rows_to_js_array(&env, &rows),
+        )
+    }
+
+    /// Executes a SQL query inside this write transaction and returns `{ columnNames, rows }`
+    /// with raw SQLite scalars.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<RawQueryResult>"
+    )]
+    pub fn query_raw(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+                handle
+                    .query_raw(&sql, &json_params)
+                    .await
+                    .map_err(client_err)
+            },
+            |&mut env, res| raw_query_result_to_js(&env, &res),
+        )
+    }
+
+    /// Executes a parameterized SQL statement against co-located local tables inside this transaction.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_local(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+                let res = handle
+                    .execute_local(&sql, &json_params)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Executes a SQL batch against co-located local tables inside this transaction.
+    #[napi]
+    pub async fn execute_local_batch(&self, sql: String) -> napi::Result<LocalWriteResultJs> {
+        let guard = self.tx.lock().await;
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+        let res = handle.execute_local_batch(&sql).await.map_err(client_err)?;
+        local_write_result_to_js(res)
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `paramRows` inside this transaction.
+    #[napi(
+        ts_args_type = "sql: string, paramRows: unknown[][]",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_local_many(
+        &self,
+        env: Env,
+        sql: String,
+        param_rows: Vec<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let rows = convert_js_param_rows_to_json_values(&env, param_rows)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+                let res = handle
+                    .execute_local_many(&sql, rows)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Executes a SQL statement without synced-table write denial inside this transaction.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_unchecked(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+                let res = handle
+                    .execute_unchecked(&sql, &json_params)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Executes a parameterized SQL statement once per row in `paramRows` without synced-table
+    /// write denial inside this transaction.
+    #[napi(
+        ts_args_type = "sql: string, paramRows: unknown[][]",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_unchecked_many(
+        &self,
+        env: Env,
+        sql: String,
+        param_rows: Vec<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let rows = convert_js_param_rows_to_json_values(&env, param_rows)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?;
+                let res = handle
+                    .execute_unchecked_many(&sql, rows)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Commits the write transaction and triggers reactive query/table notifications.
+    #[napi]
+    pub async fn commit(&self) -> napi::Result<()> {
+        let handle = {
+            let mut guard = self.tx.lock().await;
+            guard
+                .take()
+                .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?
+        };
+        handle.commit().await.map_err(client_err)
+    }
+
+    /// Rolls back the write transaction cleanly without firing notifications.
+    #[napi]
+    pub async fn rollback(&self) -> napi::Result<()> {
+        let handle = {
+            let mut guard = self.tx.lock().await;
+            guard
+                .take()
+                .ok_or_else(|| napi::Error::from_reason("write transaction is closed"))?
+        };
+        handle.rollback().await.map_err(client_err)
+    }
+}
+
+/// Interactive `BEGIN DEFERRED` read transaction handle returned by
+/// [`NativeWarpSyncClient::begin_read_tx`].
+///
+/// Provides a consistent read snapshot across multiple queries (running on the WAL read pool for
+/// file-backed databases). Calling [`Self::finish`] or dropping this object returns the connection
+/// cleanly to the read pool.
+#[napi]
+pub struct NativeReadTx {
+    tx: Arc<AsyncMutex<Option<ReadTxHandle>>>,
+}
+
+#[napi]
+impl NativeReadTx {
+    /// Executes a SQL query against this read snapshot and returns raw SQLite scalar row objects.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<Record<string, unknown>[]>"
+    )]
+    pub fn query(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("read transaction is closed"))?;
+                handle.query(&sql, &json_params).await.map_err(client_err)
+            },
+            |&mut env, rows| rows_to_js_array(&env, &rows),
+        )
+    }
+
+    /// Executes a SQL query against this read snapshot and returns `{ columnNames, rows }`
+    /// with raw SQLite scalars.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<RawQueryResult>"
+    )]
+    pub fn query_raw(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let tx = Arc::clone(&self.tx);
+        env.execute_tokio_future(
+            async move {
+                let guard = tx.lock().await;
+                let handle = guard
+                    .as_ref()
+                    .ok_or_else(|| napi::Error::from_reason("read transaction is closed"))?;
+                handle
+                    .query_raw(&sql, &json_params)
+                    .await
+                    .map_err(client_err)
+            },
+            |&mut env, res| raw_query_result_to_js(&env, &res),
+        )
+    }
+
+    /// Ends the read transaction and returns the underlying connection to the read pool. Idempotent.
+    #[napi]
+    pub async fn finish(&self) -> napi::Result<()> {
+        let maybe_handle = {
+            let mut guard = self.tx.lock().await;
+            guard.take()
+        };
+        if let Some(handle) = maybe_handle {
+            handle.finish().await.map_err(client_err)?;
+        }
+        Ok(())
     }
 }
 
@@ -261,7 +562,7 @@ struct SubscriptionRegistry {
 pub struct NativeWarpSyncClient {
     read_conn: Arc<StdMutex<Option<Connection>>>,
     client: WarpSyncClient,
-    token_provider: Arc<StaticTokenProvider>,
+    token_provider: Arc<StdMutex<Option<Arc<StaticTokenProvider>>>>,
     subscriptions: Arc<StdMutex<SubscriptionRegistry>>,
 }
 
@@ -358,9 +659,110 @@ impl NativeWarpSyncClient {
         Ok(Self {
             read_conn: Arc::new(StdMutex::new(read_conn)),
             client,
-            token_provider,
+            token_provider: Arc::new(StdMutex::new(Some(token_provider))),
             subscriptions: Arc::new(StdMutex::new(SubscriptionRegistry::default())),
         })
+    }
+
+    /// Opens an offline-first local SQLite database without starting a WebSocket sync session.
+    ///
+    /// Local queries, writes, reactive subscriptions, and interactive transactions work
+    /// immediately. Call [`Self::connect_sync`] later to attach live WebSocket sync.
+    #[napi(factory)]
+    pub async fn open_local(options: LocalOpenOptions) -> napi::Result<Self> {
+        let schema = parse_schema_def(options.schema)?;
+
+        let read_db_path = options
+            .db_path
+            .as_deref()
+            .filter(|p| !p.is_empty() && *p != ":memory:")
+            .map(PathBuf::from);
+
+        let config = LocalClientConfig {
+            db_path: options.db_path.map(PathBuf::from),
+            schema,
+            slice_tables: options.slice_tables.unwrap_or_default(),
+            read_pool_size: options
+                .read_pool_size
+                .map(|n| n as usize)
+                .unwrap_or(DEFAULT_READ_POOL_SIZE),
+        };
+
+        let client = WarpSyncClient::open_local(config)
+            .await
+            .map_err(client_err)?;
+
+        let read_conn = match read_db_path {
+            Some(path) => match tokio::task::spawn_blocking(move || open_read_only_conn(&path)).await
+            {
+                Ok(Ok(conn)) => Some(conn),
+                Ok(Err(err)) => {
+                    let _ = client.shutdown().await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    let _ = client.shutdown().await;
+                    return Err(napi::Error::from_reason(format!(
+                        "failed to open read-only SQLite connection: {join_err}"
+                    )));
+                }
+            },
+            None => None,
+        };
+
+        Ok(Self {
+            read_conn: Arc::new(StdMutex::new(read_conn)),
+            client,
+            token_provider: Arc::new(StdMutex::new(None)),
+            subscriptions: Arc::new(StdMutex::new(SubscriptionRegistry::default())),
+        })
+    }
+
+    /// Attaches (or replaces) the background WebSocket sync session against the open local SQLite
+    /// database.
+    #[napi]
+    pub async fn connect_sync(&self, options: SyncSessionOptions) -> napi::Result<()> {
+        let slice_ids: Vec<SliceId> = options.slices.into_iter().map(SliceId::new).collect();
+        let token_provider = Arc::new(StaticTokenProvider::new(options.token, slice_ids.clone()));
+
+        let mut sync_config =
+            SyncSessionConfig::new(options.ws_url, options.client_id, token_provider.clone());
+        sync_config.initial_slices = slice_ids;
+        if let Some(ms) = options.initial_backoff_ms {
+            sync_config.initial_backoff = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.max_backoff_ms {
+            sync_config.max_backoff = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.refresh_before_expiry_ms {
+            sync_config.refresh_before_expiry = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.ping_interval_ms {
+            sync_config.ping_interval = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.pong_timeout_ms {
+            sync_config.pong_timeout = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.connect_timeout_ms {
+            sync_config.connect_timeout = Duration::from_millis(u64::from(ms));
+        }
+
+        self.client
+            .connect_sync(sync_config)
+            .await
+            .map_err(client_err)?;
+        *self
+            .token_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token_provider);
+        Ok(())
+    }
+
+    /// Stops ONLY the WebSocket sync session and transitions status to `Disconnected`, keeping
+    /// local SQLite reads, writes, transactions, and reactive subscriptions alive.
+    #[napi]
+    pub async fn disconnect_sync(&self) -> napi::Result<()> {
+        self.client.disconnect_sync().await.map_err(client_err)
     }
 
     /// Returns `true` when a direct read-only WAL SQLite connection is available for `querySync`.
@@ -377,7 +779,14 @@ impl NativeWarpSyncClient {
     #[napi]
     pub async fn update_token(&self, token: String, slices: Vec<String>) -> napi::Result<()> {
         let slice_ids: Vec<SliceId> = slices.into_iter().map(SliceId::new).collect();
-        self.token_provider.update(token, slice_ids);
+        let provider = self
+            .token_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(provider) = provider {
+            provider.update(token, slice_ids);
+        }
         Ok(())
     }
 
@@ -470,7 +879,7 @@ impl NativeWarpSyncClient {
     }
 
     /// Executes a synchronous, zero-thread-hop SQL query directly against the local WAL
-    /// SQLite file and materializes each row straight from SQLite `ValueRef` into V8 objects.
+    /// SQLite file and materializes each row straight from SQLite `ValueRef` into raw V8 scalars.
     #[napi(
         ts_args_type = "sql: string, params?: unknown[] | null",
         ts_return_type = "Record<string, unknown>[]"
@@ -493,20 +902,16 @@ impl NativeWarpSyncClient {
 
         let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
 
-        let cols: Vec<(JsString, DeclKind)> = {
+        let col_keys: Vec<JsString> = {
             let raw_cols = stmt.columns();
             let mut out = Vec::with_capacity(raw_cols.len());
             for col in raw_cols {
-                let js_key = env.create_string(col.name())?;
-                let kind = parse_decl_kind(col.decl_type());
-                out.push((js_key, kind));
+                out.push(env.create_string(col.name())?);
             }
             out
         };
 
         let js_null = env.get_null()?;
-        let js_true = env.get_boolean(true)?;
-        let js_false = env.get_boolean(false)?;
 
         let mut arr = env.create_empty_array()?;
         let mut rows = stmt
@@ -516,18 +921,9 @@ impl NativeWarpSyncClient {
         let mut row_idx: u32 = 0;
         while let Some(row) = rows.next().map_err(sqlite_err)? {
             let mut obj = env.create_object()?;
-            for (col_idx, &(js_key, decl_kind)) in cols.iter().enumerate() {
+            for (col_idx, &js_key) in col_keys.iter().enumerate() {
                 let val_ref = row.get_ref(col_idx).map_err(sqlite_err)?;
-                set_sqlite_value_property(
-                    &env,
-                    &mut obj,
-                    js_key,
-                    decl_kind,
-                    val_ref,
-                    js_null,
-                    js_true,
-                    js_false,
-                )?;
+                set_sqlite_value_property(&env, &mut obj, js_key, val_ref, js_null)?;
             }
             arr.set_element(row_idx, obj)?;
             row_idx = row_idx.checked_add(1).ok_or_else(|| {
@@ -538,8 +934,8 @@ impl NativeWarpSyncClient {
         Ok(arr)
     }
 
-    /// Executes a typed parameterized SQL query asynchronously via the SQLite actor thread
-    /// (used as the fallback for `:memory:` databases).
+    /// Executes a parameterized SQL query asynchronously via the WAL read pool (or SQLite actor
+    /// for `:memory:` databases), returning raw SQLite scalar row objects.
     #[napi(
         ts_args_type = "sql: string, params?: unknown[] | null",
         ts_return_type = "Promise<Record<string, unknown>[]>"
@@ -556,6 +952,60 @@ impl NativeWarpSyncClient {
         env.execute_tokio_future(
             async move { client.query(sql, sql_params).await.map_err(client_err) },
             |&mut env, rows| rows_to_js_array(&env, &rows),
+        )
+    }
+
+    /// Executes a parameterized SQL query asynchronously on the WAL read pool (via `spawn_blocking`
+    /// for file-backed DBs, or the SQLite actor for `:memory:`), returning raw SQLite scalar row
+    /// objects.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<Record<string, unknown>[]>"
+    )]
+    pub fn query_async(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let client = self.client.clone();
+
+        env.execute_tokio_future(
+            async move {
+                client
+                    .query_rows(&sql, &json_params)
+                    .await
+                    .map_err(client_err)
+            },
+            |&mut env, rows| rows_to_js_array(&env, &rows),
+        )
+    }
+
+    /// Executes a parameterized SQL query asynchronously on the WAL read pool (via `spawn_blocking`
+    /// for file-backed DBs, or the SQLite actor for `:memory:`), returning
+    /// `{ columnNames: string[], rows: unknown[][] }` with raw SQLite scalars.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<RawQueryResult>"
+    )]
+    pub fn query_raw(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let client = self.client.clone();
+
+        env.execute_tokio_future(
+            async move {
+                client
+                    .query_raw(&sql, &json_params)
+                    .await
+                    .map_err(client_err)
+            },
+            |&mut env, res| raw_query_result_to_js(&env, &res),
         )
     }
 
@@ -839,6 +1289,110 @@ impl NativeWarpSyncClient {
             .await
             .map_err(client_err)?;
         local_write_result_to_js(res)
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `paramRows` atomically with
+    /// authorizer protection against writes to synced or `_sync_*` tables.
+    #[napi(
+        ts_args_type = "sql: string, paramRows: unknown[][]",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_local_many(
+        &self,
+        env: Env,
+        sql: String,
+        param_rows: Vec<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let rows = convert_js_param_rows_to_json_values(&env, param_rows)?;
+        let client = self.client.clone();
+
+        env.execute_tokio_future(
+            async move {
+                let res = client
+                    .execute_local_many(&sql, rows)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Executes a SQL statement without synced-table write denial (explicit test/migration escape
+    /// hatch), still notifying reactive queries and table listeners.
+    #[napi(
+        ts_args_type = "sql: string, params?: unknown[] | null",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_unchecked(
+        &self,
+        env: Env,
+        sql: String,
+        params: Option<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let json_params = convert_js_params_to_json_values(&env, params)?;
+        let client = self.client.clone();
+
+        env.execute_tokio_future(
+            async move {
+                let res = client
+                    .execute_unchecked(&sql, &json_params)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Executes a parameterized SQL statement once per row in `paramRows` without synced-table
+    /// write denial (explicit test/migration escape hatch), still notifying reactive queries and
+    /// table listeners.
+    #[napi(
+        ts_args_type = "sql: string, paramRows: unknown[][]",
+        ts_return_type = "Promise<LocalWriteResultJs>"
+    )]
+    pub fn execute_unchecked_many(
+        &self,
+        env: Env,
+        sql: String,
+        param_rows: Vec<Vec<JsUnknown>>,
+    ) -> napi::Result<JsObject> {
+        let rows = convert_js_param_rows_to_json_values(&env, param_rows)?;
+        let client = self.client.clone();
+
+        env.execute_tokio_future(
+            async move {
+                let res = client
+                    .execute_unchecked_many(&sql, rows)
+                    .await
+                    .map_err(client_err)?;
+                local_write_result_to_js(res)
+            },
+            |&mut _env, res| Ok(res),
+        )
+    }
+
+    /// Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+    ///
+    /// Dropping the returned [`NativeWriteTx`] without calling `commit()` automatically rolls
+    /// back the transaction cleanly.
+    #[napi]
+    pub async fn begin_write_tx(&self) -> napi::Result<NativeWriteTx> {
+        let handle = self.client.begin_write_tx().await.map_err(client_err)?;
+        Ok(NativeWriteTx {
+            tx: Arc::new(AsyncMutex::new(Some(handle))),
+        })
+    }
+
+    /// Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+    /// across multiple queries (running on the WAL read pool for file-backed databases).
+    #[napi]
+    pub async fn begin_read_tx(&self) -> napi::Result<NativeReadTx> {
+        let handle = self.client.begin_read_tx().await.map_err(client_err)?;
+        Ok(NativeReadTx {
+            tx: Arc::new(AsyncMutex::new(Some(handle))),
+        })
     }
 
     /// Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
@@ -1139,32 +1693,35 @@ fn convert_js_params_to_json_values(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn convert_js_param_rows_to_json_values(
+    env: &Env,
+    param_rows: Vec<Vec<JsUnknown>>,
+) -> napi::Result<Vec<Vec<serde_json::Value>>> {
+    let mut out = Vec::with_capacity(param_rows.len());
+    for row in param_rows {
+        out.push(convert_js_params_to_json_values(env, Some(row))?);
+    }
+    Ok(out)
+}
+
 #[inline]
 fn set_sqlite_value_property(
     env: &Env,
     obj: &mut JsObject,
     js_key: JsString,
-    decl_kind: DeclKind,
     val_ref: ValueRef<'_>,
     js_null: JsNull,
-    js_true: JsBoolean,
-    js_false: JsBoolean,
 ) -> napi::Result<()> {
     match val_ref {
         ValueRef::Null => obj.set_property(js_key, js_null),
-        ValueRef::Integer(i) => match decl_kind {
-            DeclKind::Boolean => obj.set_property(js_key, if i != 0 { js_true } else { js_false }),
-            DeclKind::Real => obj.set_property(js_key, env.create_double(i as f64)?),
-            _ => {
-                let num = if let Ok(i32_val) = i32::try_from(i) {
-                    env.create_int32(i32_val)?
-                } else {
-                    env.create_int64(i)?
-                };
-                obj.set_property(js_key, num)
-            }
-        },
+        ValueRef::Integer(i) => {
+            let num = if let Ok(i32_val) = i32::try_from(i) {
+                env.create_int32(i32_val)?
+            } else {
+                env.create_int64(i)?
+            };
+            obj.set_property(js_key, num)
+        }
         ValueRef::Real(f) => {
             if f.is_finite() {
                 obj.set_property(js_key, env.create_double(f)?)
@@ -1172,40 +1729,90 @@ fn set_sqlite_value_property(
                 obj.set_property(js_key, js_null)
             }
         }
-        ValueRef::Text(bytes) => match decl_kind {
-            DeclKind::Json => {
-                let parsed: serde_json::Value = match serde_json::from_slice(bytes) {
-                    Ok(val) => val,
-                    Err(err) => match std::str::from_utf8(bytes) {
-                        Ok(_) => {
-                            return Err(napi::Error::from_reason(format!(
-                                "failed to decode JSON column: {err}"
-                            )));
-                        }
-                        Err(_) => {
-                            let s = String::from_utf8_lossy(bytes);
-                            serde_json::from_str(&s).map_err(|e| {
-                                napi::Error::from_reason(format!(
-                                    "failed to decode JSON column: {e}"
-                                ))
-                            })?
-                        }
-                    },
-                };
-                let js_val = env.to_js_value(&parsed)?;
-                obj.set_property(js_key, js_val)
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => obj.set_property(js_key, env.create_string(s)?),
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(bytes);
+                obj.set_property(js_key, env.create_string(&lossy)?)
             }
-            _ => match std::str::from_utf8(bytes) {
-                Ok(s) => obj.set_property(js_key, env.create_string(s)?),
-                Err(_) => {
-                    let lossy = String::from_utf8_lossy(bytes);
-                    obj.set_property(js_key, env.create_string(&lossy)?)
-                }
-            },
         },
         ValueRef::Blob(bytes) => {
             let b64 = base64_encode(bytes);
             obj.set_property(js_key, env.create_string_from_std(b64)?)
+        }
+    }
+}
+
+/// Materializes a [`RawQueryResult`] directly into `{ columnNames: string[], rows: unknown[][] }`.
+fn raw_query_result_to_js(env: &Env, res: &RawQueryResult) -> napi::Result<JsObject> {
+    let mut obj = env.create_object()?;
+    let mut col_arr = env.create_array_with_length(res.column_names.len())?;
+    for (idx, name) in res.column_names.iter().enumerate() {
+        let i = u32::try_from(idx).map_err(|_| {
+            napi::Error::from_reason("column list exceeds maximum JS array length")
+        })?;
+        col_arr.set_element(i, env.create_string(name)?)?;
+    }
+    obj.set_named_property("columnNames", col_arr)?;
+
+    let js_null = env.get_null()?;
+    let js_true = env.get_boolean(true)?;
+    let js_false = env.get_boolean(false)?;
+
+    let mut rows_arr = env.create_array_with_length(res.rows.len())?;
+    for (row_idx, row) in res.rows.iter().enumerate() {
+        let r_idx = u32::try_from(row_idx).map_err(|_| {
+            napi::Error::from_reason("query result exceeds maximum JS array length")
+        })?;
+        let mut js_row = env.create_array_with_length(row.len())?;
+        for (col_idx, val) in row.iter().enumerate() {
+            let c_idx = u32::try_from(col_idx).map_err(|_| {
+                napi::Error::from_reason("row width exceeds maximum JS array length")
+            })?;
+            set_json_value_element(env, &mut js_row, c_idx, val, js_null, js_true, js_false)?;
+        }
+        rows_arr.set_element(r_idx, js_row)?;
+    }
+    obj.set_named_property("rows", rows_arr)?;
+
+    Ok(obj)
+}
+
+#[inline]
+fn set_json_value_element(
+    env: &Env,
+    arr: &mut JsObject,
+    idx: u32,
+    value: &serde_json::Value,
+    js_null: JsNull,
+    js_true: JsBoolean,
+    js_false: JsBoolean,
+) -> napi::Result<()> {
+    match value {
+        serde_json::Value::Null => arr.set_element(idx, js_null),
+        serde_json::Value::Bool(b) => arr.set_element(idx, if *b { js_true } else { js_false }),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let num = if let Ok(i32_val) = i32::try_from(i) {
+                    env.create_int32(i32_val)?
+                } else {
+                    env.create_int64(i)?
+                };
+                arr.set_element(idx, num)
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() {
+                    arr.set_element(idx, env.create_double(f)?)
+                } else {
+                    arr.set_element(idx, js_null)
+                }
+            } else {
+                arr.set_element(idx, js_null)
+            }
+        }
+        serde_json::Value::String(s) => arr.set_element(idx, env.create_string(s)?),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            let js_val = env.to_js_value(value)?;
+            arr.set_element(idx, js_val)
         }
     }
 }

@@ -513,6 +513,183 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 /**
+ * Interactive `BEGIN DEFERRED` read transaction handle returned by
+ * [`WarpSyncMobileClient::begin_read_tx`].
+ *
+ * Provides a consistent read snapshot across multiple queries (running on the WAL read pool for
+ * file-backed databases). Calling [`Self::finish`] or dropping this object returns the connection
+ * to the read pool cleanly.
+ */
+public protocol MobileReadTxProtocol : AnyObject {
+    
+    /**
+     * Ends the read transaction and returns the underlying connection to the read pool. Idempotent.
+     */
+    func finish() 
+    
+    /**
+     * Executes a typed SQL query against this read snapshot and returns rows as a JSON array.
+     */
+    func queryJson(sql: String, paramsJson: String) throws  -> String
+    
+    /**
+     * Executes a raw SQL query against this read snapshot and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+    func queryRawJson(sql: String, paramsJson: String) throws  -> String
+    
+}
+
+/**
+ * Interactive `BEGIN DEFERRED` read transaction handle returned by
+ * [`WarpSyncMobileClient::begin_read_tx`].
+ *
+ * Provides a consistent read snapshot across multiple queries (running on the WAL read pool for
+ * file-backed databases). Calling [`Self::finish`] or dropping this object returns the connection
+ * to the read pool cleanly.
+ */
+open class MobileReadTx:
+    MobileReadTxProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_warpsync_uniffi_fn_clone_mobilereadtx(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_warpsync_uniffi_fn_free_mobilereadtx(pointer, $0) }
+    }
+
+    
+
+    
+    /**
+     * Ends the read transaction and returns the underlying connection to the read pool. Idempotent.
+     */
+open func finish() {try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_mobilereadtx_finish(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Executes a typed SQL query against this read snapshot and returns rows as a JSON array.
+     */
+open func queryJson(sql: String, paramsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilereadtx_query_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a raw SQL query against this read snapshot and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+open func queryRawJson(sql: String, paramsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilereadtx_query_raw_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileReadTx: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = MobileReadTx
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileReadTx {
+        return MobileReadTx(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: MobileReadTx) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileReadTx {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: MobileReadTx, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileReadTx_lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileReadTx {
+    return try FfiConverterTypeMobileReadTx.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileReadTx_lower(_ value: MobileReadTx) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeMobileReadTx.lower(value)
+}
+
+
+
+
+/**
  * Ref-counted subscription handle for a single dynamic slice acquired via
  * [`WarpSyncMobileClient::subscribe_slice`].
  */
@@ -685,6 +862,141 @@ public func FfiConverterTypeMobileSliceHandle_lower(_ value: MobileSliceHandle) 
 
 
 /**
+ * Active sync status subscription returned by [`WarpSyncMobileClient::subscribe_status`].
+ *
+ * Calling [`Self::unsubscribe`] or dropping this object cancels the forwarding task cleanly.
+ */
+public protocol MobileStatusSubscriptionProtocol : AnyObject {
+    
+    /**
+     * Unsubscribes and cancels the background status forwarding task. Idempotent.
+     */
+    func unsubscribe() 
+    
+}
+
+/**
+ * Active sync status subscription returned by [`WarpSyncMobileClient::subscribe_status`].
+ *
+ * Calling [`Self::unsubscribe`] or dropping this object cancels the forwarding task cleanly.
+ */
+open class MobileStatusSubscription:
+    MobileStatusSubscriptionProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_warpsync_uniffi_fn_clone_mobilestatussubscription(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_warpsync_uniffi_fn_free_mobilestatussubscription(pointer, $0) }
+    }
+
+    
+
+    
+    /**
+     * Unsubscribes and cancels the background status forwarding task. Idempotent.
+     */
+open func unsubscribe() {try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_mobilestatussubscription_unsubscribe(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileStatusSubscription: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = MobileStatusSubscription
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileStatusSubscription {
+        return MobileStatusSubscription(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: MobileStatusSubscription) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileStatusSubscription {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: MobileStatusSubscription, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileStatusSubscription_lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileStatusSubscription {
+    return try FfiConverterTypeMobileStatusSubscription.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileStatusSubscription_lower(_ value: MobileStatusSubscription) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeMobileStatusSubscription.lower(value)
+}
+
+
+
+
+/**
  * Active table-level change subscription returned by [`WarpSyncMobileClient::subscribe_tables`].
  *
  * Calling [`Self::unsubscribe`] or dropping this object cancels the forwarding task cleanly.
@@ -820,6 +1132,285 @@ public func FfiConverterTypeMobileTableSubscription_lower(_ value: MobileTableSu
 
 
 /**
+ * Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+ * [`WarpSyncMobileClient::begin_write_tx`].
+ *
+ * Accumulates touched tables across statements and notifies reactive queries/table observers
+ * atomically on [`Self::commit`]. Dropping this object without committing guarantees a clean
+ * rollback with zero notifications.
+ */
+public protocol MobileWriteTxProtocol : AnyObject {
+    
+    /**
+     * Commits the write transaction and triggers reactive query/table notifications.
+     */
+    func commit() throws 
+    
+    /**
+     * Executes a parameterized SQL statement against co-located local tables inside this transaction.
+     */
+    func executeLocal(sql: String, paramsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a SQL batch against co-located local tables inside this transaction.
+     */
+    func executeLocalBatch(sql: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` inside this
+     * transaction.
+     */
+    func executeLocalMany(sql: String, paramRowsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a SQL statement without synced-table write denial inside this transaction.
+     */
+    func executeUnchecked(sql: String, paramsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial inside this transaction.
+     */
+    func executeUncheckedMany(sql: String, paramRowsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a typed SQL query inside this write transaction and returns rows as a JSON array.
+     */
+    func queryJson(sql: String, paramsJson: String) throws  -> String
+    
+    /**
+     * Executes a raw SQL query inside this write transaction and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+    func queryRawJson(sql: String, paramsJson: String) throws  -> String
+    
+    /**
+     * Rolls back the write transaction cleanly without firing notifications.
+     */
+    func rollback() throws 
+    
+}
+
+/**
+ * Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+ * [`WarpSyncMobileClient::begin_write_tx`].
+ *
+ * Accumulates touched tables across statements and notifies reactive queries/table observers
+ * atomically on [`Self::commit`]. Dropping this object without committing guarantees a clean
+ * rollback with zero notifications.
+ */
+open class MobileWriteTx:
+    MobileWriteTxProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_warpsync_uniffi_fn_clone_mobilewritetx(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_warpsync_uniffi_fn_free_mobilewritetx(pointer, $0) }
+    }
+
+    
+
+    
+    /**
+     * Commits the write transaction and triggers reactive query/table notifications.
+     */
+open func commit()throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_commit(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Executes a parameterized SQL statement against co-located local tables inside this transaction.
+     */
+open func executeLocal(sql: String, paramsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a SQL batch against co-located local tables inside this transaction.
+     */
+open func executeLocalBatch(sql: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local_batch(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),$0
+    )
+})
+}
+    
+    /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` inside this
+     * transaction.
+     */
+open func executeLocalMany(sql: String, paramRowsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_local_many(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramRowsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a SQL statement without synced-table write denial inside this transaction.
+     */
+open func executeUnchecked(sql: String, paramsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_unchecked(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial inside this transaction.
+     */
+open func executeUncheckedMany(sql: String, paramRowsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_execute_unchecked_many(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramRowsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a typed SQL query inside this write transaction and returns rows as a JSON array.
+     */
+open func queryJson(sql: String, paramsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_query_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a raw SQL query inside this write transaction and returns JSON
+     * `{ "column_names": [...], "rows": [...] }`.
+     */
+open func queryRawJson(sql: String, paramsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_query_raw_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Rolls back the write transaction cleanly without firing notifications.
+     */
+open func rollback()throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilewritetx_rollback(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileWriteTx: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = MobileWriteTx
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileWriteTx {
+        return MobileWriteTx(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: MobileWriteTx) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileWriteTx {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: MobileWriteTx, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileWriteTx_lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileWriteTx {
+    return try FfiConverterTypeMobileWriteTx.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileWriteTx_lower(_ value: MobileWriteTx) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeMobileWriteTx.lower(value)
+}
+
+
+
+
+/**
  * UniFFI-exported WarpSync client owning its own multi-threaded Tokio runtime so
  * Swift and Kotlin applications never need to manage async runtimes.
  */
@@ -836,9 +1427,32 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func applySchemaJson(schemaJson: String) throws  -> String
     
     /**
+     * Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+     * across multiple queries (running on the WAL read pool for file-backed databases).
+     */
+    func beginReadTx() throws  -> MobileReadTx
+    
+    /**
+     * Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+     */
+    func beginWriteTx() throws  -> MobileWriteTx
+    
+    /**
+     * Attaches (or replaces) the background WebSocket sync session against the open local
+     * SQLite database.
+     */
+    func connectSync(options: MobileSyncSessionOptions) throws 
+    
+    /**
      * Returns the stored cursor for `slice`, if any.
      */
     func cursor(slice: String) throws  -> UInt64?
+    
+    /**
+     * Stops only the WebSocket sync session and transitions status to `Disconnected`, keeping
+     * local SQLite reads, writes, transactions, and reactive subscriptions alive.
+     */
+    func disconnectSync() throws 
     
     /**
      * Explicitly unsubscribes and evicts `slice` from local SQLite state (deleting local rows,
@@ -859,6 +1473,25 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func executeLocalBatch(sql: String) throws  -> MobileLocalWriteResult
     
     /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` atomically
+     * with authorizer protection against writes to synced or `_sync_*` tables.
+     */
+    func executeLocalMany(sql: String, paramRowsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a SQL statement without synced-table write denial (explicit test/migration escape
+     * hatch), still notifying reactive queries and table observers.
+     */
+    func executeUnchecked(sql: String, paramsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial (explicit test/migration escape hatch), still notifying reactive
+     * queries and table observers.
+     */
+    func executeUncheckedMany(sql: String, paramRowsJson: String) throws  -> MobileLocalWriteResult
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
     func mutateOptimistic(requestId: String, slice: String, opsJson: String) throws 
@@ -870,9 +1503,21 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     
     /**
      * Executes a typed parameterized SQL query against the local SQLite database and returns
-     * the resulting rows as a JSON array string.
+     * the resulting rows as a JSON array string (running on the WAL read pool for file-backed DBs).
      */
     func queryJson(sql: String, paramsJson: String?) throws  -> String
+    
+    /**
+     * Executes a raw SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns JSON `{ "column_names": [...], "rows": [...] }`.
+     */
+    func queryRawJson(sql: String, paramsJson: String) throws  -> String
+    
+    /**
+     * Executes a typed SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns the resulting rows as a JSON array string.
+     */
+    func querySqlJson(sql: String, paramsJson: String) throws  -> String
     
     /**
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
@@ -885,7 +1530,7 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func setSlices(slices: [String]) throws 
     
     /**
-     * Aborts all active query and table subscriptions and gracefully shuts down the client.
+     * Aborts all active query, table, and status subscriptions and gracefully shuts down the client.
      */
     func shutdown() throws 
     
@@ -904,6 +1549,12 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
      * Acquires a ref-counted, priority/TTL-aware subscription handle for `slice`.
      */
     func subscribeSlice(slice: String, options: MobileSliceOptions) throws  -> MobileSliceHandle
+    
+    /**
+     * Subscribes to sync status changes and pushes JSON-serialized [`SyncStatus`] updates to
+     * `observer` immediately and on every subsequent transition.
+     */
+    func subscribeStatus(observer: StatusObserver) throws  -> MobileStatusSubscription
     
     /**
      * Registers a table-level change listener invoked whenever any matching local SQLite table
@@ -1002,6 +1653,20 @@ public static func connect(options: MobileConnectOptions)throws  -> WarpSyncMobi
 })
 }
     
+    /**
+     * Opens an offline-first local SQLite database without starting any WebSocket sync session.
+     *
+     * Local queries, writes, reactive subscriptions, and interactive transactions work
+     * immediately. Call [`Self::connect_sync`] later to attach live WebSocket sync.
+     */
+public static func openLocal(options: MobileLocalOptions)throws  -> WarpSyncMobileClient {
+    return try  FfiConverterTypeWarpSyncMobileClient.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_constructor_warpsyncmobileclient_open_local(
+        FfiConverterTypeMobileLocalOptions.lower(options),$0
+    )
+})
+}
+    
 
     
     /**
@@ -1026,6 +1691,38 @@ open func applySchemaJson(schemaJson: String)throws  -> String {
 }
     
     /**
+     * Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+     * across multiple queries (running on the WAL read pool for file-backed databases).
+     */
+open func beginReadTx()throws  -> MobileReadTx {
+    return try  FfiConverterTypeMobileReadTx.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_read_tx(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+     */
+open func beginWriteTx()throws  -> MobileWriteTx {
+    return try  FfiConverterTypeMobileWriteTx.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_write_tx(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Attaches (or replaces) the background WebSocket sync session against the open local
+     * SQLite database.
+     */
+open func connectSync(options: MobileSyncSessionOptions)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_connect_sync(self.uniffiClonePointer(),
+        FfiConverterTypeMobileSyncSessionOptions.lower(options),$0
+    )
+}
+}
+    
+    /**
      * Returns the stored cursor for `slice`, if any.
      */
 open func cursor(slice: String)throws  -> UInt64? {
@@ -1034,6 +1731,16 @@ open func cursor(slice: String)throws  -> UInt64? {
         FfiConverterString.lower(slice),$0
     )
 })
+}
+    
+    /**
+     * Stops only the WebSocket sync session and transitions status to `Disconnected`, keeping
+     * local SQLite reads, writes, transactions, and reactive subscriptions alive.
+     */
+open func disconnectSync()throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_disconnect_sync(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -1073,6 +1780,46 @@ open func executeLocalBatch(sql: String)throws  -> MobileLocalWriteResult {
 }
     
     /**
+     * Executes a parameterized local SQL statement once per row in `param_rows_json` atomically
+     * with authorizer protection against writes to synced or `_sync_*` tables.
+     */
+open func executeLocalMany(sql: String, paramRowsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_local_many(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramRowsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a SQL statement without synced-table write denial (explicit test/migration escape
+     * hatch), still notifying reactive queries and table observers.
+     */
+open func executeUnchecked(sql: String, paramsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a parameterized SQL statement once per row in `param_rows_json` without
+     * synced-table write denial (explicit test/migration escape hatch), still notifying reactive
+     * queries and table observers.
+     */
+open func executeUncheckedMany(sql: String, paramRowsJson: String)throws  -> MobileLocalWriteResult {
+    return try  FfiConverterTypeMobileLocalWriteResult.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramRowsJson),$0
+    )
+})
+}
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
 open func mutateOptimistic(requestId: String, slice: String, opsJson: String)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
@@ -1096,13 +1843,39 @@ open func pendingCount()throws  -> UInt64 {
     
     /**
      * Executes a typed parameterized SQL query against the local SQLite database and returns
-     * the resulting rows as a JSON array string.
+     * the resulting rows as a JSON array string (running on the WAL read pool for file-backed DBs).
      */
 open func queryJson(sql: String, paramsJson: String?)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_json(self.uniffiClonePointer(),
         FfiConverterString.lower(sql),
         FfiConverterOptionString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a raw SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns JSON `{ "column_names": [...], "rows": [...] }`.
+     */
+open func queryRawJson(sql: String, paramsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_raw_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
+    )
+})
+}
+    
+    /**
+     * Executes a typed SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+     * for `:memory:` DBs) and returns the resulting rows as a JSON array string.
+     */
+open func querySqlJson(sql: String, paramsJson: String)throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_sql_json(self.uniffiClonePointer(),
+        FfiConverterString.lower(sql),
+        FfiConverterString.lower(paramsJson),$0
     )
 })
 }
@@ -1128,7 +1901,7 @@ open func setSlices(slices: [String])throws  {try rustCallWithError(FfiConverter
 }
     
     /**
-     * Aborts all active query and table subscriptions and gracefully shuts down the client.
+     * Aborts all active query, table, and status subscriptions and gracefully shuts down the client.
      */
 open func shutdown()throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_shutdown(self.uniffiClonePointer(),$0
@@ -1169,6 +1942,18 @@ open func subscribeSlice(slice: String, options: MobileSliceOptions)throws  -> M
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_slice(self.uniffiClonePointer(),
         FfiConverterString.lower(slice),
         FfiConverterTypeMobileSliceOptions.lower(options),$0
+    )
+})
+}
+    
+    /**
+     * Subscribes to sync status changes and pushes JSON-serialized [`SyncStatus`] updates to
+     * `observer` immediately and on every subsequent transition.
+     */
+open func subscribeStatus(observer: StatusObserver)throws  -> MobileStatusSubscription {
+    return try  FfiConverterTypeMobileStatusSubscription.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_status(self.uniffiClonePointer(),
+        FfiConverterCallbackInterfaceStatusObserver.lower(observer),$0
     )
 })
 }
@@ -1457,6 +2242,95 @@ public func FfiConverterTypeMobileConnectOptions_lower(_ value: MobileConnectOpt
 
 
 /**
+ * Configuration for opening an offline-first local SQLite database via
+ * [`WarpSyncMobileClient::open_local`].
+ *
+ * `schema_json` accepts a serialized `SchemaDef`, including optional `source_name`
+ * on columns to alias wire column names (e.g. `snake_case`) to local SQLite column names.
+ */
+public struct MobileLocalOptions {
+    public var dbPath: String?
+    public var schemaJson: String
+    public var sliceTables: [String: [String]]?
+    public var readPoolSize: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(dbPath: String?, schemaJson: String, sliceTables: [String: [String]]? = nil, readPoolSize: UInt32? = nil) {
+        self.dbPath = dbPath
+        self.schemaJson = schemaJson
+        self.sliceTables = sliceTables
+        self.readPoolSize = readPoolSize
+    }
+}
+
+
+
+extension MobileLocalOptions: Equatable, Hashable {
+    public static func ==(lhs: MobileLocalOptions, rhs: MobileLocalOptions) -> Bool {
+        if lhs.dbPath != rhs.dbPath {
+            return false
+        }
+        if lhs.schemaJson != rhs.schemaJson {
+            return false
+        }
+        if lhs.sliceTables != rhs.sliceTables {
+            return false
+        }
+        if lhs.readPoolSize != rhs.readPoolSize {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(dbPath)
+        hasher.combine(schemaJson)
+        hasher.combine(sliceTables)
+        hasher.combine(readPoolSize)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileLocalOptions {
+        return
+            try MobileLocalOptions(
+                dbPath: FfiConverterOptionString.read(from: &buf), 
+                schemaJson: FfiConverterString.read(from: &buf), 
+                sliceTables: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf), 
+                readPoolSize: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileLocalOptions, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.dbPath, into: &buf)
+        FfiConverterString.write(value.schemaJson, into: &buf)
+        FfiConverterOptionDictionaryStringSequenceString.write(value.sliceTables, into: &buf)
+        FfiConverterOptionUInt32.write(value.readPoolSize, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLocalOptions_lift(_ buf: RustBuffer) throws -> MobileLocalOptions {
+    return try FfiConverterTypeMobileLocalOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileLocalOptions_lower(_ value: MobileLocalOptions) -> RustBuffer {
+    return FfiConverterTypeMobileLocalOptions.lower(value)
+}
+
+
+/**
  * Result of executing a local SQL statement or batch against co-located non-synced tables.
  */
 public struct MobileLocalWriteResult {
@@ -1592,6 +2466,140 @@ public func FfiConverterTypeMobileSliceOptions_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeMobileSliceOptions_lower(_ value: MobileSliceOptions) -> RustBuffer {
     return FfiConverterTypeMobileSliceOptions.lower(value)
+}
+
+
+/**
+ * Configuration for attaching a WebSocket sync session via
+ * [`WarpSyncMobileClient::connect_sync`].
+ */
+public struct MobileSyncSessionOptions {
+    public var wsUrl: String
+    public var clientId: String
+    public var token: String
+    public var slices: [String]
+    public var initialBackoffMs: UInt32?
+    public var maxBackoffMs: UInt32?
+    public var refreshBeforeExpiryMs: UInt32?
+    public var pingIntervalMs: UInt32?
+    public var pongTimeoutMs: UInt32?
+    public var connectTimeoutMs: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(wsUrl: String, clientId: String, token: String, slices: [String], initialBackoffMs: UInt32? = nil, maxBackoffMs: UInt32? = nil, refreshBeforeExpiryMs: UInt32? = nil, pingIntervalMs: UInt32? = nil, pongTimeoutMs: UInt32? = nil, connectTimeoutMs: UInt32? = nil) {
+        self.wsUrl = wsUrl
+        self.clientId = clientId
+        self.token = token
+        self.slices = slices
+        self.initialBackoffMs = initialBackoffMs
+        self.maxBackoffMs = maxBackoffMs
+        self.refreshBeforeExpiryMs = refreshBeforeExpiryMs
+        self.pingIntervalMs = pingIntervalMs
+        self.pongTimeoutMs = pongTimeoutMs
+        self.connectTimeoutMs = connectTimeoutMs
+    }
+}
+
+
+
+extension MobileSyncSessionOptions: Equatable, Hashable {
+    public static func ==(lhs: MobileSyncSessionOptions, rhs: MobileSyncSessionOptions) -> Bool {
+        if lhs.wsUrl != rhs.wsUrl {
+            return false
+        }
+        if lhs.clientId != rhs.clientId {
+            return false
+        }
+        if lhs.token != rhs.token {
+            return false
+        }
+        if lhs.slices != rhs.slices {
+            return false
+        }
+        if lhs.initialBackoffMs != rhs.initialBackoffMs {
+            return false
+        }
+        if lhs.maxBackoffMs != rhs.maxBackoffMs {
+            return false
+        }
+        if lhs.refreshBeforeExpiryMs != rhs.refreshBeforeExpiryMs {
+            return false
+        }
+        if lhs.pingIntervalMs != rhs.pingIntervalMs {
+            return false
+        }
+        if lhs.pongTimeoutMs != rhs.pongTimeoutMs {
+            return false
+        }
+        if lhs.connectTimeoutMs != rhs.connectTimeoutMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(wsUrl)
+        hasher.combine(clientId)
+        hasher.combine(token)
+        hasher.combine(slices)
+        hasher.combine(initialBackoffMs)
+        hasher.combine(maxBackoffMs)
+        hasher.combine(refreshBeforeExpiryMs)
+        hasher.combine(pingIntervalMs)
+        hasher.combine(pongTimeoutMs)
+        hasher.combine(connectTimeoutMs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileSyncSessionOptions {
+        return
+            try MobileSyncSessionOptions(
+                wsUrl: FfiConverterString.read(from: &buf), 
+                clientId: FfiConverterString.read(from: &buf), 
+                token: FfiConverterString.read(from: &buf), 
+                slices: FfiConverterSequenceString.read(from: &buf), 
+                initialBackoffMs: FfiConverterOptionUInt32.read(from: &buf), 
+                maxBackoffMs: FfiConverterOptionUInt32.read(from: &buf), 
+                refreshBeforeExpiryMs: FfiConverterOptionUInt32.read(from: &buf), 
+                pingIntervalMs: FfiConverterOptionUInt32.read(from: &buf), 
+                pongTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
+                connectTimeoutMs: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileSyncSessionOptions, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.wsUrl, into: &buf)
+        FfiConverterString.write(value.clientId, into: &buf)
+        FfiConverterString.write(value.token, into: &buf)
+        FfiConverterSequenceString.write(value.slices, into: &buf)
+        FfiConverterOptionUInt32.write(value.initialBackoffMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.maxBackoffMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.refreshBeforeExpiryMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.pingIntervalMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.pongTimeoutMs, into: &buf)
+        FfiConverterOptionUInt32.write(value.connectTimeoutMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSyncSessionOptions_lift(_ buf: RustBuffer) throws -> MobileSyncSessionOptions {
+    return try FfiConverterTypeMobileSyncSessionOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileSyncSessionOptions_lower(_ value: MobileSyncSessionOptions) -> RustBuffer {
+    return FfiConverterTypeMobileSyncSessionOptions.lower(value)
 }
 
 
@@ -1744,6 +2752,108 @@ fileprivate struct FfiConverterCallbackInterfaceQueryObserver {
 #endif
 extension FfiConverterCallbackInterfaceQueryObserver : FfiConverter {
     typealias SwiftType = QueryObserver
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+
+
+/**
+ * Callback interface implemented by Swift/Kotlin code to observe sync status transitions.
+ */
+public protocol StatusObserver : AnyObject {
+    
+    func onStatusChanged(statusJson: String) 
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceStatusObserver {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfaceStatusObserver = UniffiVTableCallbackInterfaceStatusObserver(
+        onStatusChanged: { (
+            uniffiHandle: UInt64,
+            statusJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceStatusObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onStatusChanged(
+                     statusJson: try FfiConverterString.lift(statusJson)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterCallbackInterfaceStatusObserver.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface StatusObserver: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitStatusObserver() {
+    uniffi_warpsync_uniffi_fn_init_callback_vtable_statusobserver(&UniffiCallbackInterfaceStatusObserver.vtable)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceStatusObserver {
+    fileprivate static var handleMap = UniffiHandleMap<StatusObserver>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceStatusObserver : FfiConverter {
+    typealias SwiftType = StatusObserver
     typealias FfiType = UInt64
 
 #if swift(>=5.8)
@@ -2064,6 +3174,15 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish() != 34396) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_json() != 20318) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_raw_json() != 33759) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_slice() != 63164) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -2073,7 +3192,37 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_mobileslicehandle_unsubscribe_and_evict() != 3780) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilestatussubscription_unsubscribe() != 19243) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_mobiletablesubscription_unsubscribe() != 4634) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_commit() != 61357) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local() != 49304) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local_batch() != 35865) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_local_many() != 43607) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_unchecked() != 1035) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_execute_unchecked_many() != 10975) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_query_json() != 35932) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_query_raw_json() != 61282) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilewritetx_rollback() != 52186) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_active_slices() != 62450) {
@@ -2082,7 +3231,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_apply_schema_json() != 40966) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_read_tx() != 43705) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx() != 53459) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync() != 34041) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_cursor() != 63774) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_disconnect_sync() != 22318) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_evict_slice() != 45708) {
@@ -2094,13 +3255,28 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_local_batch() != 50582) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_local_many() != 36204) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked() != 5094) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many() != 33440) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 16168) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count() != 34134) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json() != 51832) {
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json() != 61915) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_raw_json() != 29452) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json() != 45402) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation() != 22470) {
@@ -2109,7 +3285,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_set_slices() != 25565) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_shutdown() != 45228) {
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_shutdown() != 58046) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_status_json() != 2667) {
@@ -2119,6 +3295,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_slice() != 35363) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_status() != 38281) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_tables() != 8353) {
@@ -2142,7 +3321,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connect() != 33589) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local() != 38858) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_queryobserver_on_rows() != 62987) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_statusobserver_on_status_changed() != 4711) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_tablechangeobserver_on_tables_changed() != 59009) {
@@ -2150,6 +3335,7 @@ private var initializationResult: InitializationResult = {
     }
 
     uniffiCallbackInitQueryObserver()
+    uniffiCallbackInitStatusObserver()
     uniffiCallbackInitTableChangeObserver()
     return InitializationResult.ok
 }()

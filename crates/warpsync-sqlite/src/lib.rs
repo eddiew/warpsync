@@ -12,8 +12,12 @@ pub use reactive::{
     extract_referenced_tables, ReactiveSqliteClient, SubscriptionId, TableChangeEvent,
     TableSubscriptionId,
 };
+pub use rusqlite;
 pub use schema::{
     apply_schema, apply_schema_sliced, is_valid_identifier, validate_schema, ColumnDef, ColumnType,
     IndexDef, SchemaDef, SchemaDiffReport, TableDef,
 };
-pub use store::{ApplyOutcome, LocalWriteResult, SqliteClientStore};
+pub use store::{
+    open_readonly_connection, query_raw_on_conn, query_rows_on_conn, query_rows_sql_on_conn,
+    ApplyOutcome, LocalWriteResult, RawQueryResult, SqliteClientStore,
+};

@@ -235,6 +235,28 @@ pub fn sqlite_to_json_typed(
     }
 }
 
+/// Converts a SQLite `ValueRef` directly into a standard raw SQLite JSON scalar:
+/// - `NULL` -> `null`
+/// - `INTEGER` -> JSON integer (including booleans stored as `0`/`1`)
+/// - `REAL` -> JSON float (non-finite -> `null`)
+/// - `TEXT` -> JSON string (including JSON columns stored as raw text)
+/// - `BLOB` -> base64-encoded JSON string
+pub fn sqlite_to_raw_json(value: ValueRef<'_>) -> JsonValue {
+    match value {
+        ValueRef::Null => JsonValue::Null,
+        ValueRef::Integer(i) => JsonValue::Number(i.into()),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        ValueRef::Text(b) => JsonValue::String(
+            std::str::from_utf8(b)
+                .map(str::to_owned)
+                .unwrap_or_else(|_| String::from_utf8_lossy(b).into_owned()),
+        ),
+        ValueRef::Blob(b) => JsonValue::String(base64_encode(b)),
+    }
+}
+
 /// Parses an optional SQLite column declared type into a special `ColumnType` override for
 /// dynamic `SELECT` decoding without allocating.
 pub(crate) fn parse_dynamic_decl_type(decl_type: Option<&str>) -> Option<ColumnType> {
@@ -261,21 +283,7 @@ pub(crate) fn sqlite_to_json_with_opt_type(
         return sqlite_to_json_typed(ct, value);
     }
 
-    match value {
-        ValueRef::Null => Ok(JsonValue::Null),
-        ValueRef::Integer(i) => Ok(JsonValue::Number(i.into())),
-        ValueRef::Real(f) => Ok(serde_json::Number::from_f64(f)
-            .map(JsonValue::Number)
-            .unwrap_or(JsonValue::Null)),
-        ValueRef::Text(bytes) => {
-            let s = match std::str::from_utf8(bytes) {
-                Ok(s) => s.to_owned(),
-                Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-            };
-            Ok(JsonValue::String(s))
-        }
-        ValueRef::Blob(bytes) => Ok(JsonValue::String(base64_encode(bytes))),
-    }
+    Ok(sqlite_to_raw_json(value))
 }
 
 /// Converts a SQLite `ValueRef` from an arbitrary `SELECT` statement using its optional declared type.
@@ -682,5 +690,23 @@ mod tests {
             json_to_sqlite("items", "created_at", ColumnType::Integer, &non_ts),
             Err(SqliteError::TypeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn sqlite_to_raw_json_maps_all_storage_classes_without_coercion() {
+        assert_eq!(sqlite_to_raw_json(ValueRef::Null), JsonValue::Null);
+        assert_eq!(sqlite_to_raw_json(ValueRef::Integer(0)), json!(0));
+        assert_eq!(sqlite_to_raw_json(ValueRef::Integer(1)), json!(1));
+        assert_eq!(sqlite_to_raw_json(ValueRef::Integer(-42)), json!(-42));
+        assert_eq!(sqlite_to_raw_json(ValueRef::Real(3.5)), json!(3.5));
+        assert_eq!(sqlite_to_raw_json(ValueRef::Real(f64::NAN)), JsonValue::Null);
+        assert_eq!(
+            sqlite_to_raw_json(ValueRef::Text(br#"{"a":1}"#)),
+            json!(r#"{"a":1}"#)
+        );
+        assert_eq!(
+            sqlite_to_raw_json(ValueRef::Blob(b"hello")),
+            json!("aGVsbG8=")
+        );
     }
 }

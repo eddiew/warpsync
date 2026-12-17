@@ -385,8 +385,11 @@ fn typed_queries_all_column_types_joins_indexes_and_unknown_columns() {
     assert_eq!(active_rows[0]["name"], json!("alpha"));
     assert_eq!(active_rows[0]["count"], json!(10));
     assert_eq!(active_rows[0]["score"], json!(3.5));
-    assert_eq!(active_rows[0]["active"], json!(true));
-    assert_eq!(active_rows[0]["meta"], json!({"nested": [1, "two", true]}));
+    assert_eq!(active_rows[0]["active"], json!(1));
+    assert_eq!(
+        serde_json::from_str::<Value>(active_rows[0]["meta"].as_str().unwrap()).unwrap(),
+        json!({"nested": [1, "two", true]})
+    );
     assert_eq!(active_rows[0]["raw"], json!("aGVsbG8="));
     assert_eq!(active_rows[0]["optional_note"], Value::Null);
 
@@ -398,9 +401,9 @@ fn typed_queries_all_column_types_joins_indexes_and_unknown_columns() {
         )
         .unwrap();
     assert_eq!(inactive_rows.len(), 1);
-    assert_eq!(inactive_rows[0]["active"], json!(false));
+    assert_eq!(inactive_rows[0]["active"], json!(0));
     assert_eq!(inactive_rows[0]["score"], Value::Null);
-    assert_eq!(inactive_rows[0]["meta"], json!([10, 20]));
+    assert_eq!(inactive_rows[0]["meta"], json!("[10,20]"));
     assert_eq!(inactive_rows[0]["raw"], json!("AAEC/w=="));
     assert_eq!(inactive_rows[0]["optional_note"], json!("has note"));
 
@@ -450,7 +453,7 @@ fn typed_queries_all_column_types_joins_indexes_and_unknown_columns() {
         .unwrap();
     assert_eq!(patched[0]["name"], json!("alpha"));
     assert_eq!(patched[0]["count"], json!(99));
-    assert_eq!(patched[0]["active"], json!(true));
+    assert_eq!(patched[0]["active"], json!(1));
 }
 
 // ============================================================================
@@ -648,7 +651,7 @@ fn optimistic_overlay_crash_recovery_confirm_and_reject() {
     assert_eq!(after_reopen.len(), 2);
     assert_eq!(after_reopen[0]["title"], json!("opt-1"));
     assert_eq!(after_reopen[0]["counter"], json!(999));
-    assert_eq!(after_reopen[0]["done"], json!(true));
+    assert_eq!(after_reopen[0]["done"], json!(1));
     assert_eq!(after_reopen[1]["id"], json!("t3"));
 
     // 1. Server confirms `req-confirm` with authoritative server values (counter=10, title="auth-1").
@@ -1642,7 +1645,10 @@ fn cold_bulk_snapshot_rebuilds_indexes_handles_duplicates_and_revokes_cleanly() 
     assert_eq!(updated.len(), 1);
     assert_eq!(updated[0]["code"], json!("C-0005-UPDATED"));
     assert_eq!(updated[0]["rank"], json!(9999));
-    assert_eq!(updated[0]["meta"], json!({"v": 9999, "updated": true}));
+    assert_eq!(
+        serde_json::from_str::<Value>(updated[0]["meta"].as_str().unwrap()).unwrap(),
+        json!({"v": 9999, "updated": true})
+    );
 
     // Both secondary indexes exist and schema diff remains idempotent.
     assert!(store.apply_schema(schema).unwrap().is_empty());
@@ -1736,7 +1742,7 @@ fn reactive_raw_cell_diffing_handles_grow_shrink_and_schema_col_count_change() {
         }))
         .unwrap();
     let e2 = rx.try_recv().unwrap();
-    assert_eq!(e2[1]["meta"], json!({"changed": 1}));
+    assert_eq!(e2[1]["meta"], json!(r#"{"changed":1}"#));
 
     // Shrink 2 -> 1 row -> must emit.
     client
@@ -1947,9 +1953,12 @@ fn source_name_aliasing_cold_bulk_incremental_tx_optimistic_and_schema_change() 
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["taskTitle"], json!("Item 0"));
     assert_eq!(rows[0]["createdAt"], json!(1000));
-    assert_eq!(rows[0]["isDone"], json!(false));
-    assert_eq!(rows[0]["metaJson"], json!({"idx": 0, "tags": ["a"]}));
-    assert_eq!(rows[1]["isDone"], json!(true));
+    assert_eq!(rows[0]["isDone"], json!(0));
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[0]["metaJson"].as_str().unwrap()).unwrap(),
+        json!({"idx": 0, "tags": ["a"]})
+    );
+    assert_eq!(rows[1]["isDone"], json!(1));
 
     // Verify `_sync_slice_rows` stores canonical LOCAL table name (`todoItems`).
     let slice_row_tables: Vec<String> = store
@@ -2042,7 +2051,7 @@ fn source_name_aliasing_cold_bulk_incremental_tx_optimistic_and_schema_change() 
     assert_eq!(after_tx.len(), 2);
     assert_eq!(after_tx[0]["id"], json!("id-0000"));
     assert_eq!(after_tx[0]["taskTitle"], json!("Patched 0"));
-    assert_eq!(after_tx[0]["isDone"], json!(true));
+    assert_eq!(after_tx[0]["isDone"], json!(1));
     assert_eq!(after_tx[1]["id"], json!("id-0002"));
     assert_eq!(after_tx[1]["taskTitle"], json!("Live 2"));
 
@@ -2451,7 +2460,10 @@ fn colocated_local_tables_fts5_joins_reactive_and_authorizer_guard() {
         "ALTER TABLE tasks ADD COLUMN evil TEXT",
         "CREATE INDEX idx_evil ON tasks (title)",
         "DROP INDEX idx_tasks_counter",
-        "CREATE TRIGGER trig_evil AFTER INSERT ON tasks BEGIN SELECT 1; END",
+        "CREATE TRIGGER trig_evil AFTER INSERT ON tasks BEGIN UPDATE tasks SET title = 'hacked' WHERE id = NEW.id; END",
+        "CREATE TRIGGER _sync_evil AFTER INSERT ON tasks BEGIN SELECT 1; END",
+        "CREATE TRIGGER warpsync_evil AFTER INSERT ON tasks BEGIN SELECT 1; END",
+        "CREATE TRIGGER trig_meta AFTER INSERT ON _sync_cursors BEGIN SELECT 1; END",
         "DELETE FROM _sync_cursors",
         "INSERT INTO _sync_cursors (slice, cursor, updated_at) VALUES ('x', 1, 0)",
         "UPDATE _sync_meta SET value = 'bad'",
@@ -3182,5 +3194,304 @@ fn execute_local_dml_cache_invalidation_ddl_triggers_and_schema_updates() {
         client.subscription_count(),
         0,
         "callback returning false must prune subscription immediately"
+    );
+}
+
+// ============================================================================
+// 12. Stage 1 (v0.2.0): Diff Triggers on Synced Tables, query_raw,
+//     execute_local_many, execute_unchecked, and Interactive Transactions
+// ============================================================================
+
+#[test]
+fn diff_triggers_on_synced_tables_allowed_for_local_writes_and_denied_for_synced_writes() {
+    let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+
+    // Create local diff table `_ws_diff` and AFTER INSERT/UPDATE/DELETE triggers on synced `tasks`.
+    store
+        .execute_local_batch(
+            "CREATE TABLE _ws_diff (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                op TEXT NOT NULL,
+                row_id TEXT NOT NULL,
+                title TEXT
+             );
+             CREATE TRIGGER diff_tasks_ins AFTER INSERT ON tasks
+             BEGIN
+                 INSERT INTO _ws_diff (op, row_id, title) VALUES ('ins', NEW.id, NEW.title);
+             END;
+             CREATE TRIGGER diff_tasks_upd AFTER UPDATE ON tasks
+             BEGIN
+                 INSERT INTO _ws_diff (op, row_id, title) VALUES ('upd', NEW.id, NEW.title);
+             END;
+             CREATE TRIGGER diff_tasks_del AFTER DELETE ON tasks
+             BEGIN
+                 INSERT INTO _ws_diff (op, row_id, title) VALUES ('del', OLD.id, OLD.title);
+             END;",
+        )
+        .unwrap();
+
+    // Apply sync snapshot & live delta transactions — diff triggers must fire automatically!
+    store.apply_frame(ready(&["slice:a"])).unwrap();
+    store
+        .apply_frames_batch(snapshot_frames(
+            "slice:a",
+            1,
+            "tasks",
+            vec![("t1", row(&[("title", json!("Init")), ("counter", json!(1))]))],
+            vec![],
+        ))
+        .unwrap();
+    store
+        .apply_frame(ServerFrame::Tx(CommittedTx {
+            tx_id: 2,
+            slice: SliceId::new("slice:a"),
+            cursor: 2,
+            request_id: None,
+            ops: vec![RowOp::Patch {
+                table: "tasks".into(),
+                id: "t1".into(),
+                fields: row(&[("title", json!("Updated"))]),
+            }],
+        }))
+        .unwrap();
+    store
+        .apply_frame(ServerFrame::Tx(CommittedTx {
+            tx_id: 3,
+            slice: SliceId::new("slice:a"),
+            cursor: 3,
+            request_id: None,
+            ops: vec![RowOp::Delete {
+                table: "tasks".into(),
+                id: "t1".into(),
+            }],
+        }))
+        .unwrap();
+
+    let diffs = store
+        .query_raw("SELECT op, row_id, title FROM _ws_diff ORDER BY seq ASC", &[])
+        .unwrap();
+    assert_eq!(diffs.column_names, vec!["op", "row_id", "title"]);
+    assert_eq!(
+        diffs.rows,
+        vec![
+            vec![json!("ins"), json!("t1"), json!("Init")],
+            vec![json!("upd"), json!("t1"), json!("Updated")],
+            vec![json!("del"), json!("t1"), json!("Updated")],
+        ]
+    );
+
+    // Dropping user triggers on synced tables is allowed.
+    store.execute_local("DROP TRIGGER diff_tasks_del", &[]).unwrap();
+
+    // Creating a trigger on `tasks` whose body mutates `tasks` MUST still be denied!
+    for evil_sql in [
+        "CREATE TRIGGER bad_ins AFTER INSERT ON tasks BEGIN INSERT INTO tasks (id, title, counter) VALUES ('x', 'y', 1); END",
+        "CREATE TRIGGER bad_upd AFTER INSERT ON tasks BEGIN UPDATE tasks SET title = 'hacked' WHERE id = NEW.id; END",
+        "CREATE TRIGGER bad_del AFTER INSERT ON tasks BEGIN DELETE FROM tasks WHERE id = NEW.id; END",
+        "CREATE TRIGGER bad_meta AFTER INSERT ON tasks BEGIN DELETE FROM _sync_cursors; END",
+        "CREATE TRIGGER _sync_reserved AFTER INSERT ON tasks BEGIN INSERT INTO _ws_diff (op, row_id, title) VALUES ('x', NEW.id, NEW.title); END",
+        "CREATE TRIGGER warpsync_reserved AFTER INSERT ON tasks BEGIN INSERT INTO _ws_diff (op, row_id, title) VALUES ('x', NEW.id, NEW.title); END",
+        "CREATE TRIGGER on_internal AFTER INSERT ON _sync_cursors BEGIN INSERT INTO _ws_diff (op, row_id, title) VALUES ('x', '1', 'a'); END",
+    ] {
+        let err = store.execute_local(evil_sql, &[]).unwrap_err();
+        assert!(
+            matches!(err, SqliteError::ProtectedTableWrite { .. }),
+            "expected ProtectedTableWrite for `{evil_sql}`, got {err:?}"
+        );
+    }
+
+    // Verify none of the rejected triggers remained installed in sqlite_master.
+    let remaining_bad = store
+        .query_raw(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'bad_%'",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        remaining_bad.rows.is_empty(),
+        "rejected triggers must be cleaned up: {:?}",
+        remaining_bad.rows
+    );
+}
+
+#[test]
+fn query_raw_execute_local_many_execute_unchecked_and_interactive_tx() {
+    let mut client = ReactiveSqliteClient::new(
+        SqliteClientStore::open_in_memory(basic_schema()).unwrap(),
+    );
+
+    client
+        .execute_local(
+            "CREATE TABLE local_items (id TEXT PRIMARY KEY NOT NULL, score INTEGER NOT NULL, active BOOLEAN NOT NULL)",
+            &[],
+        )
+        .unwrap();
+
+    let table_events: Arc<Mutex<Vec<BTreeSet<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = Arc::clone(&table_events);
+    client.subscribe_tables(None, move |ev| {
+        ev_sink.lock().unwrap().push(ev.tables.clone());
+    });
+
+    // 1. execute_local_many (empty is a no-op; non-empty wraps in atomic tx when autocommit).
+    let empty_res = client
+        .execute_local_many("INSERT INTO local_items (id, score, active) VALUES (?1, ?2, ?3)", &[])
+        .unwrap();
+    assert_eq!(empty_res.rows_affected, 0);
+    assert!(empty_res.touched_tables.is_empty());
+
+    let many_res = client
+        .execute_local_many(
+            "INSERT INTO local_items (id, score, active) VALUES (?1, ?2, ?3)",
+            &[
+                vec![json!("a"), json!(10), json!(true)],
+                vec![json!("b"), json!(20), json!(false)],
+                vec![json!("c"), json!(30), json!(true)],
+            ],
+        )
+        .unwrap();
+    assert_eq!(many_res.rows_affected, 3);
+    assert_eq!(
+        many_res.touched_tables,
+        BTreeSet::from(["local_items".to_string()])
+    );
+    assert_eq!(table_events.lock().unwrap().len(), 1);
+
+    // Atomic rollback of execute_local_many when a later row violates PRIMARY KEY.
+    let dup_err = client.execute_local_many(
+        "INSERT INTO local_items (id, score, active) VALUES (?1, ?2, ?3)",
+        &[
+            vec![json!("d"), json!(40), json!(true)],
+            vec![json!("a"), json!(99), json!(false)], // duplicate PK -> rolls back 'd' too!
+        ],
+    );
+    assert!(dup_err.is_err());
+
+    // query_raw returns positional columns & raw SQLite scalar JSON values (0/1 for booleans).
+    let raw = client
+        .query_raw(
+            "SELECT id, score, active FROM local_items ORDER BY id ASC",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(raw.column_names, vec!["id", "score", "active"]);
+    assert_eq!(
+        raw.rows,
+        vec![
+            vec![json!("a"), json!(10), json!(1)],
+            vec![json!("b"), json!(20), json!(0)],
+            vec![json!("c"), json!(30), json!(1)],
+        ]
+    );
+
+    // execute_local_many still rejects writes to synced tables.
+    let protected_err = client
+        .execute_local_many(
+            "INSERT INTO tasks (id, title, counter) VALUES (?1, ?2, ?3)",
+            &[vec![json!("t1"), json!("nope"), json!(1)]],
+        )
+        .unwrap_err();
+    assert!(matches!(protected_err, SqliteError::ProtectedTableWrite { .. }));
+
+    // 2. execute_unchecked & execute_unchecked_many allow seeding synced tables and notify watchers!
+    let (_sub_id, rx) = client
+        .subscribe("SELECT id, title FROM tasks ORDER BY id", vec![], None)
+        .unwrap();
+    assert!(rx.try_recv().unwrap().is_empty());
+
+    let u1 = client
+        .execute_unchecked(
+            "INSERT INTO tasks (id, title, counter) VALUES (?1, ?2, ?3)",
+            &[json!("t1"), json!("Seeded 1"), json!(1)],
+        )
+        .unwrap();
+    assert_eq!(u1.rows_affected, 1);
+    assert_eq!(u1.touched_tables, BTreeSet::from(["tasks".to_string()]));
+    let reactive_after_u1 = rx.try_recv().unwrap();
+    assert_eq!(reactive_after_u1.len(), 1);
+    assert_eq!(reactive_after_u1[0]["title"], json!("Seeded 1"));
+
+    let u_many = client
+        .execute_unchecked_many(
+            "INSERT INTO tasks (id, title, counter) VALUES (?1, ?2, ?3)",
+            &[
+                vec![json!("t2"), json!("Seeded 2"), json!(2)],
+                vec![json!("t3"), json!("Seeded 3"), json!(3)],
+            ],
+        )
+        .unwrap();
+    assert_eq!(u_many.rows_affected, 2);
+    assert_eq!(u_many.touched_tables, BTreeSet::from(["tasks".to_string()]));
+    let reactive_after_u_many = rx.try_recv().unwrap();
+    assert_eq!(reactive_after_u_many.len(), 3);
+
+    // 3. Interactive transactions: deferred notifications until commit_tx_and_notify, no nested BEGIN,
+    //    apply_schema works inside an active tx, and rollback emits zero notifications!
+    table_events.lock().unwrap().clear();
+    assert!(!client.in_transaction());
+    client.begin_immediate().unwrap();
+    assert!(client.in_transaction());
+
+    let w1 = client
+        .execute_local(
+            "INSERT INTO local_items (id, score, active) VALUES (?1, ?2, ?3)",
+            &[json!("tx-rollback"), json!(1), json!(true)],
+        )
+        .unwrap();
+    assert_eq!(w1.rows_affected, 1);
+    assert!(
+        table_events.lock().unwrap().is_empty(),
+        "must not emit table notifications before commit"
+    );
+    client.rollback_tx().unwrap();
+    assert!(!client.in_transaction());
+    assert!(table_events.lock().unwrap().is_empty());
+    assert_eq!(
+        client
+            .query_raw(
+                "SELECT id FROM local_items WHERE id = 'tx-rollback'",
+                &[],
+            )
+            .unwrap()
+            .rows
+            .len(),
+        0
+    );
+
+    // Commit path + execute_local_many + apply_schema inside an active interactive tx!
+    client.begin_immediate().unwrap();
+    let mut touched = BTreeSet::new();
+    let w2 = client
+        .execute_local_many(
+            "INSERT INTO local_items (id, score, active) VALUES (?1, ?2, ?3)",
+            &[
+                vec![json!("tx-1"), json!(100), json!(true)],
+                vec![json!("tx-2"), json!(200), json!(false)],
+            ],
+        )
+        .unwrap();
+    touched.extend(w2.touched_tables);
+
+    // apply_schema inside interactive tx uses SAVEPOINT instead of nested BEGIN IMMEDIATE.
+    let mut expanded = basic_schema();
+    expanded.tables[0]
+        .columns
+        .push(ColumnDef::new("extra_note", ColumnType::Text, true));
+    let report = client.apply_schema(expanded).unwrap();
+    assert_eq!(
+        report.added_columns,
+        vec![("tasks".to_string(), "extra_note".to_string())]
+    );
+    assert!(table_events.lock().unwrap().is_empty());
+
+    client.commit_tx_and_notify(&touched).unwrap();
+    assert!(!client.in_transaction());
+    assert_eq!(table_events.lock().unwrap().len(), 1);
+    assert_eq!(
+        client
+            .query_raw("SELECT COUNT(*) FROM local_items", &[])
+            .unwrap()
+            .rows,
+        vec![vec![json!(5)]]
     );
 }

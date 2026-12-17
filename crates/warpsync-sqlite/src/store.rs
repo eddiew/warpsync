@@ -1,6 +1,6 @@
 use crate::codec::{
-    json_to_sql_output, parse_dynamic_decl_type, sqlite_to_json_typed,
-    sqlite_to_json_with_opt_type, write_sqlite_val_as_json, SqlValue,
+    json_to_sql_output, sqlite_to_json_typed, sqlite_to_raw_json, write_sqlite_val_as_json,
+    SqlValue,
 };
 use crate::error::SqliteError;
 use crate::schema::{
@@ -10,16 +10,17 @@ use crate::schema::{
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Null, ToSqlOutput, Value as RusqliteValue, ValueRef};
 use rusqlite::{
-    params, params_from_iter, Connection, OptionalExtension, Statement, Transaction,
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Statement, Transaction,
     TransactionBehavior,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use warpsync_protocol::{
     CommittedTx, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
 };
@@ -116,6 +117,118 @@ pub struct LocalWriteResult {
     pub rows_affected: usize,
     /// Local table names written to or altered by the statement(s).
     pub touched_tables: BTreeSet<String>,
+}
+
+/// Positional column-oriented result of a raw SQL query (`query_raw`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawQueryResult {
+    pub column_names: Vec<String>,
+    pub rows: Vec<Vec<JsonValue>>,
+}
+
+/// Opens a read-only SQLite connection configured for concurrent WAL reads (used by read pools).
+pub fn open_readonly_connection(path: impl AsRef<Path>) -> Result<Connection, SqliteError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+    conn.busy_timeout(Duration::from_millis(10_000))?;
+    conn.execute_batch(
+        "PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16384;",
+    )?;
+    Ok(conn)
+}
+
+/// Executes a SQL query on an arbitrary `rusqlite::Connection` using JSON bind parameters
+/// and returns each row as a `RowMap` (column name -> raw SQLite JSON scalar).
+pub fn query_rows_on_conn(
+    conn: &Connection,
+    sql: &str,
+    params: &[JsonValue],
+) -> Result<Vec<RowMap>, SqliteError> {
+    let converted: Vec<ToSqlOutput<'_>> = params
+        .iter()
+        .map(json_param_to_sql)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let col_names: Vec<String> = stmt
+        .columns()
+        .into_iter()
+        .map(|c| c.name().to_string())
+        .collect();
+
+    let mut rows_out = Vec::with_capacity(16);
+    let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+    while let Some(row) = rows.next()? {
+        let mut map = RowMap::new();
+        for (idx, name) in col_names.iter().enumerate() {
+            let val_ref = row.get_ref(idx)?;
+            map.insert(name.clone(), sqlite_to_raw_json(val_ref));
+        }
+        rows_out.push(map);
+    }
+    Ok(rows_out)
+}
+
+/// Executes a SQL query on an arbitrary `rusqlite::Connection` using `SqlValue` parameters
+/// and returns each row as a `RowMap` (column name -> raw SQLite JSON scalar).
+pub fn query_rows_sql_on_conn(
+    conn: &Connection,
+    sql: &str,
+    params: &[SqlValue],
+) -> Result<Vec<RowMap>, SqliteError> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let col_names: Vec<String> = stmt
+        .columns()
+        .into_iter()
+        .map(|c| c.name().to_string())
+        .collect();
+
+    let mut rows_out = Vec::with_capacity(16);
+    let mut rows = stmt.query(params_from_iter(params.iter()))?;
+    while let Some(row) = rows.next()? {
+        let mut map = RowMap::new();
+        for (idx, name) in col_names.iter().enumerate() {
+            let val_ref = row.get_ref(idx)?;
+            map.insert(name.clone(), sqlite_to_raw_json(val_ref));
+        }
+        rows_out.push(map);
+    }
+    Ok(rows_out)
+}
+
+/// Executes a SQL query on an arbitrary `rusqlite::Connection` using JSON bind parameters
+/// and returns column names + positional raw SQLite JSON scalar row arrays.
+pub fn query_raw_on_conn(
+    conn: &Connection,
+    sql: &str,
+    params: &[JsonValue],
+) -> Result<RawQueryResult, SqliteError> {
+    let converted: Vec<ToSqlOutput<'_>> = params
+        .iter()
+        .map(json_param_to_sql)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let col_count = stmt.column_count();
+    let mut column_names = Vec::with_capacity(col_count);
+    for col in stmt.columns() {
+        column_names.push(col.name().to_string());
+    }
+
+    let mut rows_out = Vec::with_capacity(16);
+    let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+    while let Some(row) = rows.next()? {
+        let mut vals = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            let val_ref = row.get_ref(idx)?;
+            vals.push(sqlite_to_raw_json(val_ref));
+        }
+        rows_out.push(vals);
+    }
+    Ok(RawQueryResult {
+        column_names,
+        rows: rows_out,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1449,25 +1562,56 @@ impl SqliteClientStore {
     /// Executes a typed SQL query against the local SQLite database and returns each row
     /// as a `RowMap` (column name -> typed JSON value).
     pub fn query_rows(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<RowMap>, SqliteError> {
-        let mut stmt = self.conn.prepare_cached(sql)?;
-        let col_meta: Vec<(String, Option<ColumnType>)> = stmt
-            .columns()
-            .into_iter()
-            .map(|c| (c.name().to_string(), parse_dynamic_decl_type(c.decl_type())))
-            .collect();
+        query_rows_sql_on_conn(&self.conn, sql, params)
+    }
 
-        let mut rows_out = Vec::with_capacity(16);
-        let mut rows = stmt.query(params_from_iter(params.iter()))?;
-        while let Some(row) = rows.next()? {
-            let mut map = RowMap::new();
-            for (idx, (name, col_type)) in col_meta.iter().enumerate() {
-                let val_ref = row.get_ref(idx)?;
-                let json_val = sqlite_to_json_with_opt_type(*col_type, val_ref)?;
-                map.insert(name.clone(), json_val);
-            }
-            rows_out.push(map);
+    /// Executes a typed SQL query using JSON bind parameters and returns each row as a `RowMap`.
+    pub fn query_rows_json(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<Vec<RowMap>, SqliteError> {
+        query_rows_on_conn(&self.conn, sql, params)
+    }
+
+    /// Executes a typed SQL query using JSON bind parameters and returns positional columns + rows.
+    pub fn query_raw(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<RawQueryResult, SqliteError> {
+        query_raw_on_conn(&self.conn, sql, params)
+    }
+
+    /// Begins an `IMMEDIATE` transaction on the underlying SQLite connection.
+    pub fn begin_immediate(&mut self) -> Result<(), SqliteError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Begins a `DEFERRED` read transaction on the underlying SQLite connection.
+    pub fn begin_deferred(&mut self) -> Result<(), SqliteError> {
+        self.conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(())
+    }
+
+    /// Commits the active explicit SQLite transaction.
+    pub fn commit_tx(&mut self) -> Result<(), SqliteError> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    /// Rolls back the active explicit SQLite transaction (no-op if not in a transaction).
+    pub fn rollback_tx(&mut self) -> Result<(), SqliteError> {
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK")?;
         }
-        Ok(rows_out)
+        Ok(())
+    }
+
+    /// Returns `true` if the underlying SQLite connection is currently inside an explicit transaction.
+    pub fn in_transaction(&self) -> bool {
+        !self.conn.is_autocommit()
     }
 
     /// Evaluates a reactive SQL query against cached raw SQLite cells in a single pass.
@@ -1549,19 +1693,17 @@ impl SqliteClientStore {
             return Ok(Some(vec![RowMap::new(); row_count]));
         }
 
-        let col_meta: Vec<(String, Option<ColumnType>)> = stmt
+        let col_names: Vec<String> = stmt
             .columns()
             .into_iter()
-            .map(|c| (c.name().to_string(), parse_dynamic_decl_type(c.decl_type())))
+            .map(|c| c.name().to_string())
             .collect();
 
         let mut rows_out = Vec::with_capacity(row_count);
         for row_cells in prev_cells.chunks_exact(col_count) {
             let mut map = RowMap::new();
-            for (idx, (name, col_type)) in col_meta.iter().enumerate() {
-                let json_val =
-                    sqlite_to_json_with_opt_type(*col_type, row_cells[idx].as_value_ref())?;
-                map.insert(name.clone(), json_val);
+            for (idx, name) in col_names.iter().enumerate() {
+                map.insert(name.clone(), sqlite_to_raw_json(row_cells[idx].as_value_ref()));
             }
             rows_out.push(map);
         }
@@ -1624,7 +1766,7 @@ impl SqliteClientStore {
         })();
         drop(guard);
 
-        let (violation, touched_tables, saw_ddl) = {
+        let (violation, touched_tables, saw_ddl, created_synced_triggers) = {
             let mut st = self
                 .authorizer_state
                 .lock()
@@ -1633,6 +1775,7 @@ impl SqliteClientStore {
                 st.violation.take(),
                 std::mem::take(&mut st.touched_tables),
                 st.saw_ddl,
+                std::mem::take(&mut st.created_synced_triggers),
             )
         };
         if saw_ddl {
@@ -1642,6 +1785,15 @@ impl SqliteClientStore {
             return Err(SqliteError::ProtectedTableWrite { table, action });
         }
         let rows_affected = exec_res?;
+        if !created_synced_triggers.is_empty() {
+            validate_synced_triggers_on_conn(
+                &self.conn,
+                &self.schema,
+                &self.protected_catalog,
+                &created_synced_triggers,
+                true,
+            )?;
+        }
         if single_stmt && !saw_ddl {
             if self.validated_local_dml.len() >= VALIDATED_LOCAL_DML_CACHE_CAPACITY {
                 self.validated_local_dml.clear();
@@ -1649,6 +1801,213 @@ impl SqliteClientStore {
             self.validated_local_dml
                 .insert(sql.to_string(), touched_tables.clone());
         }
+        Ok(LocalWriteResult {
+            rows_affected,
+            touched_tables,
+        })
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `param_rows` with authorizer
+    /// protection.
+    ///
+    /// If not already inside an interactive transaction (`!in_transaction()`), wraps execution in
+    /// `BEGIN IMMEDIATE ... COMMIT` (rolling back on error); if already inside a transaction, runs
+    /// directly inside the active transaction.
+    pub fn execute_local_many(
+        &mut self,
+        sql: &str,
+        param_rows: &[Vec<JsonValue>],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        if param_rows.is_empty() {
+            return Ok(LocalWriteResult::default());
+        }
+
+        let guard = install_local_authorizer(
+            &mut self.conn,
+            Arc::clone(&self.protected_catalog),
+            Arc::clone(&self.authorizer_state),
+        );
+        let started_tx = guard.conn.is_autocommit();
+        let exec_res: Result<usize, SqliteError> = (|| {
+            if started_tx {
+                guard.conn.execute_batch("BEGIN IMMEDIATE")?;
+            }
+            let mut stmt = guard.conn.prepare(sql)?;
+            let mut total_affected = 0usize;
+            for row_params in param_rows {
+                let converted: Vec<ToSqlOutput<'_>> = row_params
+                    .iter()
+                    .map(json_param_to_sql)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if stmt.column_count() > 0 {
+                    let before = guard.conn.total_changes();
+                    let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+                    while rows.next()?.is_some() {}
+                    total_affected += guard.conn.total_changes().saturating_sub(before) as usize;
+                } else {
+                    total_affected += stmt.execute(params_from_iter(converted.iter()))?;
+                }
+            }
+            Ok(total_affected)
+        })();
+        if exec_res.is_err() && started_tx && !guard.conn.is_autocommit() {
+            let _ = guard.conn.execute_batch("ROLLBACK");
+        }
+        drop(guard);
+
+        let (violation, touched_tables, saw_ddl, created_synced_triggers) = {
+            let mut st = self
+                .authorizer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                st.violation.take(),
+                std::mem::take(&mut st.touched_tables),
+                st.saw_ddl,
+                std::mem::take(&mut st.created_synced_triggers),
+            )
+        };
+        if saw_ddl {
+            self.validated_local_dml.clear();
+        }
+        if let Some((table, action)) = violation {
+            if started_tx && !self.conn.is_autocommit() {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            return Err(SqliteError::ProtectedTableWrite { table, action });
+        }
+        let rows_affected = exec_res?;
+        if !created_synced_triggers.is_empty() {
+            if let Err(err) = validate_synced_triggers_on_conn(
+                &self.conn,
+                &self.schema,
+                &self.protected_catalog,
+                &created_synced_triggers,
+                !started_tx,
+            ) {
+                if started_tx && !self.conn.is_autocommit() {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+                return Err(err);
+            }
+        }
+        if started_tx {
+            self.conn.execute_batch("COMMIT")?;
+        }
+        Ok(LocalWriteResult {
+            rows_affected,
+            touched_tables,
+        })
+    }
+
+    /// Executes a SQL statement without synced-table write denial (explicit test/migration escape
+    /// hatch), using an observer authorizer to track `touched_tables` and invalidate cached DML on
+    /// DDL so reactive queries and table listeners remain accurate.
+    pub fn execute_unchecked(
+        &mut self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        let converted: Vec<ToSqlOutput<'_>> = params
+            .iter()
+            .map(json_param_to_sql)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let guard = install_observer_authorizer(
+            &mut self.conn,
+            Arc::clone(&self.authorizer_state),
+        );
+        let exec_res: Result<usize, SqliteError> = (|| {
+            let before = guard.conn.total_changes();
+            let mut stmt = guard.conn.prepare(sql)?;
+            if stmt.column_count() > 0 {
+                let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+                while rows.next()?.is_some() {}
+                Ok(guard.conn.total_changes().saturating_sub(before) as usize)
+            } else {
+                let n = stmt.execute(params_from_iter(converted.iter()))?;
+                Ok(n)
+            }
+        })();
+        drop(guard);
+
+        let (touched_tables, saw_ddl) = {
+            let mut st = self
+                .authorizer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut st.touched_tables), st.saw_ddl)
+        };
+        if saw_ddl {
+            self.validated_local_dml.clear();
+        }
+        let rows_affected = exec_res?;
+        Ok(LocalWriteResult {
+            rows_affected,
+            touched_tables,
+        })
+    }
+
+    /// Executes a parameterized SQL statement once per row in `param_rows` without synced-table
+    /// write denial (explicit test/migration escape hatch), tracking `touched_tables` via an
+    /// observer authorizer.
+    ///
+    /// Wraps execution in `BEGIN IMMEDIATE ... COMMIT` when not already inside a transaction.
+    pub fn execute_unchecked_many(
+        &mut self,
+        sql: &str,
+        param_rows: &[Vec<JsonValue>],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        if param_rows.is_empty() {
+            return Ok(LocalWriteResult::default());
+        }
+
+        let guard = install_observer_authorizer(
+            &mut self.conn,
+            Arc::clone(&self.authorizer_state),
+        );
+        let started_tx = guard.conn.is_autocommit();
+        let exec_res: Result<usize, SqliteError> = (|| {
+            if started_tx {
+                guard.conn.execute_batch("BEGIN IMMEDIATE")?;
+            }
+            let mut stmt = guard.conn.prepare(sql)?;
+            let mut total_affected = 0usize;
+            for row_params in param_rows {
+                let converted: Vec<ToSqlOutput<'_>> = row_params
+                    .iter()
+                    .map(json_param_to_sql)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if stmt.column_count() > 0 {
+                    let before = guard.conn.total_changes();
+                    let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+                    while rows.next()?.is_some() {}
+                    total_affected += guard.conn.total_changes().saturating_sub(before) as usize;
+                } else {
+                    total_affected += stmt.execute(params_from_iter(converted.iter()))?;
+                }
+            }
+            if started_tx {
+                guard.conn.execute_batch("COMMIT")?;
+            }
+            Ok(total_affected)
+        })();
+        if exec_res.is_err() && started_tx && !guard.conn.is_autocommit() {
+            let _ = guard.conn.execute_batch("ROLLBACK");
+        }
+        drop(guard);
+
+        let (touched_tables, saw_ddl) = {
+            let mut st = self
+                .authorizer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut st.touched_tables), st.saw_ddl)
+        };
+        if saw_ddl {
+            self.validated_local_dml.clear();
+        }
+        let rows_affected = exec_res?;
         Ok(LocalWriteResult {
             rows_affected,
             touched_tables,
@@ -1672,17 +2031,30 @@ impl SqliteClientStore {
         // cached validations behind.
         self.validated_local_dml.clear();
 
-        let (violation, touched_tables) = {
+        let (violation, touched_tables, created_synced_triggers) = {
             let mut st = self
                 .authorizer_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            (st.violation.take(), std::mem::take(&mut st.touched_tables))
+            (
+                st.violation.take(),
+                std::mem::take(&mut st.touched_tables),
+                std::mem::take(&mut st.created_synced_triggers),
+            )
         };
         if let Some((table, action)) = violation {
             return Err(SqliteError::ProtectedTableWrite { table, action });
         }
         exec_res?;
+        if !created_synced_triggers.is_empty() {
+            validate_synced_triggers_on_conn(
+                &self.conn,
+                &self.schema,
+                &self.protected_catalog,
+                &created_synced_triggers,
+                true,
+            )?;
+        }
         Ok(LocalWriteResult {
             rows_affected,
             touched_tables,
@@ -1696,9 +2068,11 @@ impl SqliteClientStore {
         F: FnOnce(&Transaction<'_>) -> Result<T, SqliteError>,
     {
         let state = Arc::clone(&self.authorizer_state);
+        let protected = Arc::clone(&self.protected_catalog);
+        let schema = self.schema.clone();
         let guard = install_local_authorizer(
             &mut self.conn,
-            Arc::clone(&self.protected_catalog),
+            Arc::clone(&protected),
             Arc::clone(&state),
         );
         let tx_res: Result<T, SqliteError> = (|| {
@@ -1706,11 +2080,21 @@ impl SqliteClientStore {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let val = f(&tx)?;
-            {
+            let created_synced_triggers = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((table, action)) = st.violation.take() {
                     return Err(SqliteError::ProtectedTableWrite { table, action });
                 }
+                std::mem::take(&mut st.created_synced_triggers)
+            };
+            if !created_synced_triggers.is_empty() {
+                validate_synced_triggers_on_conn(
+                    &tx,
+                    &schema,
+                    &protected,
+                    &created_synced_triggers,
+                    false,
+                )?;
             }
             tx.commit()?;
             Ok(val)
@@ -2467,6 +2851,11 @@ impl ProtectedCatalog {
     }
 
     #[inline]
+    fn is_synced_table(&self, name: &str) -> bool {
+        with_ascii_lower(name, |lower| self.tables.contains(lower))
+    }
+
+    #[inline]
     fn is_protected_table(&self, name: &str) -> bool {
         with_ascii_lower(name, |lower| {
             self.tables.contains(lower)
@@ -2483,6 +2872,20 @@ impl ProtectedCatalog {
                 || lower.starts_with("idx_sync_")
         })
     }
+}
+
+#[inline]
+fn is_internal_or_system_table(name: &str) -> bool {
+    with_ascii_lower(name, |lower| {
+        lower.starts_with("_sync_") || lower.starts_with("sqlite_")
+    })
+}
+
+#[inline]
+fn is_reserved_trigger_name(name: &str) -> bool {
+    with_ascii_lower(name, |lower| {
+        lower.starts_with("_sync_") || lower.starts_with("warpsync_")
+    })
 }
 
 #[inline]
@@ -2512,11 +2915,25 @@ impl Drop for AuthorizerGuard<'_> {
     }
 }
 
+struct ReadAuthorizerGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl Drop for ReadAuthorizerGuard<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
 #[derive(Default)]
 struct AuthorizerState {
     violation: Option<(String, String)>,
     touched_tables: BTreeSet<String>,
     saw_ddl: bool,
+    /// `(table_name, trigger_name, is_temp)` for triggers created on synced tables, which must be
+    /// compile-probed to ensure their body never mutates a protected table.
+    created_synced_triggers: Vec<(String, String, bool)>,
 }
 
 impl AuthorizerState {
@@ -2524,6 +2941,7 @@ impl AuthorizerState {
         self.violation = None;
         self.touched_tables.clear();
         self.saw_ddl = false;
+        self.created_synced_triggers.clear();
     }
 }
 
@@ -2713,25 +3131,72 @@ fn install_local_authorizer<'a>(
                     Authorization::Allow
                 }
             }
-            AuthAction::CreateTrigger { table_name, .. }
-            | AuthAction::CreateTempTrigger { table_name, .. } => {
+            AuthAction::CreateTrigger {
+                trigger_name,
+                table_name,
+            } => {
                 record_ddl();
-                if protected.is_protected_table(table_name) {
+                if is_internal_or_system_table(table_name)
+                    || is_reserved_trigger_name(trigger_name)
+                {
                     record_violation(table_name, "CREATE TRIGGER");
                     Authorization::Deny
                 } else {
-                    record_touched(table_name);
+                    if protected.is_synced_table(table_name) {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.created_synced_triggers.push((
+                            table_name.to_string(),
+                            trigger_name.to_string(),
+                            false,
+                        ));
+                    } else {
+                        record_touched(table_name);
+                    }
                     Authorization::Allow
                 }
             }
-            AuthAction::DropTrigger { table_name, .. }
-            | AuthAction::DropTempTrigger { table_name, .. } => {
+            AuthAction::CreateTempTrigger {
+                trigger_name,
+                table_name,
+            } => {
                 record_ddl();
-                if protected.is_protected_table(table_name) {
+                if is_internal_or_system_table(table_name)
+                    || is_reserved_trigger_name(trigger_name)
+                {
+                    record_violation(table_name, "CREATE TRIGGER");
+                    Authorization::Deny
+                } else {
+                    if protected.is_synced_table(table_name) {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.created_synced_triggers.push((
+                            table_name.to_string(),
+                            trigger_name.to_string(),
+                            true,
+                        ));
+                    } else {
+                        record_touched(table_name);
+                    }
+                    Authorization::Allow
+                }
+            }
+            AuthAction::DropTrigger {
+                trigger_name,
+                table_name,
+            }
+            | AuthAction::DropTempTrigger {
+                trigger_name,
+                table_name,
+            } => {
+                record_ddl();
+                if is_internal_or_system_table(table_name)
+                    || is_reserved_trigger_name(trigger_name)
+                {
                     record_violation(table_name, "DROP TRIGGER");
                     Authorization::Deny
                 } else {
-                    record_touched(table_name);
+                    if !protected.is_synced_table(table_name) {
+                        record_touched(table_name);
+                    }
                     Authorization::Allow
                 }
             }
@@ -2790,6 +3255,215 @@ fn install_local_authorizer<'a>(
     }));
 
     AuthorizerGuard { conn }
+}
+
+/// Installs an observer-only authorizer that permits writes to synced tables (explicit escape
+/// hatch) while still recording touched tables and DDL activity.
+fn install_observer_authorizer<'a>(
+    conn: &'a mut Connection,
+    state: Arc<Mutex<AuthorizerState>>,
+) -> AuthorizerGuard<'a> {
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.reset();
+    }
+
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
+        let record_touched = |table: &str| {
+            if !is_sqlite_internal_catalog(table) && !is_internal_or_system_table(table) {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.touched_tables.insert(table.to_string());
+            }
+        };
+        let record_ddl = || {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.saw_ddl = true;
+        };
+
+        match ctx.action {
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name } => {
+                record_touched(table_name);
+                Authorization::Allow
+            }
+            AuthAction::CreateTable { table_name }
+            | AuthAction::DropTable { table_name }
+            | AuthAction::AlterTable { table_name, .. }
+            | AuthAction::CreateVtable { table_name, .. }
+            | AuthAction::DropVtable { table_name, .. }
+            | AuthAction::CreateIndex { table_name, .. }
+            | AuthAction::CreateTempIndex { table_name, .. }
+            | AuthAction::DropIndex { table_name, .. }
+            | AuthAction::DropTempIndex { table_name, .. } => {
+                record_ddl();
+                record_touched(table_name);
+                Authorization::Allow
+            }
+            AuthAction::CreateTrigger { .. }
+            | AuthAction::CreateTempTrigger { .. }
+            | AuthAction::DropTrigger { .. }
+            | AuthAction::DropTempTrigger { .. }
+            | AuthAction::CreateTempTable { .. }
+            | AuthAction::DropTempTable { .. }
+            | AuthAction::CreateView { .. }
+            | AuthAction::DropView { .. }
+            | AuthAction::CreateTempView { .. }
+            | AuthAction::DropTempView { .. }
+            | AuthAction::Reindex { .. }
+            | AuthAction::Pragma { .. }
+            | AuthAction::Attach { .. }
+            | AuthAction::Detach { .. } => {
+                record_ddl();
+                Authorization::Allow
+            }
+            _ => Authorization::Allow,
+        }
+    }));
+
+    AuthorizerGuard { conn }
+}
+
+/// Compile-probes `INSERT`, `UPDATE`, and `DELETE` against every synced table that received a
+/// newly created trigger so SQLite's own authorizer validates every statement inside the trigger
+/// body (and any nested triggers) without executing any SQL.
+///
+/// If a trigger body attempts to mutate a protected (synced or `_sync_*`) table, the newly
+/// created trigger(s) are dropped (when `drop_on_failure` is true) and
+/// `Err(SqliteError::ProtectedTableWrite)` is returned.
+fn validate_synced_triggers_on_conn(
+    conn: &Connection,
+    schema: &SchemaDef,
+    protected: &Arc<ProtectedCatalog>,
+    created: &[(String, String, bool)],
+    drop_on_failure: bool,
+) -> Result<(), SqliteError> {
+    let mut unique_tables = BTreeSet::new();
+    for (table_name, _, _) in created {
+        unique_tables.insert(table_name.to_ascii_lowercase());
+    }
+
+    let mut violation_found: Option<(String, String)> = None;
+
+    for target_lower in &unique_tables {
+        let Some(table_def) = schema
+            .tables
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(target_lower))
+        else {
+            continue;
+        };
+
+        let probe_violation: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let pv = Arc::clone(&probe_violation);
+        let prot = Arc::clone(protected);
+        let allowed_top_table = table_def.name.clone();
+
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
+            let record_violation = |table: &str, action: &str| {
+                let mut g = pv.lock().unwrap_or_else(|e| e.into_inner());
+                if g.is_none() {
+                    *g = Some((table.to_string(), action.to_string()));
+                }
+            };
+
+            match ctx.action {
+                AuthAction::Select
+                | AuthAction::Read { .. }
+                | AuthAction::Function { .. }
+                | AuthAction::Transaction { .. }
+                | AuthAction::Savepoint { .. }
+                | AuthAction::Recursive
+                | AuthAction::Analyze { .. } => Authorization::Allow,
+
+                AuthAction::Insert { table_name } => {
+                    if is_sqlite_internal_catalog(table_name)
+                        || (ctx.accessor.is_none()
+                            && table_name.eq_ignore_ascii_case(&allowed_top_table))
+                    {
+                        Authorization::Allow
+                    } else if prot.is_protected_table(table_name) {
+                        record_violation(table_name, "INSERT");
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                }
+                AuthAction::Update { table_name, .. } => {
+                    if is_sqlite_internal_catalog(table_name)
+                        || (ctx.accessor.is_none()
+                            && table_name.eq_ignore_ascii_case(&allowed_top_table))
+                    {
+                        Authorization::Allow
+                    } else if prot.is_protected_table(table_name) {
+                        record_violation(table_name, "UPDATE");
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                }
+                AuthAction::Delete { table_name } => {
+                    if is_sqlite_internal_catalog(table_name)
+                        || (ctx.accessor.is_none()
+                            && table_name.eq_ignore_ascii_case(&allowed_top_table))
+                    {
+                        Authorization::Allow
+                    } else if prot.is_protected_table(table_name) {
+                        record_violation(table_name, "DELETE");
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                }
+                _ => {
+                    record_violation(&allowed_top_table, "TRIGGER_BODY");
+                    Authorization::Deny
+                }
+            }
+        }));
+        let _guard = ReadAuthorizerGuard { conn };
+
+        let insert_sql = format!("INSERT INTO \"{}\" (\"id\") VALUES (?1)", table_def.name);
+        let mut update_sql = format!("UPDATE \"{}\" SET \"id\" = ?1", table_def.name);
+        for col in table_def.data_columns() {
+            let _ = write!(update_sql, ", \"{}\" = ?1", col.name);
+        }
+        update_sql.push_str(" WHERE \"id\" = ?1");
+        let delete_sql = format!("DELETE FROM \"{}\" WHERE \"id\" = ?1", table_def.name);
+
+        for probe_sql in [&insert_sql, &update_sql, &delete_sql] {
+            let _ = conn.prepare(probe_sql);
+            let v = probe_violation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(found) = v {
+                violation_found = Some(found);
+                break;
+            }
+        }
+        drop(_guard);
+
+        if violation_found.is_some() {
+            break;
+        }
+    }
+
+    if let Some((table, action)) = violation_found {
+        if drop_on_failure {
+            for (_, trigger_name, is_temp) in created {
+                let escaped = trigger_name.replace('"', "\"\"");
+                let temp_kw = if *is_temp { "TEMP " } else { "" };
+                let _ = conn.execute(
+                    &format!("DROP {temp_kw}TRIGGER IF EXISTS \"{escaped}\""),
+                    [],
+                );
+            }
+        }
+        return Err(SqliteError::ProtectedTableWrite { table, action });
+    }
+
+    Ok(())
 }
 
 fn json_param_to_sql<'a>(value: &'a JsonValue) -> Result<ToSqlOutput<'a>, SqliteError> {

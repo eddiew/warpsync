@@ -74,7 +74,7 @@ export interface SyncStatus {
   last_error: string | null;
 }
 
-export type SqlParam = string | number | boolean | null;
+export type SqlParam = string | number | boolean | null | undefined;
 
 export interface ConnectOptions {
   wsUrl: string;
@@ -91,6 +91,33 @@ export interface ConnectOptions {
   pongTimeoutMs?: number;
   connectTimeoutMs?: number;
 }
+
+export interface LocalOpenOptions {
+  dbPath?: string | null;
+  schema: SchemaDef;
+  sliceTables?: Record<string, string[]> | null;
+  readPoolSize?: number;
+}
+
+export interface SyncSessionOptions {
+  wsUrl: string;
+  clientId: string;
+  token: string;
+  slices: string[];
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  refreshBeforeExpiryMs?: number;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
+  connectTimeoutMs?: number;
+}
+
+export interface RawQueryResult {
+  columnNames: string[];
+  rows: unknown[][];
+}
+
+export type RawQueryResultJs = RawQueryResult;
 
 export interface SliceSubscribeOptions {
   priority?: number;
@@ -111,8 +138,47 @@ export interface LocalWriteResult {
 export type UnsubscribeFn = () => Promise<boolean>;
 export type TableUnsubscribeFn = () => void;
 
+export declare class NativeWriteTx {
+  query(sql: string, params?: unknown[] | null): Promise<RowMap[]>;
+  queryRaw(sql: string, params?: unknown[] | null): Promise<RawQueryResult>;
+  executeLocal(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
+  executeLocalBatch(sql: string): Promise<LocalWriteResult>;
+  executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  executeUnchecked(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
+  executeUncheckedMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+}
+
+export declare class NativeReadTx {
+  query(sql: string, params?: unknown[] | null): Promise<RowMap[]>;
+  queryRaw(sql: string, params?: unknown[] | null): Promise<RawQueryResult>;
+  finish(): Promise<void>;
+}
+
+export declare class WriteTransactionHandle {
+  query<T extends RowMap = RowMap>(sql: string, params?: unknown[]): Promise<T[]>;
+  queryRaw(sql: string, params?: unknown[]): Promise<RawQueryResult>;
+  executeLocal(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
+  executeLocalBatch(sql: string): Promise<LocalWriteResult>;
+  executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  executeUnchecked(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
+  executeUncheckedMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+}
+
+export declare class ReadTransactionHandle {
+  query<T extends RowMap = RowMap>(sql: string, params?: unknown[]): Promise<T[]>;
+  queryRaw(sql: string, params?: unknown[]): Promise<RawQueryResult>;
+  finish(): Promise<void>;
+}
+
 export declare class NativeWarpSyncClient {
   static connect(options: ConnectOptions): Promise<NativeWarpSyncClient>;
+  static openLocal(options: LocalOpenOptions): Promise<NativeWarpSyncClient>;
+  connectSync(options: SyncSessionOptions): Promise<void>;
+  disconnectSync(): Promise<void>;
   hasDirectReader(): boolean;
   updateToken(token: string, slices: string[]): Promise<void>;
   waitSynced(timeoutMs?: number | null): Promise<void>;
@@ -125,6 +191,8 @@ export declare class NativeWarpSyncClient {
   evictSlice(slice: string): Promise<void>;
   querySync(sql: string, params?: SqlParam[] | null): RowMap[];
   query(sql: string, params?: SqlParam[] | null): Promise<RowMap[]>;
+  queryAsync(sql: string, params?: unknown[] | null): Promise<RowMap[]>;
+  queryRaw(sql: string, params?: unknown[] | null): Promise<RawQueryResult>;
   subscribeQuery(
     sql: string,
     params: SqlParam[] | null | undefined,
@@ -141,6 +209,11 @@ export declare class NativeWarpSyncClient {
   unsubscribeStatus(subscriptionId: number): boolean;
   executeLocal(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
+  executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  executeUnchecked(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
+  executeUncheckedMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  beginWriteTx(): Promise<NativeWriteTx>;
+  beginReadTx(): Promise<NativeReadTx>;
   mutateOptimistic(requestId: string, slice: string, ops: RowOp[]): Promise<void>;
   rejectMutation(requestId: string): Promise<void>;
   setSlices(slices: string[]): Promise<void>;
@@ -154,6 +227,9 @@ export declare class NativeWarpSyncClient {
 
 export declare class WarpSyncClient {
   static connect(options: ConnectOptions): Promise<WarpSyncClient>;
+  static openLocal(options: LocalOpenOptions): Promise<WarpSyncClient>;
+  connectSync(options: SyncSessionOptions): Promise<void>;
+  disconnectSync(): Promise<void>;
   updateToken(token: string, slices: string[]): Promise<void>;
   waitSynced(timeoutMs?: number): Promise<void>;
   waitForSlice(slice: string, timeoutMs?: number): Promise<void>;
@@ -165,6 +241,8 @@ export declare class WarpSyncClient {
   evictSlice(slice: string): Promise<void>;
   querySync<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): T[];
   query<T extends RowMap = RowMap>(sql: string, params?: SqlParam[]): Promise<T[]>;
+  queryAsync<T extends RowMap = RowMap>(sql: string, params?: unknown[]): Promise<T[]>;
+  queryRaw(sql: string, params?: unknown[]): Promise<RawQueryResult>;
   subscribeQuery<T extends RowMap = RowMap>(
     sql: string,
     params: SqlParam[] | null | undefined,
@@ -184,6 +262,11 @@ export declare class WarpSyncClient {
   subscribeStatus(callback: (status: SyncStatus) => void): () => void;
   executeLocal(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
+  executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  executeUnchecked(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
+  executeUncheckedMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
+  beginWriteTx(): Promise<WriteTransactionHandle>;
+  beginReadTx(): Promise<ReadTransactionHandle>;
   mutateOptimistic(requestId: string, slice: string, ops: RowOp[]): Promise<void>;
   rejectMutation(requestId: string): Promise<void>;
   setSlices(slices: string[]): Promise<void>;

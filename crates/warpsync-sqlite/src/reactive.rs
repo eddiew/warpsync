@@ -1,7 +1,9 @@
 use crate::codec::SqlValue;
 use crate::error::SqliteError;
 use crate::schema::{SchemaDef, SchemaDiffReport};
-use crate::store::{ApplyOutcome, LocalWriteResult, RawCell, SqliteClientStore};
+use crate::store::{
+    ApplyOutcome, LocalWriteResult, RawCell, RawQueryResult, SqliteClientStore,
+};
 use rusqlite::Transaction;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
@@ -252,7 +254,7 @@ impl ReactiveSqliteClient {
         for (table, _) in &report.added_columns {
             dirty.insert(table.clone());
         }
-        if !dirty.is_empty() {
+        if !dirty.is_empty() && !self.store.in_transaction() {
             self.notify_dirty(&dirty)?;
         }
         Ok(report)
@@ -268,34 +270,114 @@ impl ReactiveSqliteClient {
         for (table, _) in &report.added_columns {
             dirty.insert(table.clone());
         }
-        if !dirty.is_empty() {
+        if !dirty.is_empty() && !self.store.in_transaction() {
             self.notify_dirty(&dirty)?;
         }
         Ok(report)
     }
 
     /// Executes a local SQL statement against co-located non-synced tables with authorizer
-    /// protection, notifying matching reactive queries and table listeners when tables change.
+    /// protection, notifying matching reactive queries and table listeners when tables change
+    /// (deferred until [`Self::commit_tx_and_notify`] when inside an explicit transaction).
     pub fn execute_local(
         &mut self,
         sql: &str,
         params: &[JsonValue],
     ) -> Result<LocalWriteResult, SqliteError> {
         let result = self.store.execute_local(sql, params)?;
-        if !result.touched_tables.is_empty() {
+        if !result.touched_tables.is_empty() && !self.store.in_transaction() {
             self.notify_dirty(&result.touched_tables)?;
         }
         Ok(result)
     }
 
     /// Executes a local SQL batch against co-located non-synced tables with authorizer
-    /// protection, notifying matching reactive queries and table listeners when tables change.
+    /// protection, notifying matching reactive queries and table listeners when tables change
+    /// (deferred until [`Self::commit_tx_and_notify`] when inside an explicit transaction).
     pub fn execute_local_batch(&mut self, sql: &str) -> Result<LocalWriteResult, SqliteError> {
         let result = self.store.execute_local_batch(sql)?;
-        if !result.touched_tables.is_empty() {
+        if !result.touched_tables.is_empty() && !self.store.in_transaction() {
             self.notify_dirty(&result.touched_tables)?;
         }
         Ok(result)
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `param_rows` with authorizer
+    /// protection, notifying matching reactive queries and table listeners when not in an explicit
+    /// transaction.
+    pub fn execute_local_many(
+        &mut self,
+        sql: &str,
+        param_rows: &[Vec<JsonValue>],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        let result = self.store.execute_local_many(sql, param_rows)?;
+        if !result.touched_tables.is_empty() && !self.store.in_transaction() {
+            self.notify_dirty(&result.touched_tables)?;
+        }
+        Ok(result)
+    }
+
+    /// Executes a SQL statement without synced-table write denial (explicit test/migration escape
+    /// hatch), notifying matching reactive queries and table listeners when not in an explicit
+    /// transaction.
+    pub fn execute_unchecked(
+        &mut self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        let result = self.store.execute_unchecked(sql, params)?;
+        if !result.touched_tables.is_empty() && !self.store.in_transaction() {
+            self.notify_dirty(&result.touched_tables)?;
+        }
+        Ok(result)
+    }
+
+    /// Executes a parameterized SQL statement once per row in `param_rows` without synced-table
+    /// write denial (explicit test/migration escape hatch), notifying matching reactive queries
+    /// and table listeners when not in an explicit transaction.
+    pub fn execute_unchecked_many(
+        &mut self,
+        sql: &str,
+        param_rows: &[Vec<JsonValue>],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        let result = self.store.execute_unchecked_many(sql, param_rows)?;
+        if !result.touched_tables.is_empty() && !self.store.in_transaction() {
+            self.notify_dirty(&result.touched_tables)?;
+        }
+        Ok(result)
+    }
+
+    /// Begins an `IMMEDIATE` interactive write transaction.
+    pub fn begin_immediate(&mut self) -> Result<(), SqliteError> {
+        self.store.begin_immediate()
+    }
+
+    /// Begins a `DEFERRED` interactive read transaction.
+    pub fn begin_deferred(&mut self) -> Result<(), SqliteError> {
+        self.store.begin_deferred()
+    }
+
+    /// Commits the active interactive transaction and notifies reactive queries and table
+    /// listeners for all `touched_tables`.
+    pub fn commit_tx_and_notify(
+        &mut self,
+        touched_tables: &BTreeSet<String>,
+    ) -> Result<(), SqliteError> {
+        self.store.commit_tx()?;
+        if !touched_tables.is_empty() {
+            self.notify_dirty(touched_tables)?;
+        }
+        Ok(())
+    }
+
+    /// Rolls back the active interactive transaction without emitting notifications.
+    pub fn rollback_tx(&mut self) -> Result<(), SqliteError> {
+        self.store.rollback_tx()
+    }
+
+    /// Returns `true` if the underlying store is currently inside an explicit transaction.
+    pub fn in_transaction(&self) -> bool {
+        self.store.in_transaction()
     }
 
     /// Runs `f` inside an `IMMEDIATE` transaction with authorizer protection, notifying matching
@@ -332,6 +414,22 @@ impl ReactiveSqliteClient {
 
     pub fn query_rows(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<RowMap>, SqliteError> {
         self.store.query_rows(sql, params)
+    }
+
+    pub fn query_rows_json(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<Vec<RowMap>, SqliteError> {
+        self.store.query_rows_json(sql, params)
+    }
+
+    pub fn query_raw(
+        &self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<RawQueryResult, SqliteError> {
+        self.store.query_raw(sql, params)
     }
 
     pub fn read_all_rows(&self) -> Result<BTreeMap<RowKey, RowMap>, SqliteError> {

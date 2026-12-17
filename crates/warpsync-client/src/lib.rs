@@ -7,9 +7,10 @@ pub mod token;
 
 pub use error::ClientError;
 pub use runtime::{
-    QuerySubscription, SliceHandle, SliceOptions, TableChangeSubscription, WarpSyncClient,
-    WarpSyncClientConfig,
+    LocalClientConfig, QuerySubscription, ReadTxHandle, SliceHandle, SliceOptions,
+    SyncSessionConfig, TableChangeSubscription, WarpSyncClient, WarpSyncClientConfig,
+    WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
 pub use status::{ConnectionState, SyncStatus};
 pub use token::{AuthSession, FnTokenProvider, StaticTokenProvider, TokenProvider};
-pub use warpsync_sqlite::{LocalWriteResult, TableChangeEvent};
+pub use warpsync_sqlite::{LocalWriteResult, RawQueryResult, TableChangeEvent};

@@ -9,8 +9,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    AuthSession, ClientError, ConnectionState, FnTokenProvider, QuerySubscription, SliceOptions,
-    StaticTokenProvider, TableChangeEvent, WarpSyncClient, WarpSyncClientConfig,
+    AuthSession, ClientError, ConnectionState, FnTokenProvider, LocalClientConfig,
+    QuerySubscription, SliceOptions, StaticTokenProvider, SyncSessionConfig, TableChangeEvent,
+    WarpSyncClient, WarpSyncClientConfig,
 };
 use warpsync_protocol::{
     AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RequestId, RowMap, RowOp, SliceId,
@@ -212,7 +213,7 @@ async fn cold_sync_live_delta_and_reactive_subscription() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], json!("t1"));
     assert_eq!(rows[0]["title"], json!("Initial task"));
-    assert_eq!(rows[0]["done"], json!(false));
+    assert_eq!(rows[0]["done"], json!(0));
 
     // Register reactive QuerySubscription and verify immediate initial emission.
     let mut sub = client
@@ -242,7 +243,7 @@ async fn cold_sync_live_delta_and_reactive_subscription() {
     let updated = recv_until(&mut sub, Duration::from_secs(3), |rows| rows.len() == 2).await;
     assert_eq!(updated[1]["id"], json!("t2"));
     assert_eq!(updated[1]["title"], json!("Live delta task"));
-    assert_eq!(updated[1]["done"], json!(true));
+    assert_eq!(updated[1]["done"], json!(1));
 
     // Verify helper inspection APIs and optimistic rejection rollback.
     assert_eq!(client.active_slices().await.unwrap(), vec![slice.clone()]);
@@ -411,7 +412,7 @@ async fn server_restart_offline_optimistic_and_auto_reconnect() {
             && rows.iter().any(|r| {
                 r["id"] == json!("t-opt")
                     && r["title"] == json!("Authoritative confirmed")
-                    && r["done"] == json!(true)
+                    && r["done"] == json!(1)
             })
     })
     .await;
@@ -952,7 +953,7 @@ async fn sliced_schema_rebuild_only_resyncs_affected_slices() {
         .await
         .unwrap();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0]["pinned"], json!(true));
+    assert_eq!(notes[0]["pinned"], json!(1));
 
     let tasks = client
         .query("SELECT id, title FROM tasks ORDER BY id", vec![])
@@ -2032,4 +2033,547 @@ async fn unsubscribe_keeps_cache_for_incremental_catchup_and_evict_slice_wipes_l
     drop(table_sub);
     client.shutdown().await.unwrap();
     server.shutdown(&["client-cache-evict"]).await;
+}
+
+// ============================================================================
+// Stage 1 (v0.2.0): Offline-First open_local / connect_sync / disconnect_sync,
+// Interactive Read/Write Transactions, Pooled Reads, and Torture Stress Test
+// ============================================================================
+
+#[tokio::test]
+async fn offline_open_local_tx_lifecycle_connect_disconnect_reconnect() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("offline_first.sqlite");
+
+    // 1. Open completely offline with file-backed WAL DB and ReadPool.
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(db_path.clone()),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 4,
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(client.status().state, ConnectionState::Disconnected);
+    assert!(!client.status().connected);
+    assert!(db_path.exists());
+
+    // Offline local DDL + execute_local_many + execute_unchecked.
+    client
+        .execute_local_batch(
+            "CREATE TABLE local_commands (
+                id TEXT PRIMARY KEY NOT NULL,
+                payload TEXT NOT NULL,
+                retries INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .await
+        .unwrap();
+
+    let mut table_sub = client
+        .subscribe_tables(Some(BTreeSet::from(["local_commands".to_string()])))
+        .await
+        .unwrap();
+
+    let many = client
+        .execute_local_many(
+            "INSERT INTO local_commands (id, payload, retries) VALUES (?1, ?2, ?3)",
+            vec![
+                vec![json!("c1"), json!("first"), json!(0)],
+                vec![json!("c2"), json!("second"), json!(1)],
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(many.rows_affected, 2);
+    let ev = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.tables, BTreeSet::from(["local_commands".to_string()]));
+
+    // 2. Interactive write tx: commit, explicit rollback, and drop-without-commit rollback!
+    let wtx_commit = client.begin_write_tx().await.unwrap();
+    wtx_commit
+        .execute_local(
+            "INSERT INTO local_commands (id, payload, retries) VALUES (?1, ?2, ?3)",
+            &[json!("c3"), json!("from-tx"), json!(2)],
+        )
+        .await
+        .unwrap();
+    let inside_tx = wtx_commit
+        .query("SELECT id FROM local_commands ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(inside_tx.len(), 3);
+    // ReadPool outside uncommitted tx still sees only committed rows (2)!
+    let outside_before = client
+        .query_rows("SELECT id FROM local_commands ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(outside_before.len(), 2);
+    wtx_commit.commit().await.unwrap();
+
+    let ev_commit = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_commit.tables, BTreeSet::from(["local_commands".to_string()]));
+
+    // Explicit rollback emits zero notifications and leaves DB untouched.
+    let wtx_rb = client.begin_write_tx().await.unwrap();
+    wtx_rb
+        .execute_local(
+            "INSERT INTO local_commands (id, payload, retries) VALUES (?1, ?2, ?3)",
+            &[json!("c-rb"), json!("never"), json!(0)],
+        )
+        .await
+        .unwrap();
+    wtx_rb.rollback().await.unwrap();
+
+    // Drop without commit automatically rolls back and never deadlocks subsequent writes!
+    {
+        let wtx_drop = client.begin_write_tx().await.unwrap();
+        wtx_drop
+            .execute_local(
+                "INSERT INTO local_commands (id, payload, retries) VALUES (?1, ?2, ?3)",
+                &[json!("c-drop"), json!("dropped"), json!(0)],
+            )
+            .await
+            .unwrap();
+        // drop wtx_drop without commit or rollback
+    }
+
+    // Verify neither rolled-back row exists AND actor is completely healthy.
+    let raw_cmds = client
+        .query_raw(
+            "SELECT id, payload, retries FROM local_commands ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_cmds.column_names, vec!["id", "payload", "retries"]);
+    assert_eq!(raw_cmds.rows.len(), 3);
+    assert!(table_sub.try_next().is_err());
+
+    // 3. Interactive read tx snapshot isolation on ReadPool.
+    let rtx = client.begin_read_tx().await.unwrap();
+    let snap_before = rtx
+        .query_raw("SELECT COUNT(*) FROM local_commands", &[])
+        .await
+        .unwrap();
+    assert_eq!(snap_before.rows, vec![vec![json!(3)]]);
+
+    // Concurrent write commits while read tx holds its snapshot!
+    client
+        .execute_local(
+            "INSERT INTO local_commands (id, payload, retries) VALUES (?1, ?2, ?3)",
+            vec![json!("c4"), json!("while-reading"), json!(0)],
+        )
+        .await
+        .unwrap();
+
+    // Read tx still sees snapshot count = 3!
+    let snap_during = rtx
+        .query("SELECT COUNT(*) AS cnt FROM local_commands", &[])
+        .await
+        .unwrap();
+    assert_eq!(snap_during[0]["cnt"], json!(3));
+    rtx.finish().await.unwrap();
+
+    // Fresh query sees count = 4!
+    let after_rtx = client
+        .query_raw("SELECT COUNT(*) FROM local_commands", &[])
+        .await
+        .unwrap();
+    assert_eq!(after_rtx.rows, vec![vec![json!(4)]]);
+
+    // 4. Attach live sync via `connect_sync`!
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:offline-life");
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row: task_row("t1", "Server task 1", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+    let token = auth
+        .sign_for_duration("user-offline", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+
+    let mut sync_cfg = SyncSessionConfig::new(
+        server.ws_url(),
+        "client-offline-life",
+        token_provider.clone(),
+    );
+    sync_cfg.initial_slices = vec![slice.clone()];
+
+    let mut sub = client
+        .subscribe_query("SELECT id, title FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    assert!(sub.recv().await.unwrap().is_empty());
+
+    client.connect_sync(sync_cfg.clone()).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    let synced_rows = recv_until(&mut sub, Duration::from_secs(3), |rows| rows.len() == 1).await;
+    assert_eq!(synced_rows[0]["title"], json!("Server task 1"));
+
+    // 5. `disconnect_sync` stops ONLY the WS supervisor; local reads/writes stay alive!
+    client.disconnect_sync().await.unwrap();
+    assert_eq!(client.status().state, ConnectionState::Disconnected);
+    assert!(!client.status().connected);
+
+    // Local writes + pooled reads keep working offline!
+    client
+        .execute_local(
+            "INSERT INTO local_commands (id, payload, retries) VALUES (?1, ?2, ?3)",
+            vec![json!("c5"), json!("after-disconnect"), json!(0)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .query_raw("SELECT COUNT(*) FROM local_commands", &[])
+            .await
+            .unwrap()
+            .rows,
+        vec![vec![json!(5)]]
+    );
+
+    // Server commits a new delta while client is disconnected.
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t2".into(),
+            row: task_row("t2", "Server task 2", true),
+        }],
+    );
+
+    // 6. Reconnect via `connect_sync` and catch up incrementally!
+    client.connect_sync(sync_cfg).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    let caught_up = recv_until(&mut sub, Duration::from_secs(3), |rows| rows.len() == 2).await;
+    assert_eq!(caught_up[1]["id"], json!("t2"));
+    assert_eq!(caught_up[1]["title"], json!("Server task 2"));
+
+    // Also test `:memory:` open_local + begin_read_tx + execute_unchecked_many!
+    let mem_client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: None,
+        schema: tasks_schema(),
+        ..LocalClientConfig::default()
+    })
+    .await
+    .unwrap();
+    mem_client
+        .execute_unchecked_many(
+            "INSERT INTO tasks (id, title, done) VALUES (?1, ?2, ?3)",
+            vec![
+                vec![json!("m1"), json!("Mem 1"), json!(false)],
+                vec![json!("m2"), json!("Mem 2"), json!(true)],
+            ],
+        )
+        .await
+        .unwrap();
+    let mem_rtx = mem_client.begin_read_tx().await.unwrap();
+    let mem_rows = mem_rtx
+        .query_raw("SELECT id, done FROM tasks ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        mem_rows.rows,
+        vec![vec![json!("m1"), json!(0)], vec![json!("m2"), json!(1)]]
+    );
+    mem_rtx.finish().await.unwrap();
+    mem_client.shutdown().await.unwrap();
+
+    drop(sub);
+    drop(table_sub);
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-offline-life"]).await;
+}
+
+#[tokio::test]
+async fn concurrent_wal_torture_stress_test_preserves_sqlite_integrity() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("torture.sqlite");
+
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(db_path.clone()),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 4,
+    })
+    .await
+    .unwrap();
+
+    // Create local_commands + _ws_diff + diff triggers on synced `tasks` table.
+    client
+        .execute_local_batch(
+            "CREATE TABLE local_commands (
+                id TEXT PRIMARY KEY NOT NULL,
+                worker INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                payload TEXT NOT NULL
+             );
+             CREATE TABLE _ws_diff (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                op TEXT NOT NULL,
+                row_id TEXT NOT NULL
+             );
+             CREATE TRIGGER diff_tasks_ins AFTER INSERT ON tasks
+             BEGIN
+                 INSERT INTO _ws_diff (op, row_id) VALUES ('ins', NEW.id);
+             END;
+             CREATE TRIGGER diff_tasks_upd AFTER UPDATE ON tasks
+             BEGIN
+                 INSERT INTO _ws_diff (op, row_id) VALUES ('upd', NEW.id);
+             END;
+             CREATE TRIGGER diff_tasks_del AFTER DELETE ON tasks
+             BEGIN
+                 INSERT INTO _ws_diff (op, row_id) VALUES ('del', OLD.id);
+             END;",
+        )
+        .await
+        .unwrap();
+
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:torture");
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "seed-0".into(),
+            row: task_row("seed-0", "Seed", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+    let token = auth
+        .sign_for_duration("user-torture", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+
+    let mut sync_cfg = SyncSessionConfig::new(server.ws_url(), "client-torture", token_provider);
+    sync_cfg.initial_slices = vec![slice.clone()];
+
+    client.connect_sync(sync_cfg).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    // Stream 240 live server delta transactions concurrently with 4 write-tx workers and 4 read workers!
+    const TOTAL_DELTAS: usize = 240;
+    const WRITE_WORKERS: usize = 4;
+    const TXS_PER_WRITER: usize = 35;
+    const READ_WORKERS: usize = 4;
+    const READ_ITERS: usize = 60;
+
+    let adapter_streamer = adapter.clone();
+    let slice_streamer = slice.clone();
+    let streamer = tokio::spawn(async move {
+        for i in 1..=TOTAL_DELTAS {
+            let id = format!("live-{i:04}");
+            let op = if i % 10 == 0 {
+                // Patch an earlier row to exercise AFTER UPDATE diff trigger.
+                RowOp::Patch {
+                    table: "tasks".into(),
+                    id: format!("live-{:04}", i - 1),
+                    fields: {
+                        let mut m = RowMap::new();
+                        m.insert("done".into(), json!(true));
+                        m
+                    },
+                }
+            } else {
+                RowOp::Upsert {
+                    table: "tasks".into(),
+                    id: id.clone(),
+                    row: task_row(&id, &format!("Live task {i}"), false),
+                }
+            };
+            adapter_streamer
+                .write()
+                .commit_immediate(slice_streamer.clone(), None, vec![op]);
+            if i % 15 == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    });
+
+    let mut writer_handles = Vec::new();
+    for worker in 0..WRITE_WORKERS {
+        let c = client.clone();
+        writer_handles.push(tokio::spawn(async move {
+            let mut committed_rows = 0usize;
+            for seq in 0..TXS_PER_WRITER {
+                let wtx = c.begin_write_tx().await.unwrap();
+                let id_a = format!("w{worker}-s{seq}-a");
+                let id_b = format!("w{worker}-s{seq}-b");
+                wtx.execute_local(
+                    "INSERT INTO local_commands (id, worker, seq, payload) VALUES (?1, ?2, ?3, ?4)",
+                    &[json!(id_a), json!(worker as i64), json!(seq as i64), json!("single")],
+                )
+                .await
+                .unwrap();
+                wtx.execute_local_many(
+                    "INSERT INTO local_commands (id, worker, seq, payload) VALUES (?1, ?2, ?3, ?4)",
+                    vec![vec![
+                        json!(id_b),
+                        json!(worker as i64),
+                        json!(seq as i64),
+                        json!("many"),
+                    ]],
+                )
+                .await
+                .unwrap();
+                let _ = wtx
+                    .query_raw(
+                        "SELECT COUNT(*) FROM local_commands WHERE worker = ?1",
+                        &[json!(worker as i64)],
+                    )
+                    .await
+                    .unwrap();
+
+                if seq % 11 == 9 {
+                    // Explicit rollback
+                    wtx.rollback().await.unwrap();
+                } else if seq % 11 == 10 {
+                    // Implicit drop-rollback
+                    drop(wtx);
+                } else {
+                    wtx.commit().await.unwrap();
+                    committed_rows += 2;
+                }
+            }
+            committed_rows
+        }));
+    }
+
+    let mut reader_handles = Vec::new();
+    for _ in 0..READ_WORKERS {
+        let c = client.clone();
+        reader_handles.push(tokio::spawn(async move {
+            for iter in 0..READ_ITERS {
+                let rows = c
+                    .query_rows("SELECT id, title, done FROM tasks ORDER BY id LIMIT 10", &[])
+                    .await
+                    .unwrap();
+                assert!(!rows.is_empty());
+
+                let raw = c
+                    .query_raw(
+                        "SELECT COUNT(*) FROM local_commands WHERE seq >= ?1",
+                        &[json!(0)],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(raw.rows.len(), 1);
+
+                if iter % 4 == 0 {
+                    let rtx = c.begin_read_tx().await.unwrap();
+                    let t_cnt_1 = rtx
+                        .query_raw("SELECT COUNT(*) FROM tasks", &[])
+                        .await
+                        .unwrap();
+                    let d_cnt = rtx
+                        .query("SELECT COUNT(*) AS cnt FROM _ws_diff", &[])
+                        .await
+                        .unwrap();
+                    let t_cnt_2 = rtx
+                        .query_raw("SELECT COUNT(*) FROM tasks", &[])
+                        .await
+                        .unwrap();
+                    // Snapshot consistency inside read tx!
+                    assert_eq!(t_cnt_1.rows, t_cnt_2.rows);
+                    assert!(d_cnt[0]["cnt"].as_i64().unwrap() >= 1);
+                    if iter % 8 == 0 {
+                        drop(rtx);
+                    } else {
+                        rtx.finish().await.unwrap();
+                    }
+                }
+            }
+        }));
+    }
+
+    streamer.await.unwrap();
+    let mut expected_local_rows = 0usize;
+    for h in writer_handles {
+        expected_local_rows += h.await.unwrap();
+    }
+    for h in reader_handles {
+        h.await.unwrap();
+    }
+
+    // Wait until all 240 live server deltas have been applied locally (cursor == 1 + 240 = 241).
+    let expected_cursor = (1 + TOTAL_DELTAS) as u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if client.cursor(&slice).await.unwrap() == Some(expected_cursor) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for cursor {expected_cursor}, got {:?}",
+            client.cursor(&slice).await.unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify exact committed local_commands count, synced tasks count, and diff trigger rows.
+    let local_count = client
+        .query_raw("SELECT COUNT(*) FROM local_commands", &[])
+        .await
+        .unwrap();
+    assert_eq!(local_count.rows, vec![vec![json!(expected_local_rows as i64)]]);
+
+    let expected_tasks = 1 + TOTAL_DELTAS - (TOTAL_DELTAS / 10);
+    let task_count = client
+        .query_raw("SELECT COUNT(*) FROM tasks", &[])
+        .await
+        .unwrap();
+    assert_eq!(task_count.rows, vec![vec![json!(expected_tasks as i64)]]);
+
+    let diff_count = client
+        .query_raw("SELECT COUNT(*) FROM _ws_diff", &[])
+        .await
+        .unwrap();
+    assert!(
+        diff_count.rows[0][0].as_i64().unwrap() >= (1 + TOTAL_DELTAS) as i64,
+        "diff triggers must fire for seed + every live delta; got {:?}",
+        diff_count.rows
+    );
+
+    // Strictly assert SQLite database integrity!
+    let integrity = client
+        .query_raw("PRAGMA integrity_check;", &[])
+        .await
+        .unwrap();
+    assert_eq!(integrity.rows, vec![vec![json!("ok")]]);
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-torture"]).await;
 }

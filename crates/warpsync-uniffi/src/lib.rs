@@ -10,8 +10,9 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    ClientError, SliceHandle, SliceOptions, StaticTokenProvider, WarpSyncClient,
-    WarpSyncClientConfig,
+    ClientError, LocalClientConfig, LocalWriteResult, ReadTxHandle, SliceHandle, SliceOptions,
+    StaticTokenProvider, SyncSessionConfig, WarpSyncClient, WarpSyncClientConfig, WriteTxHandle,
+    DEFAULT_READ_POOL_SIZE,
 };
 use warpsync_protocol::{RequestId, RowOp, SliceId};
 use warpsync_sqlite::{SchemaDef, SchemaDiffReport, SqlValue};
@@ -52,6 +53,43 @@ pub struct MobileConnectOptions {
     pub slice_tables: Option<HashMap<String, Vec<String>>>,
 }
 
+/// Configuration for opening an offline-first local SQLite database via
+/// [`WarpSyncMobileClient::open_local`].
+///
+/// `schema_json` accepts a serialized `SchemaDef`, including optional `source_name`
+/// on columns to alias wire column names (e.g. `snake_case`) to local SQLite column names.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MobileLocalOptions {
+    pub db_path: Option<String>,
+    pub schema_json: String,
+    #[uniffi(default = None)]
+    pub slice_tables: Option<HashMap<String, Vec<String>>>,
+    #[uniffi(default = None)]
+    pub read_pool_size: Option<u32>,
+}
+
+/// Configuration for attaching a WebSocket sync session via
+/// [`WarpSyncMobileClient::connect_sync`].
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MobileSyncSessionOptions {
+    pub ws_url: String,
+    pub client_id: String,
+    pub token: String,
+    pub slices: Vec<String>,
+    #[uniffi(default = None)]
+    pub initial_backoff_ms: Option<u32>,
+    #[uniffi(default = None)]
+    pub max_backoff_ms: Option<u32>,
+    #[uniffi(default = None)]
+    pub refresh_before_expiry_ms: Option<u32>,
+    #[uniffi(default = None)]
+    pub ping_interval_ms: Option<u32>,
+    #[uniffi(default = None)]
+    pub pong_timeout_ms: Option<u32>,
+    #[uniffi(default = None)]
+    pub connect_timeout_ms: Option<u32>,
+}
+
 /// Options controlling sync priority and post-unsubscribe TTL retention for
 /// [`WarpSyncMobileClient::subscribe_slice`].
 #[derive(Debug, Clone, uniffi::Record)]
@@ -81,6 +119,12 @@ pub trait TableChangeObserver: Send + Sync {
     fn on_tables_changed(&self, tables: Vec<String>);
 }
 
+/// Callback interface implemented by Swift/Kotlin code to observe sync status transitions.
+#[uniffi::export(callback_interface)]
+pub trait StatusObserver: Send + Sync {
+    fn on_status_changed(&self, status_json: String);
+}
+
 #[derive(Serialize)]
 struct SchemaDiffReportJson {
     created_tables: Vec<String>,
@@ -106,7 +150,7 @@ impl From<SchemaDiffReport> for SchemaDiffReportJson {
     }
 }
 
-struct TableTaskEntry {
+struct CancellableTaskEntry {
     cancelled: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
@@ -115,7 +159,9 @@ struct TableTaskEntry {
 struct SubscriptionRegistry {
     closed: bool,
     tasks: HashMap<u64, JoinHandle<()>>,
-    table_tasks: HashMap<u64, TableTaskEntry>,
+    table_tasks: HashMap<u64, CancellableTaskEntry>,
+    status_tasks: HashMap<u64, CancellableTaskEntry>,
+    next_status_id: u64,
 }
 
 fn block_on_runtime<F: Future>(runtime: &Runtime, fut: F) -> F::Output {
@@ -123,6 +169,16 @@ fn block_on_runtime<F: Future>(runtime: &Runtime, fut: F) -> F::Output {
         tokio::task::block_in_place(|| runtime.block_on(fut))
     } else {
         runtime.block_on(fut)
+    }
+}
+
+fn try_block_on_runtime<F: Future>(runtime: &Runtime, fut: F) -> Option<F::Output> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| runtime.block_on(fut)))
+        }
+        Ok(_) => None,
+        Err(_) => Some(runtime.block_on(fut)),
     }
 }
 
@@ -217,13 +273,276 @@ impl Drop for MobileTableSubscription {
     }
 }
 
+/// Active sync status subscription returned by [`WarpSyncMobileClient::subscribe_status`].
+///
+/// Calling [`Self::unsubscribe`] or dropping this object cancels the forwarding task cleanly.
+#[derive(uniffi::Object)]
+pub struct MobileStatusSubscription {
+    id: u64,
+    subscriptions: Arc<StdMutex<SubscriptionRegistry>>,
+    runtime: Arc<Runtime>,
+}
+
+#[uniffi::export]
+impl MobileStatusSubscription {
+    /// Unsubscribes and cancels the background status forwarding task. Idempotent.
+    pub fn unsubscribe(&self) {
+        let maybe_entry = {
+            let mut guard = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.status_tasks.remove(&self.id)
+        };
+        if let Some(entry) = maybe_entry {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+            let _ = block_on_runtime(&self.runtime, entry.handle);
+        }
+    }
+}
+
+impl Drop for MobileStatusSubscription {
+    fn drop(&mut self) {
+        let maybe_entry = {
+            let mut guard = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.status_tasks.remove(&self.id)
+        };
+        if let Some(entry) = maybe_entry {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+        }
+    }
+}
+
+/// Interactive `BEGIN IMMEDIATE` write transaction handle returned by
+/// [`WarpSyncMobileClient::begin_write_tx`].
+///
+/// Accumulates touched tables across statements and notifies reactive queries/table observers
+/// atomically on [`Self::commit`]. Dropping this object without committing guarantees a clean
+/// rollback with zero notifications.
+#[derive(uniffi::Object)]
+pub struct MobileWriteTx {
+    tx: StdMutex<Option<WriteTxHandle>>,
+    runtime: Arc<Runtime>,
+}
+
+#[uniffi::export]
+impl MobileWriteTx {
+    /// Executes a typed SQL query inside this write transaction and returns rows as a JSON array.
+    pub fn query_json(&self, sql: String, params_json: String) -> Result<String, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let rows = block_on_runtime(&self.runtime, handle.query(&sql, &params))
+            .map_err(client_err)?;
+        serde_json::to_string(&rows).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize query rows: {err}"),
+        })
+    }
+
+    /// Executes a raw SQL query inside this write transaction and returns JSON
+    /// `{ "column_names": [...], "rows": [...] }`.
+    pub fn query_raw_json(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<String, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let raw = block_on_runtime(&self.runtime, handle.query_raw(&sql, &params))
+            .map_err(client_err)?;
+        serde_json::to_string(&raw).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize raw query result: {err}"),
+        })
+    }
+
+    /// Executes a parameterized SQL statement against co-located local tables inside this transaction.
+    pub fn execute_local(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let res = block_on_runtime(&self.runtime, handle.execute_local(&sql, &params))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a SQL batch against co-located local tables inside this transaction.
+    pub fn execute_local_batch(&self, sql: String) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let res = block_on_runtime(&self.runtime, handle.execute_local_batch(&sql))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `param_rows_json` inside this
+    /// transaction.
+    pub fn execute_local_many(
+        &self,
+        sql: String,
+        param_rows_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let param_rows = parse_json_param_rows(&param_rows_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let res = block_on_runtime(&self.runtime, handle.execute_local_many(&sql, param_rows))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a SQL statement without synced-table write denial inside this transaction.
+    pub fn execute_unchecked(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let res = block_on_runtime(&self.runtime, handle.execute_unchecked(&sql, &params))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a parameterized SQL statement once per row in `param_rows_json` without
+    /// synced-table write denial inside this transaction.
+    pub fn execute_unchecked_many(
+        &self,
+        sql: String,
+        param_rows_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let param_rows = parse_json_param_rows(&param_rows_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let res = block_on_runtime(
+            &self.runtime,
+            handle.execute_unchecked_many(&sql, param_rows),
+        )
+        .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Commits the write transaction and triggers reactive query/table notifications.
+    pub fn commit(&self) -> Result<(), MobileSyncError> {
+        let handle = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .ok_or(MobileSyncError::Closed)?;
+        block_on_runtime(&self.runtime, handle.commit()).map_err(client_err)
+    }
+
+    /// Rolls back the write transaction cleanly without firing notifications.
+    pub fn rollback(&self) -> Result<(), MobileSyncError> {
+        let handle = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .ok_or(MobileSyncError::Closed)?;
+        block_on_runtime(&self.runtime, handle.rollback()).map_err(client_err)
+    }
+}
+
+impl Drop for MobileWriteTx {
+    fn drop(&mut self) {
+        let handle = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = try_block_on_runtime(&self.runtime, handle.rollback());
+        }
+    }
+}
+
+/// Interactive `BEGIN DEFERRED` read transaction handle returned by
+/// [`WarpSyncMobileClient::begin_read_tx`].
+///
+/// Provides a consistent read snapshot across multiple queries (running on the WAL read pool for
+/// file-backed databases). Calling [`Self::finish`] or dropping this object returns the connection
+/// to the read pool cleanly.
+#[derive(uniffi::Object)]
+pub struct MobileReadTx {
+    tx: StdMutex<Option<ReadTxHandle>>,
+    runtime: Arc<Runtime>,
+}
+
+#[uniffi::export]
+impl MobileReadTx {
+    /// Executes a typed SQL query against this read snapshot and returns rows as a JSON array.
+    pub fn query_json(&self, sql: String, params_json: String) -> Result<String, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let rows = block_on_runtime(&self.runtime, handle.query(&sql, &params))
+            .map_err(client_err)?;
+        serde_json::to_string(&rows).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize query rows: {err}"),
+        })
+    }
+
+    /// Executes a raw SQL query against this read snapshot and returns JSON
+    /// `{ "column_names": [...], "rows": [...] }`.
+    pub fn query_raw_json(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<String, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        let raw = block_on_runtime(&self.runtime, handle.query_raw(&sql, &params))
+            .map_err(client_err)?;
+        serde_json::to_string(&raw).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize raw query result: {err}"),
+        })
+    }
+
+    /// Ends the read transaction and returns the underlying connection to the read pool. Idempotent.
+    pub fn finish(&self) {
+        let handle = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = block_on_runtime(&self.runtime, handle.finish());
+        }
+    }
+}
+
+impl Drop for MobileReadTx {
+    fn drop(&mut self) {
+        let handle = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = try_block_on_runtime(&self.runtime, handle.finish());
+        }
+    }
+}
+
 /// UniFFI-exported WarpSync client owning its own multi-threaded Tokio runtime so
 /// Swift and Kotlin applications never need to manage async runtimes.
 #[derive(uniffi::Object)]
 pub struct WarpSyncMobileClient {
     subscriptions: Arc<StdMutex<SubscriptionRegistry>>,
     client: WarpSyncClient,
-    token_provider: Arc<StaticTokenProvider>,
+    token_provider: StdMutex<Option<Arc<StaticTokenProvider>>>,
     runtime: Arc<Runtime>,
 }
 
@@ -238,6 +557,10 @@ impl Drop for WarpSyncMobileClient {
             handle.abort();
         }
         for (_, entry) in guard.table_tasks.drain() {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+        }
+        for (_, entry) in guard.status_tasks.drain() {
             entry.cancelled.store(true, Ordering::Release);
             entry.handle.abort();
         }
@@ -312,15 +635,195 @@ impl WarpSyncMobileClient {
         Ok(Arc::new(Self {
             subscriptions: Arc::new(StdMutex::new(SubscriptionRegistry::default())),
             client,
-            token_provider,
+            token_provider: StdMutex::new(Some(token_provider)),
             runtime,
+        }))
+    }
+
+    /// Opens an offline-first local SQLite database without starting any WebSocket sync session.
+    ///
+    /// Local queries, writes, reactive subscriptions, and interactive transactions work
+    /// immediately. Call [`Self::connect_sync`] later to attach live WebSocket sync.
+    #[uniffi::constructor]
+    pub fn open_local(options: MobileLocalOptions) -> Result<Arc<Self>, MobileSyncError> {
+        let schema: SchemaDef =
+            serde_json::from_str(&options.schema_json).map_err(|err| {
+                MobileSyncError::InvalidInput {
+                    msg: format!("invalid schema_json: {err}"),
+                }
+            })?;
+
+        let config = LocalClientConfig {
+            db_path: options.db_path.map(PathBuf::from),
+            schema,
+            slice_tables: options.slice_tables.unwrap_or_default(),
+            read_pool_size: options
+                .read_pool_size
+                .map(|n| n as usize)
+                .unwrap_or(DEFAULT_READ_POOL_SIZE),
+        };
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("warpsync-mobile")
+                .build()
+                .map_err(|err| MobileSyncError::Client {
+                    msg: format!("failed to create tokio runtime: {err}"),
+                })?,
+        );
+
+        let client = runtime
+            .block_on(WarpSyncClient::open_local(config))
+            .map_err(client_err)?;
+
+        Ok(Arc::new(Self {
+            subscriptions: Arc::new(StdMutex::new(SubscriptionRegistry::default())),
+            client,
+            token_provider: StdMutex::new(None),
+            runtime,
+        }))
+    }
+
+    /// Attaches (or replaces) the background WebSocket sync session against the open local
+    /// SQLite database.
+    pub fn connect_sync(&self, options: MobileSyncSessionOptions) -> Result<(), MobileSyncError> {
+        let slice_ids: Vec<SliceId> = options.slices.into_iter().map(SliceId::new).collect();
+        let token_provider = Arc::new(StaticTokenProvider::new(options.token, slice_ids.clone()));
+
+        let mut sync_config =
+            SyncSessionConfig::new(options.ws_url, options.client_id, token_provider.clone());
+        sync_config.initial_slices = slice_ids;
+        if let Some(ms) = options.initial_backoff_ms {
+            sync_config.initial_backoff = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.max_backoff_ms {
+            sync_config.max_backoff = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.refresh_before_expiry_ms {
+            sync_config.refresh_before_expiry = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.ping_interval_ms {
+            sync_config.ping_interval = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.pong_timeout_ms {
+            sync_config.pong_timeout = Duration::from_millis(u64::from(ms));
+        }
+        if let Some(ms) = options.connect_timeout_ms {
+            sync_config.connect_timeout = Duration::from_millis(u64::from(ms));
+        }
+
+        self.block_on(self.client.connect_sync(sync_config))
+            .map_err(client_err)?;
+        *self
+            .token_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token_provider);
+        Ok(())
+    }
+
+    /// Stops only the WebSocket sync session and transitions status to `Disconnected`, keeping
+    /// local SQLite reads, writes, transactions, and reactive subscriptions alive.
+    pub fn disconnect_sync(&self) -> Result<(), MobileSyncError> {
+        self.block_on(self.client.disconnect_sync())
+            .map_err(client_err)
+    }
+
+    /// Subscribes to sync status changes and pushes JSON-serialized [`SyncStatus`] updates to
+    /// `observer` immediately and on every subsequent transition.
+    pub fn subscribe_status(
+        &self,
+        observer: Box<dyn StatusObserver>,
+    ) -> Result<Arc<MobileStatusSubscription>, MobileSyncError> {
+        {
+            let guard = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.closed {
+                return Err(MobileSyncError::Closed);
+            }
+        }
+
+        let mut status_rx = self.client.subscribe_status();
+        let initial_status = status_rx.borrow_and_update().clone();
+        let observer: Arc<dyn StatusObserver> = Arc::from(observer);
+
+        let mut guard = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            return Err(MobileSyncError::Closed);
+        }
+
+        let sub_id = guard.next_status_id;
+        guard.next_status_id = guard.next_status_id.wrapping_add(1);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task_cancelled = Arc::clone(&cancelled);
+        let task = self.runtime.spawn(async move {
+            let mut pending_initial = Some(initial_status);
+            loop {
+                if task_cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                let status = match pending_initial.take() {
+                    Some(s) => s,
+                    None => {
+                        if status_rx.changed().await.is_err() {
+                            break;
+                        }
+                        if task_cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        status_rx.borrow_and_update().clone()
+                    }
+                };
+                let Ok(json) = serde_json::to_string(&status) else {
+                    break;
+                };
+                let obs = Arc::clone(&observer);
+                let cb_cancelled = Arc::clone(&task_cancelled);
+                if tokio::task::spawn_blocking(move || {
+                    if !cb_cancelled.load(Ordering::Acquire) {
+                        obs.on_status_changed(json);
+                    }
+                })
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        guard.status_tasks.insert(
+            sub_id,
+            CancellableTaskEntry {
+                cancelled,
+                handle: task,
+            },
+        );
+
+        Ok(Arc::new(MobileStatusSubscription {
+            id: sub_id,
+            subscriptions: Arc::clone(&self.subscriptions),
+            runtime: Arc::clone(&self.runtime),
         }))
     }
 
     /// Replaces the authentication token and default slices used on subsequent reconnects/refreshes.
     pub fn update_token(&self, token: String, slices: Vec<String>) {
         let slice_ids: Vec<SliceId> = slices.into_iter().map(SliceId::new).collect();
-        self.token_provider.update(token, slice_ids);
+        let provider = self
+            .token_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(provider) = provider {
+            provider.update(token, slice_ids);
+        }
     }
 
     /// Waits until the client is connected and every subscribed slice has finished syncing.
@@ -391,10 +894,7 @@ impl WarpSyncMobileClient {
         let res = self
             .block_on(self.client.execute_local(sql, params))
             .map_err(client_err)?;
-        Ok(MobileLocalWriteResult {
-            rows_affected: res.rows_affected as u64,
-            touched_tables: res.touched_tables.into_iter().collect(),
-        })
+        Ok(to_mobile_write_result(res))
     }
 
     /// Executes a SQL batch against co-located local (non-synced) tables (including FTS5 virtual
@@ -406,10 +906,73 @@ impl WarpSyncMobileClient {
         let res = self
             .block_on(self.client.execute_local_batch(sql))
             .map_err(client_err)?;
-        Ok(MobileLocalWriteResult {
-            rows_affected: res.rows_affected as u64,
-            touched_tables: res.touched_tables.into_iter().collect(),
-        })
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a parameterized local SQL statement once per row in `param_rows_json` atomically
+    /// with authorizer protection against writes to synced or `_sync_*` tables.
+    pub fn execute_local_many(
+        &self,
+        sql: String,
+        param_rows_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let param_rows = parse_json_param_rows(&param_rows_json)?;
+        let res = self
+            .block_on(self.client.execute_local_many(&sql, param_rows))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a SQL statement without synced-table write denial (explicit test/migration escape
+    /// hatch), still notifying reactive queries and table observers.
+    pub fn execute_unchecked(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let res = self
+            .block_on(self.client.execute_unchecked(&sql, &params))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Executes a parameterized SQL statement once per row in `param_rows_json` without
+    /// synced-table write denial (explicit test/migration escape hatch), still notifying reactive
+    /// queries and table observers.
+    pub fn execute_unchecked_many(
+        &self,
+        sql: String,
+        param_rows_json: String,
+    ) -> Result<MobileLocalWriteResult, MobileSyncError> {
+        let param_rows = parse_json_param_rows(&param_rows_json)?;
+        let res = self
+            .block_on(self.client.execute_unchecked_many(&sql, param_rows))
+            .map_err(client_err)?;
+        Ok(to_mobile_write_result(res))
+    }
+
+    /// Begins an interactive `BEGIN IMMEDIATE` write transaction on the dedicated SQLite actor.
+    pub fn begin_write_tx(&self) -> Result<Arc<MobileWriteTx>, MobileSyncError> {
+        let handle = self
+            .block_on(self.client.begin_write_tx())
+            .map_err(client_err)?;
+        Ok(Arc::new(MobileWriteTx {
+            tx: StdMutex::new(Some(handle)),
+            runtime: Arc::clone(&self.runtime),
+        }))
+    }
+
+    /// Begins an interactive `BEGIN DEFERRED` read transaction providing a consistent snapshot
+    /// across multiple queries (running on the WAL read pool for file-backed databases).
+    pub fn begin_read_tx(&self) -> Result<Arc<MobileReadTx>, MobileSyncError> {
+        let handle = self
+            .block_on(self.client.begin_read_tx())
+            .map_err(client_err)?;
+        Ok(Arc::new(MobileReadTx {
+            tx: StdMutex::new(Some(handle)),
+            runtime: Arc::clone(&self.runtime),
+        }))
     }
 
     /// Registers a table-level change listener invoked whenever any matching local SQLite table
@@ -473,7 +1036,7 @@ impl WarpSyncMobileClient {
 
         guard.table_tasks.insert(
             sub_id,
-            TableTaskEntry {
+            CancellableTaskEntry {
                 cancelled,
                 handle: task,
             },
@@ -487,7 +1050,7 @@ impl WarpSyncMobileClient {
     }
 
     /// Executes a typed parameterized SQL query against the local SQLite database and returns
-    /// the resulting rows as a JSON array string.
+    /// the resulting rows as a JSON array string (running on the WAL read pool for file-backed DBs).
     pub fn query_json(
         &self,
         sql: String,
@@ -499,6 +1062,38 @@ impl WarpSyncMobileClient {
             .map_err(client_err)?;
         serde_json::to_string(&rows).map_err(|err| MobileSyncError::Client {
             msg: format!("failed to serialize query rows: {err}"),
+        })
+    }
+
+    /// Executes a typed SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+    /// for `:memory:` DBs) and returns the resulting rows as a JSON array string.
+    pub fn query_sql_json(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<String, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let rows = self
+            .block_on(self.client.query_rows(&sql, &params))
+            .map_err(client_err)?;
+        serde_json::to_string(&rows).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize query rows: {err}"),
+        })
+    }
+
+    /// Executes a raw SQL query using JSON bind parameters on the WAL read pool (or SQLite actor
+    /// for `:memory:` DBs) and returns JSON `{ "column_names": [...], "rows": [...] }`.
+    pub fn query_raw_json(
+        &self,
+        sql: String,
+        params_json: String,
+    ) -> Result<String, MobileSyncError> {
+        let params = parse_json_values(&params_json)?;
+        let raw = self
+            .block_on(self.client.query_raw(&sql, &params))
+            .map_err(client_err)?;
+        serde_json::to_string(&raw).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize raw query result: {err}"),
         })
     }
 
@@ -657,9 +1252,13 @@ impl WarpSyncMobileClient {
             .map_err(client_err)
     }
 
-    /// Aborts all active query and table subscriptions and gracefully shuts down the client.
+    /// Aborts all active query, table, and status subscriptions and gracefully shuts down the client.
     pub fn shutdown(&self) -> Result<(), MobileSyncError> {
-        let (handles, table_entries): (Vec<JoinHandle<()>>, Vec<TableTaskEntry>) = {
+        let (handles, table_entries, status_entries): (
+            Vec<JoinHandle<()>>,
+            Vec<CancellableTaskEntry>,
+            Vec<CancellableTaskEntry>,
+        ) = {
             let mut guard = self
                 .subscriptions
                 .lock()
@@ -667,7 +1266,8 @@ impl WarpSyncMobileClient {
             guard.closed = true;
             let query_handles = guard.tasks.drain().map(|(_, h)| h).collect();
             let table_entries = guard.table_tasks.drain().map(|(_, e)| e).collect();
-            (query_handles, table_entries)
+            let status_entries = guard.status_tasks.drain().map(|(_, e)| e).collect();
+            (query_handles, table_entries, status_entries)
         };
 
         for handle in &handles {
@@ -677,11 +1277,18 @@ impl WarpSyncMobileClient {
             entry.cancelled.store(true, Ordering::Release);
             entry.handle.abort();
         }
+        for entry in &status_entries {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+        }
         self.block_on(async {
             for handle in handles {
                 let _ = handle.await;
             }
             for entry in table_entries {
+                let _ = entry.handle.await;
+            }
+            for entry in status_entries {
                 let _ = entry.handle.await;
             }
         });
@@ -699,6 +1306,13 @@ fn client_err(err: ClientError) -> MobileSyncError {
     }
 }
 
+fn to_mobile_write_result(res: LocalWriteResult) -> MobileLocalWriteResult {
+    MobileLocalWriteResult {
+        rows_affected: res.rows_affected as u64,
+        touched_tables: res.touched_tables.into_iter().collect(),
+    }
+}
+
 fn parse_json_values(params_json: &str) -> Result<Vec<serde_json::Value>, MobileSyncError> {
     let trimmed = params_json.trim();
     if trimmed.is_empty() {
@@ -706,6 +1320,18 @@ fn parse_json_values(params_json: &str) -> Result<Vec<serde_json::Value>, Mobile
     }
     serde_json::from_str(trimmed).map_err(|err| MobileSyncError::InvalidInput {
         msg: format!("invalid params_json: {err}"),
+    })
+}
+
+fn parse_json_param_rows(
+    param_rows_json: &str,
+) -> Result<Vec<Vec<serde_json::Value>>, MobileSyncError> {
+    let trimmed = param_rows_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(trimmed).map_err(|err| MobileSyncError::InvalidInput {
+        msg: format!("invalid param_rows_json: {err}"),
     })
 }
 
@@ -1251,5 +1877,412 @@ mod tests {
             ),
             Err(MobileSyncError::Closed)
         ));
+    }
+
+    struct ChannelStatusObserver {
+        tx: StdMutex<mpsc::Sender<String>>,
+        reentrant_client: StdMutex<Option<Arc<WarpSyncMobileClient>>>,
+    }
+
+    impl StatusObserver for ChannelStatusObserver {
+        fn on_status_changed(&self, status_json: String) {
+            if let Some(client) = self.reentrant_client.lock().unwrap().as_ref() {
+                let _ = client.status_json();
+                let _ = client.pending_count();
+            }
+            let _ = self.tx.lock().unwrap().send(status_json);
+        }
+    }
+
+    #[test]
+    fn mobile_client_stage2b_offline_first_sql_and_transactions() {
+        // Invalid schema_json on open_local returns InvalidInput.
+        assert!(matches!(
+            WarpSyncMobileClient::open_local(MobileLocalOptions {
+                db_path: None,
+                schema_json: "{invalid".to_string(),
+                slice_tables: None,
+                read_pool_size: None,
+            }),
+            Err(MobileSyncError::InvalidInput { .. })
+        ));
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("warpsync-uniffi-stage2b-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("stage2b.sqlite");
+
+        let client = WarpSyncMobileClient::open_local(MobileLocalOptions {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            schema_json: sample_schema_json(),
+            slice_tables: Some(HashMap::from([(
+                "workspace".to_string(),
+                vec!["tasks".to_string()],
+            )])),
+            read_pool_size: Some(2),
+        })
+        .expect("open_local file-backed DB");
+
+        // Status starts Disconnected.
+        let initial_status: serde_json::Value =
+            serde_json::from_str(&client.status_json().unwrap()).unwrap();
+        assert_eq!(initial_status["state"], "Disconnected");
+        assert_eq!(initial_status["connected"], false);
+
+        // Subscribe to status changes and verify initial emission + reentrancy.
+        let (status_tx, status_rx) = mpsc::channel();
+        let status_sub = client
+            .subscribe_status(Box::new(ChannelStatusObserver {
+                tx: StdMutex::new(status_tx),
+                reentrant_client: StdMutex::new(Some(Arc::clone(&client))),
+            }))
+            .expect("subscribe_status");
+
+        let first_status: serde_json::Value =
+            serde_json::from_str(&status_rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+        assert_eq!(first_status["state"], "Disconnected");
+
+        // Create local table and insert batch via execute_local_many.
+        client
+            .execute_local_batch(
+                "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL);".to_string(),
+            )
+            .expect("create local kv table");
+
+        let many_res = client
+            .execute_local_many(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+                r#"[["a", 1], ["b", 2], ["c", 3]]"#.to_string(),
+            )
+            .expect("execute_local_many");
+        assert_eq!(many_res.rows_affected, 3);
+        assert_eq!(many_res.touched_tables, vec!["kv".to_string()]);
+
+        // Empty param_rows_json is a clean no-op; invalid JSON returns InvalidInput.
+        let empty_many = client
+            .execute_local_many(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+                String::new(),
+            )
+            .expect("empty execute_local_many");
+        assert_eq!(empty_many.rows_affected, 0);
+        assert!(matches!(
+            client.execute_local_many("INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(), "{bad".to_string()),
+            Err(MobileSyncError::InvalidInput { .. })
+        ));
+
+        // query_sql_json and query_raw_json execute on the WAL ReadPool.
+        let sql_rows: serde_json::Value = serde_json::from_str(
+            &client
+                .query_sql_json(
+                    "SELECT k, v FROM kv WHERE v >= ?1 ORDER BY k ASC".to_string(),
+                    "[2]".to_string(),
+                )
+                .expect("query_sql_json"),
+        )
+        .unwrap();
+        assert_eq!(
+            sql_rows,
+            serde_json::json!([{"k": "b", "v": 2}, {"k": "c", "v": 3}])
+        );
+
+        let raw: serde_json::Value = serde_json::from_str(
+            &client
+                .query_raw_json(
+                    "SELECT k, v FROM kv ORDER BY k ASC".to_string(),
+                    "[]".to_string(),
+                )
+                .expect("query_raw_json"),
+        )
+        .unwrap();
+        assert_eq!(raw["column_names"], serde_json::json!(["k", "v"]));
+        assert_eq!(raw["rows"], serde_json::json!([["a", 1], ["b", 2], ["c", 3]]));
+
+        // execute_unchecked and execute_unchecked_many can write to synced tables.
+        let unchk = client
+            .execute_unchecked(
+                "INSERT INTO tasks (id, workspace_id, title, done) VALUES (?1, ?2, ?3, ?4)"
+                    .to_string(),
+                r#"["u1", "ws1", "Unchecked 1", 0]"#.to_string(),
+            )
+            .expect("execute_unchecked");
+        assert_eq!(unchk.rows_affected, 1);
+
+        let unchk_many = client
+            .execute_unchecked_many(
+                "INSERT INTO tasks (id, workspace_id, title, done) VALUES (?1, ?2, ?3, ?4)"
+                    .to_string(),
+                r#"[["u2", "ws1", "Unchecked 2", 1], ["u3", "ws1", "Unchecked 3", 0]]"#.to_string(),
+            )
+            .expect("execute_unchecked_many");
+        assert_eq!(unchk_many.rows_affected, 2);
+
+        let raw_tasks: serde_json::Value = serde_json::from_str(
+            &client
+                .query_raw_json(
+                    "SELECT id, done FROM tasks ORDER BY id ASC".to_string(),
+                    String::new(),
+                )
+                .expect("query_raw_json tasks"),
+        )
+        .unwrap();
+        assert_eq!(raw_tasks["column_names"], serde_json::json!(["id", "done"]));
+        assert_eq!(
+            raw_tasks["rows"],
+            serde_json::json!([["u1", 0], ["u2", 1], ["u3", 0]])
+        );
+
+        // Interactive WriteTx: commit atomically applies local/batch/many/unchecked writes.
+        let (tbl_tx, tbl_rx) = mpsc::channel();
+        let tbl_sub = client
+            .subscribe_tables(
+                Some(vec!["kv".to_string()]),
+                Box::new(ChannelTableObserver {
+                    tx: StdMutex::new(tbl_tx),
+                    reentrant_client: StdMutex::new(None),
+                }),
+            )
+            .expect("subscribe_tables kv");
+
+        let wtx = client.begin_write_tx().expect("begin_write_tx commit");
+        wtx.execute_local(
+            "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+            r#"["d", 4]"#.to_string(),
+        )
+        .expect("wtx execute_local");
+        wtx.execute_local_batch("INSERT INTO kv (k, v) VALUES ('e', 5);".to_string())
+            .expect("wtx execute_local_batch");
+        wtx.execute_local_many(
+            "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+            r#"[["f", 6], ["g", 7]]"#.to_string(),
+        )
+        .expect("wtx execute_local_many");
+        wtx.execute_unchecked(
+            "INSERT INTO tasks (id, workspace_id, title, done) VALUES (?1, ?2, ?3, ?4)".to_string(),
+            r#"["u4", "ws1", "Unchecked in tx", 0]"#.to_string(),
+        )
+        .expect("wtx execute_unchecked");
+        wtx.execute_unchecked_many(
+            "INSERT INTO tasks (id, workspace_id, title, done) VALUES (?1, ?2, ?3, ?4)".to_string(),
+            r#"[["u5", "ws1", "Unchecked many in tx", 1]]"#.to_string(),
+        )
+        .expect("wtx execute_unchecked_many");
+
+        let inside_rows: serde_json::Value = serde_json::from_str(
+            &wtx.query_json(
+                "SELECT COUNT(*) AS cnt FROM kv".to_string(),
+                "[]".to_string(),
+            )
+            .expect("wtx query_json"),
+        )
+        .unwrap();
+        assert_eq!(inside_rows[0]["cnt"], 7);
+
+        let inside_raw: serde_json::Value = serde_json::from_str(
+            &wtx.query_raw_json(
+                "SELECT k, v FROM kv WHERE k = ?1".to_string(),
+                r#"["g"]"#.to_string(),
+            )
+            .expect("wtx query_raw_json"),
+        )
+        .unwrap();
+        assert_eq!(inside_raw["rows"], serde_json::json!([["g", 7]]));
+
+        wtx.commit().expect("wtx commit");
+
+        // Double commit and post-commit query return Closed.
+        assert!(matches!(wtx.commit(), Err(MobileSyncError::Closed)));
+        assert!(matches!(
+            wtx.query_json("SELECT 1".to_string(), String::new()),
+            Err(MobileSyncError::Closed)
+        ));
+
+        let changed = tbl_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("kv notification after commit");
+        assert!(changed.iter().any(|t| t == "kv"));
+
+        // Interactive WriteTx: explicit rollback leaves DB untouched and emits no notification.
+        while tbl_rx.try_recv().is_ok() {}
+        let wtx_rb = client.begin_write_tx().expect("begin_write_tx rollback");
+        wtx_rb
+            .execute_local(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+                r#"["rolled_back", 99]"#.to_string(),
+            )
+            .expect("wtx_rb insert");
+        wtx_rb.rollback().expect("wtx_rb rollback");
+        assert!(matches!(wtx_rb.rollback(), Err(MobileSyncError::Closed)));
+        assert!(tbl_rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+        // Interactive WriteTx: dropping without commit guarantees rollback.
+        {
+            let wtx_drop = client.begin_write_tx().expect("begin_write_tx drop");
+            wtx_drop
+                .execute_local(
+                    "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+                    r#"["dropped_tx", 100]"#.to_string(),
+                )
+                .expect("wtx_drop insert");
+        }
+        let after_drop: serde_json::Value = serde_json::from_str(
+            &client
+                .query_raw_json(
+                    "SELECT COUNT(*) FROM kv".to_string(),
+                    String::new(),
+                )
+                .expect("count after dropped write tx"),
+        )
+        .unwrap();
+        assert_eq!(after_drop["rows"], serde_json::json!([[7]]));
+
+        // Interactive ReadTx: snapshot isolation against concurrent commit + Drop returns conn to pool.
+        let rtx = client.begin_read_tx().expect("begin_read_tx");
+        let snap_before: serde_json::Value = serde_json::from_str(
+            &rtx.query_json(
+                "SELECT COUNT(*) AS cnt FROM kv".to_string(),
+                "[]".to_string(),
+            )
+            .expect("rtx query_json"),
+        )
+        .unwrap();
+        assert_eq!(snap_before[0]["cnt"], 7);
+
+        // Commit a new row while rtx is open; rtx must still see 7 rows.
+        client
+            .execute_local(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+                r#"["h", 8]"#.to_string(),
+            )
+            .expect("insert while read tx open");
+        let snap_during: serde_json::Value = serde_json::from_str(
+            &rtx.query_raw_json(
+                "SELECT COUNT(*) FROM kv".to_string(),
+                String::new(),
+            )
+            .expect("rtx query_raw_json"),
+        )
+        .unwrap();
+        assert_eq!(snap_during["rows"], serde_json::json!([[7]]));
+
+        // Idempotent finish + post-finish Closed error.
+        rtx.finish();
+        rtx.finish();
+        assert!(matches!(
+            rtx.query_json("SELECT 1".to_string(), String::new()),
+            Err(MobileSyncError::Closed)
+        ));
+
+        // Dropping more ReadTxs than read_pool_size (2) must return connections to pool cleanly.
+        for _ in 0..5 {
+            let scoped = client.begin_read_tx().expect("begin_read_tx pooled drop");
+            let res: serde_json::Value = serde_json::from_str(
+                &scoped
+                    .query_raw_json("SELECT COUNT(*) FROM kv".to_string(), String::new())
+                    .expect("scoped read tx query"),
+            )
+            .unwrap();
+            assert_eq!(res["rows"], serde_json::json!([[8]]));
+        }
+
+        // connect_sync -> status transition -> disconnect_sync -> status returns to Disconnected
+        // while local SQLite remains fully operational.
+        while status_rx.try_recv().is_ok() {}
+        client
+            .connect_sync(MobileSyncSessionOptions {
+                ws_url: "ws://127.0.0.1:1/sync/ws".to_string(),
+                client_id: "unit-stage2b-offline".to_string(),
+                token: "dummy-tok".to_string(),
+                slices: vec!["workspace:ws1".to_string()],
+                initial_backoff_ms: Some(500),
+                max_backoff_ms: Some(1000),
+                refresh_before_expiry_ms: None,
+                ping_interval_ms: None,
+                pong_timeout_ms: None,
+                connect_timeout_ms: Some(250),
+            })
+            .expect("connect_sync");
+
+        let mut saw_connecting_or_reconnecting = false;
+        for _ in 0..8 {
+            if let Ok(raw_status) = status_rx.recv_timeout(Duration::from_secs(2)) {
+                let st: serde_json::Value = serde_json::from_str(&raw_status).unwrap();
+                if matches!(
+                    st["state"].as_str(),
+                    Some("Connecting" | "Reconnecting" | "Error")
+                ) {
+                    saw_connecting_or_reconnecting = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_connecting_or_reconnecting,
+            "expected StatusObserver to observe connect_sync transition"
+        );
+
+        client.update_token("dummy-tok-2".to_string(), vec!["workspace:ws1".to_string()]);
+        client.disconnect_sync().expect("disconnect_sync");
+
+        let mut saw_disconnected = false;
+        for _ in 0..8 {
+            if let Ok(raw_status) = status_rx.recv_timeout(Duration::from_secs(2)) {
+                let st: serde_json::Value = serde_json::from_str(&raw_status).unwrap();
+                if st["state"] == "Disconnected" {
+                    saw_disconnected = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_disconnected,
+            "expected StatusObserver to observe Disconnected after disconnect_sync"
+        );
+
+        // Local queries & writes continue working after disconnect_sync.
+        client
+            .execute_local(
+                "INSERT INTO kv (k, v) VALUES (?1, ?2)".to_string(),
+                r#"["after_disconnect", 9]"#.to_string(),
+            )
+            .expect("local write after disconnect_sync");
+        let count_after_disc: serde_json::Value = serde_json::from_str(
+            &client
+                .query_raw_json("SELECT COUNT(*) FROM kv".to_string(), String::new())
+                .expect("query after disconnect_sync"),
+        )
+        .unwrap();
+        assert_eq!(count_after_disc["rows"], serde_json::json!([[9]]));
+
+        // Idempotent status unsubscribe stops further status events.
+        status_sub.unsubscribe();
+        status_sub.unsubscribe();
+        drop(tbl_sub);
+
+        client.shutdown().expect("shutdown");
+        assert!(matches!(
+            client.disconnect_sync(),
+            Err(MobileSyncError::Closed)
+        ));
+        assert!(matches!(
+            client.begin_write_tx(),
+            Err(MobileSyncError::Closed)
+        ));
+        assert!(matches!(
+            client.begin_read_tx(),
+            Err(MobileSyncError::Closed)
+        ));
+        assert!(matches!(
+            client.subscribe_status(Box::new(ChannelStatusObserver {
+                tx: StdMutex::new(mpsc::channel().0),
+                reentrant_client: StdMutex::new(None),
+            })),
+            Err(MobileSyncError::Closed)
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
