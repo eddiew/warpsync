@@ -1,17 +1,20 @@
 # Getting Started
 
-This guide sets up `warpsync-server` on Postgres, connects a Node.js or Electron client (`@warpsync/node`), and reconciles optimistic writes from your API server (`@warpsync/server-sdk`).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+    <img src="assets/architecture-light.svg" alt="WarpSync Architecture" width="100%">
+  </picture>
+</p>
 
 ## Install
-
-Install the JS tarballs from [GitHub Releases](https://github.com/eddiew/warpsync/releases):
 
 ```bash
 npm install https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-node-v0.3.2.tgz
 npm install https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-server-sdk-v0.3.2.tgz
 ```
 
-Download the `warpsync-server` binary from Releases, run the `Dockerfile`, or build locally:
+Download `warpsync-server` from [Releases](https://github.com/eddiew/warpsync/releases), or build locally:
 
 ```bash
 cargo build --release -p warpsync-server --bin warpsync-server
@@ -19,8 +22,6 @@ cargo build --release -p warpsync-napi
 ```
 
 ## 1. Postgres Tables
-
-WarpSync uses your existing tables. No replication slots are required.
 
 ```sql
 CREATE TABLE workspace_members (
@@ -41,7 +42,7 @@ CREATE TABLE tasks (
 
 ## 2. Run `warpsync-server`
 
-Create `warpsync.json`:
+`warpsync.json`:
 
 ```json
 {
@@ -70,8 +71,6 @@ Create `warpsync.json`:
 }
 ```
 
-Start the server:
-
 ```bash
 DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/app" \
 WARPSYNC_JWT_SECRET="replace-with-strong-secret" \
@@ -79,26 +78,20 @@ WARPSYNC_INTERNAL_SECRET="replace-with-internal-secret" \
 ./target/release/warpsync-server --config warpsync.json
 ```
 
-On startup, `warpsync-server` creates its outbox tables (`sync_outbox`, `sync_outbox_meta`, `sync_settled_requests`, `sync_trigger_meta`) and installs statement-level capture triggers on `tasks`. Check readiness:
+Startup creates `sync_outbox`, `sync_outbox_meta`, `sync_settled_requests`, `sync_trigger_meta`, and statement-level capture triggers. Check readiness with `curl http://127.0.0.1:4040/readyz`.
 
-```bash
-curl http://127.0.0.1:4040/readyz
-# {"status":"ready"}
-```
+## 3. API Server (`@warpsync/server-sdk`)
 
-## 3. Auth Tokens and API Writes (`@warpsync/server-sdk`)
-
-Your API server validates writes, commits them to Postgres, and tags the transaction with `requestId` so clients can clear optimistic overlays.
+Mint identity JWTs and tag Postgres write transactions with `withRequestId` (uses `SET LOCAL`, safe with PgBouncer/PlanetScale):
 
 ```ts
 import { signIdentityJwt, withRequestId } from '@warpsync/server-sdk';
 
-// Identity-only JWT ({ sub, exp }; default TTL is 900s).
 export function createSyncToken(userId: string): string {
   return signIdentityJwt(process.env.WARPSYNC_JWT_SECRET!, userId, 900);
 }
 
-// Wrap Postgres mutations in withRequestId (works with pg, postgres.js, and Drizzle).
+// Works with pg, postgres.js (sql.begin), and Drizzle (db.transaction).
 export async function createTask(
   pool: import('pg').Pool,
   cmd: { requestId: string; id: string; workspaceId: string; title: string },
@@ -122,13 +115,11 @@ export async function createTask(
 }
 ```
 
-`withRequestId` uses `SET LOCAL` (`set_config(..., true)`), so it resets on commit or rollback and works with PgBouncer and PlanetScale transaction pooling.
+Helpers: `suppressOutbox(tx)` mutes triggers during bulk backfills; `notifyWakeup(url, secret)` wakes the tailer when `notify_on_write: false`.
 
-Use `suppressOutbox(tx)` to mute triggers during bulk backfills, and `notifyWakeup(serverUrl, internalSecret)` if you set `notify_on_write: false`.
+## 4. Client Queries (`@warpsync/node`)
 
-## 4. Connect and Query (`@warpsync/node`)
-
-Every synced table gets `id TEXT PRIMARY KEY NOT NULL` automatically. Declare the rest of the columns and indexes:
+Every synced table gets `id TEXT PRIMARY KEY NOT NULL` automatically.
 
 ```ts
 import { WarpSyncClient, type SchemaDef } from '@warpsync/node';
@@ -168,10 +159,10 @@ const openTasks = client.querySync<{ id: string; title: string }>(
 );
 ```
 
-- `col_type`: `'Text'`, `'Integer'`, `'Real'`, `'Boolean'`, `'Json'`, or `'Blob'`. Set `source_name` (or `sourceName`) to alias a Postgres column name locally.
-- Reads: `querySync` (direct WAL reader, file-backed DBs), `query` (WAL reader or actor fallback), `queryAsync` (background read pool), `queryRaw` (`{ columnNames, rows }`).
+- `col_type`: `'Text' | 'Integer' | 'Real' | 'Boolean' | 'Json' | 'Blob'` (optional `source_name` aliases Postgres columns).
+- Queries: `querySync`, `query`, `queryAsync` (read pool), `queryRaw` (`{ columnNames, rows }`).
 
-## 5. Reactive Queries and Status
+## 5. Reactive Subscriptions
 
 ```ts
 const stopQuery = await client.subscribeQuery<{ id: string; title: string; done: number }>(
@@ -191,8 +182,6 @@ const stopStatus = client.subscribeStatus((status) => {
 ```
 
 ## 6. Optimistic Writes
-
-Write locally with a unique `requestId`, then send the same `requestId` to your API:
 
 ```ts
 import { randomUUID } from 'node:crypto';
@@ -216,19 +205,15 @@ const res = await fetch('https://api.example.com/tasks', {
   body: JSON.stringify({ requestId, id: taskId, workspaceId: 'ws1', title: 'Ship WarpSync docs' }),
 });
 
-// Roll back on permanent 4xx errors. Leave pending on network errors so a retry can settle it.
+// Roll back on 4xx. Keep pending on network errors so a retry can settle it.
 if (res.status >= 400 && res.status < 500) {
   await client.rejectMutation(requestId);
 }
 ```
 
-When the committed transaction arrives carrying `request_id` (or a snapshot lists it in `settled_request_ids`), SQLite applies the server rows, drops the pending entry, and rebases any other in-flight mutations in one transaction.
-
-Use `patch('tasks', id, fields)` for partial updates and `del('tasks', id)` for deletes.
+When the committed transaction carrying `request_id` arrives (or a snapshot lists it in `settled_request_ids`), SQLite clears the overlay and rebases remaining in-flight writes atomically.
 
 ## 7. Offline Startup, Local Tables, and Transactions
-
-Open SQLite immediately on launch with `openLocal`, then attach sync once auth and network are ready:
 
 ```ts
 const client = await WarpSyncClient.openLocal({
@@ -247,13 +232,7 @@ await client.connectSync({
   slices: ['workspace:ws1'],
 });
 
-// Stop sync while keeping SQLite open:
-await client.disconnectSync();
-```
-
-Use `executeLocal`, `executeLocalBatch`, and `executeLocalMany` for device-local tables and FTS5 indexes in the same database. A SQLite authorizer blocks direct writes to synced tables and `_sync_*` metadata.
-
-```ts
+// Local-only tables & FTS5 (authorizer blocks writes to synced tables):
 await client.executeLocalBatch(`
   CREATE TABLE IF NOT EXISTS local_drafts (id TEXT PRIMARY KEY, body TEXT NOT NULL);
   CREATE VIRTUAL TABLE IF NOT EXISTS task_search USING fts5(id, title);
@@ -268,19 +247,6 @@ try {
   throw err;
 }
 
-const rtx = await client.beginReadTx();
-try {
-  const counts = await rtx.query('SELECT COUNT(*) AS n FROM tasks');
-} finally {
-  await rtx.finish();
-}
-
+await client.disconnectSync();
 await client.shutdown();
 ```
-
-## Next
-
-- [Slices and Auth](SLICES_AND_AUTH.md)
-- [Yjs and TipTap](YJS_AND_TIPTAP.md)
-- [Mobile](MOBILE.md)
-- [Deploy](DEPLOY.md)

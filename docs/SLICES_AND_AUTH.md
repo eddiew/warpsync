@@ -1,14 +1,13 @@
 # Slices and Auth
 
-A **slice** (`SliceId`) is the unit of both sync and access control. Every slice uses the same cursor, snapshot, delta, and revocation path.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/slices-lifecycle-dark.svg">
+    <img src="assets/slices-lifecycle-light.svg" alt="WarpSync Slice Lifecycle" width="100%">
+  </picture>
+</p>
 
-## 1. Defining Slices
-
-Configure slices in `warpsync.json` under `prefix_slices` and `exact_slices`.
-
-### Prefix Slices
-
-Maps `<prefix>:<entity_id>` to rows where `slice_column = entity_id`:
+## 1. Slice Config (`warpsync.json`)
 
 ```json
 {
@@ -17,25 +16,29 @@ Maps `<prefix>:<entity_id>` to rows where `slice_column = entity_id`:
       {
         "table": "tasks",
         "id_column": "id",
-        "columns": ["id", "workspace_id", "title", "done", "updated_at"],
+        "columns": ["id", "workspace_id", "title", "done"],
         "slice_column": "workspace_id",
         "filter_sql": "deleted_at IS NULL"
+      },
+      {
+        "table": "items",
+        "id_column": "id",
+        "columns": ["id", "workspace_id", "title", "preview"],
+        "slice_column": "workspace_id",
+        "column_expressions": {
+          "preview": "substring(\"body\", 1, 500)"
+        }
       }
-    ]
-  }
-}
-```
-
-- Changing `workspace_id` from `ws1` to `ws2` emits `delete` on `workspace:ws1` and `upsert` on `workspace:ws2` in the same transaction.
-- Entering or leaving `filter_sql` emits `upsert` or `delete` automatically.
-
-### Composite Slices and Keys
-
-Use `slice_columns` and `id_columns` for multi-column slices (such as `thread_month:<thread_id>:<month>`):
-
-```json
-{
-  "prefix_slices": {
+    ],
+    "item": [
+      {
+        "table": "items",
+        "target_table": "item_contents",
+        "id_column": "id",
+        "columns": ["id", "body"],
+        "slice_column": "id"
+      }
+    ],
     "thread_month": [
       {
         "table": "thread_reads",
@@ -43,18 +46,7 @@ Use `slice_columns` and `id_columns` for multi-column slices (such as `thread_mo
         "columns": ["thread_id", "user_id", "month", "read_at"],
         "slice_columns": ["thread_id", "month"]
       }
-    ]
-  }
-}
-```
-
-### Shared and Exact Slices
-
-For global tables, set `slice_columns: []` with `static_slice_value`, or use `exact_slices`:
-
-```json
-{
-  "prefix_slices": {
+    ],
     "catalog": [
       {
         "table": "catalog_items",
@@ -77,50 +69,16 @@ For global tables, set `slice_columns: []` with `static_slice_value`, or use `ex
 }
 ```
 
-### Vertical Splits and Column Projection
-
-Use `target_table` and `column_expressions` to sync lightweight rows in one slice and full bodies on demand in another:
-
-```json
-{
-  "prefix_slices": {
-    "workspace": [
-      {
-        "table": "items",
-        "id_column": "id",
-        "columns": ["id", "workspace_id", "title", "preview"],
-        "slice_column": "workspace_id",
-        "column_expressions": {
-          "preview": "substring(\"body\", 1, 500)"
-        }
-      }
-    ],
-    "item": [
-      {
-        "table": "items",
-        "target_table": "item_contents",
-        "id_column": "id",
-        "columns": ["id", "body"],
-        "slice_column": "id"
-      }
-    ]
-  }
-}
-```
-
-Pass matching `sliceTables` on the client (`{ workspace: ['items'], item: ['item_contents'] }`) so a breaking schema change on one table only resyncs the slices that own it.
+- **Moves & filters:** Updating `slice_column` emits `delete` on the old slice and `upsert` on the new one. Entering/leaving `filter_sql` emits `upsert`/`delete`.
+- **Vertical splits:** `target_table` + `column_expressions` project one Postgres table into lightweight list rows and heavier on-demand rows. Pass matching `sliceTables` on the client so table rebuilds only resync affected slices.
 
 ## 2. Identity JWT + `slice_auth_sql` (Recommended)
-
-Mint short-lived identity-only JWTs (`{ sub, exp }`):
 
 ```ts
 import { signIdentityJwt } from '@warpsync/server-sdk';
 
 const token = signIdentityJwt(process.env.WARPSYNC_JWT_SECRET!, userId, 900);
 ```
-
-On `Subscribe` (or `ChannelJoin`), `warpsync-server` evaluates `slice_auth_sql` against Postgres and caches the result:
 
 ```json
 {
@@ -135,17 +93,13 @@ On `Subscribe` (or `ChannelJoin`), `warpsync-server` evaluates `slice_auth_sql` 
 }
 ```
 
-Rules:
-
-- **Lookup order:** exact slice key (contains `:`) → prefix key (before first `:`) → fallback `"*"`. No match fails closed (`false`).
-- **Query form:** wrapped in `SELECT EXISTS (<sql>)` and prepared once per pooled connection. Semicolons and SQL comments are rejected at startup.
-- **Parameters (bound as `TEXT`):** `$1` is JWT `sub`. If the highest placeholder is `$2`, `$2` is the full suffix after the first `:`. If `$N` (`N >= 3`), the suffix splits on `:` into `N - 1` parts; segment mismatches fail closed. Cast explicitly for non-text columns (e.g. `$1::uuid`).
-- **Cache:** controlled by `auth_cache_ttl_secs` (default `30`, `WARPSYNC_AUTH_CACHE_TTL_SECS`) and `auth_cache_max_entries` (default `100000`, `WARPSYNC_AUTH_CACHE_MAX_ENTRIES`). Set either to `0` to disable.
-- **HS256 vs RS256:** set `WARPSYNC_JWT_SECRET` for HS256 or `WARPSYNC_JWT_PUBLIC_KEY_PEM` for RS256 (RS256 wins if both are set). Expiry uses zero leeway; expired sockets receive `token_expired` and close.
+- **Lookup:** exact key (`contains ':'`) → prefix key → `"*"`. Unmatched fails closed.
+- **Params (bound as `TEXT`):** `$1` = JWT `sub`. Max `$2` binds the full suffix after the first `:`. Max `$N` (`N >= 3`) splits the suffix on `:` into `N - 1` parts (mismatches fail closed). Cast explicitly for UUID/int columns (`$1::uuid`).
+- **Signing:** HS256 (`WARPSYNC_JWT_SECRET`) or RS256 (`WARPSYNC_JWT_PUBLIC_KEY_PEM`; takes precedence). Zero expiry leeway.
 
 ## 3. Capability JWTs (Alternative)
 
-To avoid DB auth queries on subscribe, omit `slice_auth_sql` and embed allowed slices in the JWT:
+Omit `slice_auth_sql` and embed allowed slices in the token:
 
 ```ts
 import { signSliceJwt } from '@warpsync/server-sdk';
@@ -158,11 +112,9 @@ const token = signSliceJwt({
 });
 ```
 
-Adding a new slice requires minting a new token and calling `client.updateToken(token, slices)`. You can also mix both: slices in the JWT are granted on `Hello`, and other slices fall back to `slice_auth_sql`.
+Refresh slices via `client.updateToken(newToken, newSlices)`.
 
-## 4. Subscriptions: Warm Unsubscribe vs Eviction
-
-Initial slices in `connect({ slices })` or `setSlices(...)` stay active until replaced. For on-demand slices, use ref-counted `subscribeSlice`:
+## 4. Subscriptions, Warm Cache, and Eviction
 
 ```ts
 const handle = await client.subscribeSlice('item:doc-42', {
@@ -171,22 +123,16 @@ const handle = await client.subscribeSlice('item:doc-42', {
 });
 
 await client.waitForSlice('item:doc-42', 10_000);
+await client.waitForPriority(0, 10_000);
+
+await handle.unsubscribe();         // Keep rows + cursor warm (or start ttlMs timer)
+await handle.unsubscribeAndEvict(); // Evict immediately when refcount hits 0
+await client.evictSlice('item:doc-42');
 ```
 
-Use `waitForPriority(0, timeoutMs)` to unblock startup as soon as `priority: 0` slices sync.
+Rows still owned by another active slice are preserved on eviction.
 
-| Call | Stops live updates | Keeps local rows & cursor | Use when |
-| --- | --- | --- | --- |
-| `handle.unsubscribe()` (no `ttlMs`) | When refcount hits 0 | **Yes** | Closing a view; reopening catches up from cursor. |
-| `handle.unsubscribe()` (with `ttlMs`) | After `ttlMs` | Evicted after `ttlMs` | Detail views with automatic disk cleanup. |
-| `handle.unsubscribeAndEvict()` | Immediately (at refcount 0) | **No** | Reclaim disk right away. |
-| `client.evictSlice(slice)` | Immediately | **No** | Sign-out or leaving a workspace. |
-
-Rows still owned by another active slice are kept when evicting a slice.
-
-## 5. Revocation (`/internal/revoke`)
-
-After removing access in Postgres, call `POST /internal/revoke` (bearer-protected by `WARPSYNC_INTERNAL_SECRET`):
+## 5. Immediate Revocation (`/internal/revoke`)
 
 ```ts
 import { revokeSlice } from '@warpsync/server-sdk';
@@ -198,8 +144,4 @@ await revokeSlice(
 );
 ```
 
-This immediately:
-
-1. Clears cached `slice_auth_sql` entries for that slice.
-2. Sends `SliceRevoked` to matching clients, which drop that slice's rows, cursor, and pending optimistic ops (preserving rows owned by other active slices).
-3. Sends `ChannelRevoked` to any matching binary or Yjs channels (directly or via `channels.auth_aliases`) and drops their `SqliteYjsCache` entries.
+Clears the `slice_auth_sql` TTL cache, sends `SliceRevoked` (wiping the slice's local rows, cursor, and pending ops), and sends `ChannelRevoked` to any matching binary/Yjs channels (including `channels.auth_aliases`).
