@@ -12,6 +12,9 @@
 
 <p align="center">
   <a href="https://github.com/eddiew/warpsync/releases/latest"><img src="https://img.shields.io/github/v/release/eddiew/warpsync?label=release&color=257de0" alt="Latest release"></a>
+  <a href="https://www.npmjs.com/package/@warpsync/node"><img src="https://img.shields.io/npm/v/%40warpsync%2Fnode?label=npm&color=257de0" alt="@warpsync/node on npm"></a>
+  <a href="https://crates.io/crates/warpsync-server"><img src="https://img.shields.io/crates/v/warpsync-server?label=crates.io&color=257de0" alt="warpsync-server on crates.io"></a>
+  <a href="https://hub.docker.com/r/eddiew/warpsync"><img src="https://img.shields.io/docker/v/eddiew/warpsync?label=docker&sort=semver&color=257de0" alt="eddiew/warpsync on Docker Hub"></a>
   <a href="https://github.com/eddiew/warpsync/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eddiew/warpsync/ci.yml?branch=main&label=ci" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/eddiew/warpsync?color=59636e" alt="MIT license"></a>
 </p>
@@ -52,11 +55,13 @@ Full methodology, `GROUP BY` numbers, Yjs flush I/O, and write-overhead trade-of
 Run the server (see [docs/DEPLOY.md](docs/DEPLOY.md) for Docker, Cloud Run, and Fly.io):
 
 ```bash
-cargo build --release -p warpsync-server --bin warpsync-server
-./target/release/warpsync-server --config warpsync.json
+docker run --rm -p 4040:4040 -v "$PWD/warpsync.json:/warpsync.json:ro" \
+  eddiew/warpsync --config /warpsync.json
 ```
 
-Connect from Node.js / Electron (`@warpsync/node`, prebuilt binaries in [Releases](https://github.com/eddiew/warpsync/releases)):
+Or install the binary with `cargo install warpsync-server`.
+
+Connect from Node.js / Electron (`npm install @warpsync/node`):
 
 ```js
 import { WarpSyncClient, upsert } from '@warpsync/node';
@@ -97,6 +102,7 @@ await client.mutateOptimistic('req-1', 'workspace:ws1', [
 ```
 
 - **API server:** [`@warpsync/server-sdk`](packages/warpsync-server-sdk) — `signIdentityJwt`, `withRequestId`, `revokeSlice`.
+- **Rust:** [`warpsync-client`](https://crates.io/crates/warpsync-client) — the same engine as a crate.
 - **iOS & Android:** [`WarpSyncFFI.xcframework` & Android JNI](docs/MOBILE.md).
 
 ## Docs

@@ -43,8 +43,7 @@ Enable `channels` and `yjs` in `warpsync.json`:
 ## 2. Client (`@warpsync/yjs` + TipTap)
 
 ```bash
-npm install yjs y-protocols \
-  https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-yjs-v0.3.2.tgz
+npm install yjs y-protocols @warpsync/yjs
 ```
 
 ```ts

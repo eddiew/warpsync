@@ -10,11 +10,10 @@
 ## Install
 
 ```bash
-npm install https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-node-v0.3.2.tgz
-npm install https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-server-sdk-v0.3.2.tgz
+npm install @warpsync/node @warpsync/server-sdk
 ```
 
-Download `warpsync-server` from [Releases](https://github.com/eddiew/warpsync/releases), or build locally:
+Get `warpsync-server` from Docker Hub (`docker pull eddiew/warpsync`), crates.io (`cargo install warpsync-server`) or [Releases](https://github.com/eddiew/warpsync/releases). Or build locally:
 
 ```bash
 cargo build --release -p warpsync-server --bin warpsync-server

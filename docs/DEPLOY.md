@@ -4,11 +4,13 @@
 
 ## Quick Start with Docker
 
-Build the production image from the repository root:
+Pull the published image ([`eddiew/warpsync`](https://hub.docker.com/r/eddiew/warpsync), `linux/amd64` and `linux/arm64`):
 
 ```bash
-docker build -t warpsync-server:latest .
+docker pull eddiew/warpsync:0.3.2
 ```
+
+Or build it from the repository root with `docker build -t eddiew/warpsync:0.3.2 .`.
 
 Run it with a mounted JSON config file and secrets passed via environment variables:
 
@@ -19,7 +21,7 @@ docker run --rm -p 4040:4040 \
   -e DATABASE_URL="postgres://app:secret@host.docker.internal:5432/app" \
   -e WARPSYNC_JWT_SECRET="replace-with-strong-secret" \
   -e WARPSYNC_INTERNAL_SECRET="replace-with-internal-secret" \
-  warpsync-server:latest
+  eddiew/warpsync:0.3.2
 ```
 
 The container listens on `0.0.0.0:4040` by default, runs as the non-root `warpsync` user, and checks `GET /healthz` every 15 seconds.
