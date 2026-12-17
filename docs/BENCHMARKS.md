@@ -16,30 +16,32 @@ Head-to-head measurements comparing **WarpSync `v0.3.2`**, **PowerSync `1.31.1` 
 
 ## 1. End-to-End Live Replication Latency (`PG COMMIT → Reactive JS Callback`)
 
-5 warmup + 30 sequential ACID commits on Postgres 18 (`watch()` with `throttleMs: 0` on PowerSync raw tables, `subscribeQuery()` on WarpSync, `LISTEN` + `SELECT` on Raw Postgres).
+5 warmup + 30 sequential ACID commits on Postgres 18 (`watch()` with `throttleMs: 0` on PowerSync raw tables, `subscribeQuery()` on WarpSync).
 
 | Engine | ~5 ms client↔server RTT (p50) | Loopback 0 ms (p50) |
 | --- | ---: | ---: |
 | **WarpSync `v0.3.2`** (`NOTIFY → WS → SQLite`) | **3.10 ms** | **0.55 ms** |
-| **Raw Postgres 18** (`LISTEN → SELECT`) | 9.62 ms | — |
 | **PowerSync `1.31.1`** (raw tables, `WAL → stream → SQLite`) | 18.53 ms | 15.27 ms |
+| **Raw Postgres 18** | — *(no client live sync)* | — |
 
-**Takeaway:** Over a ~5 ms client↔server link, WarpSync delivers committed changes **6.0× faster** than PowerSync raw tables (`3.10 ms` vs `18.53 ms`) and **3.1× faster** than `LISTEN` + `SELECT` against Raw Postgres (`9.62 ms`). On loopback, pure engine latency is **0.55 ms** vs **15.27 ms** (**27.8× faster**).
+**Takeaway:** Over a ~5 ms client↔server link, WarpSync delivers committed changes **6.0× faster** than PowerSync raw tables (`3.10 ms` vs `18.53 ms`). On loopback, pure engine latency is **0.55 ms** vs **15.27 ms** (**27.8× faster**).
 
 ---
 
-## 2. Cold Initial Sync & Local Disk Footprint (5,000 rows, 3 trials per run)
+## 2. Cold Initial Sync & Client Disk Size (5,000 rows, 3 trials per run)
 
-5,000 identical rows in `tasks` for one workspace, synced into a fresh SQLite file on disk (disk size measured after `PRAGMA wal_checkpoint(TRUNCATE)`).
+5,000 identical rows in `tasks` for one workspace, streamed over the ~5 ms link and persisted into a fresh local SQLite database with both composite indexes. Client disk size is the full checkpointed `.sqlite` file (`PRAGMA wal_checkpoint(TRUNCATE)`), including all sync metadata tables (`_sync_slice_rows`, `_sync_cursors`, etc. on WarpSync; `ps_oplog`, `ps_buckets`, etc. on PowerSync).
 
-| Engine | Cold Sync ~5 ms RTT (p50) | Cold Sync Loopback (p50) | Local Disk Size (5k rows) |
+| Engine | Cold Sync ~5 ms RTT (p50) | Cold Sync Loopback (p50) | Client Disk Size (5k rows) |
 | --- | ---: | ---: | ---: |
-| **Raw Postgres 18** (`SELECT *`) | 19.5 ms | 14.5 ms | 1,808 KiB (PG relation + indexes) |
-| **WarpSync `v0.3.2`** (`connect` + `waitSynced` → typed SQLite) | **80.2 ms** | **66.4 ms** | **1,980 KiB** (1.10× Postgres) |
-| **PowerSync `1.31.1` (raw tables)** (`init` + `connect` + `waitForFirstSync`) | 273.7 ms | 275.1 ms *(154 ms sync-only)* | 4,512 KiB (2.28× WarpSync) |
-| **PowerSync `1.31.1` (default views)** (`init` + `connect` + `waitForFirstSync`) | — | 261.9 ms | 5,388 KiB (2.72× WarpSync) |
+| **WarpSync `v0.3.2`** (`connect` + `waitSynced` → typed SQLite) | **80.2 ms** | **66.4 ms** | **1,980 KiB** *(1.10× PG table)* |
+| **PowerSync `1.31.1` (raw tables)** (`init` + `connect` + `waitForFirstSync`) | 273.7 ms | 275.1 ms *(154 ms sync-only)* | 4,512 KiB *(2.28× WarpSync)* |
+| **PowerSync `1.31.1` (default views)** (`init` + `connect` + `waitForFirstSync`) | — | 261.9 ms | 5,388 KiB *(2.72× WarpSync)* |
+| **Raw Postgres 18** *(server reference)* | — *(no local sync; raw `SELECT *` into RAM: 19.5 ms / 14.5 ms loopback)* | — | 1,808 KiB *(server `pg_total_relation_size`)* |
 
-**Takeaway:** WarpSync cold-syncs **3.4×–4.1× faster** than PowerSync raw tables and uses **2.28× less disk** (`1,980 KiB` vs `4,512 KiB`). Even in raw-table mode, PowerSync stores `ps_oplog` and `ps_buckets` alongside the raw SQLite table.
+**Takeaway:**
+- **Cold sync:** WarpSync hydrates and indexes 5,000 rows into local SQLite **3.4×–4.1× faster** than PowerSync raw tables (`80.2 ms` vs `273.7 ms`). Raw Postgres has no local sync; a plain `SELECT *` into memory takes `19.5 ms` over the 5 ms link as a wire-transfer floor.
+- **Client disk size:** WarpSync's entire client SQLite file (`1,980 KiB`, including `_sync_slice_rows` and sync metadata) is `1.10×` the raw Postgres table (`1,808 KiB`) and **2.28× smaller** than PowerSync raw tables (`4,512 KiB`), because SQLite packs rows tighter than Postgres's 24-byte MVCC tuple header while PowerSync still stores `ps_oplog` and `ps_buckets` alongside raw tables. On the server, WarpSync keeps only a retention-pruned `sync_outbox` inside Postgres rather than a separate full-copy bucket store.
 
 ---
 
