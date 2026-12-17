@@ -1,0 +1,30 @@
+{
+  "database_url": "",
+  "bind_addr": "0.0.0.0:4099",
+  "auto_migrate": true,
+  "auto_manage_triggers": false,
+  "listen_notify": true,
+  "notify_on_write": false,
+  "prefix_slices": {
+    "workspace": [
+      {
+        "table": "tasks",
+        "id_column": "id",
+        "slice_column": "workspace_id",
+        "columns": [
+          "id",
+          "workspace_id",
+          "board_id",
+          "owner_id",
+          "title",
+          "status",
+          "priority",
+          "sort_order",
+          "done",
+          "meta",
+          "updated_at"
+        ]
+      }
+    ]
+  }
+}

@@ -37,7 +37,7 @@ services:
       retries: 30
 
   powersync:
-    image: journeyapps/powersync-service:1.29.1
+    image: journeyapps/powersync-service:1.31.1
     command: ['start', '--config-path', '/config/powersync-service.yaml']
     ports:
       - '127.0.0.1:8099:8080'
@@ -54,4 +54,27 @@ services:
       postgres:
         condition: service_healthy
       storage:
+        condition: service_healthy
+
+  # Optional containerized warpsync-server (enabled when WARPSYNC_DOCKER_BIN or
+  # WARPSYNC_DOCKER_IMAGE is set) for apples-to-apples Docker bridge networking
+  # and container RAM measurement alongside PowerSync.
+  warpsync:
+    profiles: ['warpsync-docker']
+    image: '${WARPSYNC_DOCKER_IMAGE:-debian:bookworm-slim}'
+    entrypoint: ['${WARPSYNC_DOCKER_ENTRYPOINT:-/usr/local/bin/warpsync-server}']
+    command: ['--config', '/etc/warpsync/warpsync.json']
+    ports:
+      - '127.0.0.1:4099:4099'
+    environment:
+      DATABASE_URL: postgres://bench:bench@postgres:5432/bench
+      WARPSYNC_BIND: '0.0.0.0:4099'
+      WARPSYNC_JWT_SECRET: warpsync-vs-powersync-bench-hs256-secret
+      WARPSYNC_INTERNAL_SECRET: warpsync-vs-powersync-bench-internal-secret
+      RUST_LOG: warn
+    volumes:
+      - '${WARPSYNC_DOCKER_BIN:-/dev/null}:/opt/warpsync-bench/warpsync-server:ro'
+      - '${PS_CONFIG_DIR:-.}/warpsync.json:/etc/warpsync/warpsync.json:ro'
+    depends_on:
+      postgres:
         condition: service_healthy
