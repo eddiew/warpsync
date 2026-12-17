@@ -11,6 +11,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/eddiew/warpsync/releases/latest"><img src="https://img.shields.io/github/v/release/eddiew/warpsync?label=release&color=257de0" alt="Latest release"></a>
+  <a href="https://github.com/eddiew/warpsync/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/eddiew/warpsync/ci.yml?branch=main&label=ci" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/eddiew/warpsync?color=59636e" alt="MIT license"></a>
+</p>
+
+<p align="center">
   <img src="docs/assets/warpsync-demo.webp" alt="Matter desktop and iOS syncing boards and Yjs docs over WarpSync" width="100%">
 </p>
 
