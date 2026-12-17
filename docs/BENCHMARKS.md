@@ -51,12 +51,12 @@ Measured on the same Docker Compose stack after syncing 5,000 rows and committin
 
 | Stack | Total Server Disk (PG + sync) | Sync Disk Overhead | Sync Server RAM (excl. app PG) |
 | --- | ---: | ---: | ---: |
-| **Raw Postgres 18** (`tasks` + 2 indexes) | 1,808 KiB | — | — *(app PG: 54.5 MiB)* |
-| **WarpSync `v0.3.2`** (`PG + outbox/meta`) | **1,920 KiB** *(1.06× PG)* | **+112 KiB** | **6.5 MiB** *(Rust server)* |
-| **PowerSync `1.31.1`** (`PG + bucket DB`) | 8,512 KiB *(4.71× PG)* | +6,704 KiB | 389 MiB *(320.5 MiB service + 68.5 MiB bucket DB)* |
+| **Postgres only** (`tasks` + 2 indexes) | 1,808 KiB | — | — *(app PG: 54.5 MiB)* |
+| **PG + WarpSync `v0.3.2`** (`tasks` + outbox/meta) | **1,920 KiB** *(1.06× PG)* | **+112 KiB** | **6.5 MiB** *(Rust server)* |
+| **PG + PowerSync `1.31.1`** (`tasks` + bucket DB) | 8,512 KiB *(4.71× PG)* | +6,704 KiB | 389 MiB *(320.5 MiB service + 68.5 MiB bucket DB)* |
 
 **Takeaway:**
-- **Server disk:** WarpSync uses **4.4× less total server disk** than PowerSync (`1,920 KiB` vs `8,512 KiB`) because it reads initial snapshots directly from your Postgres tables and keeps only a retention-pruned `sync_outbox` (`48 KiB` for 30 writes + `64 KiB` metadata). PowerSync duplicates the synced dataset into `powersync.current_data` (`3,336 KiB`) and `powersync.bucket_data` (`3,008 KiB`) plus metadata (`360 KiB`). Note that WarpSync's `sync_outbox` grows with recent write volume up to its configured retention window before pruning.
+- **Server disk:** Both WarpSync (`1,920 KiB`) and PowerSync (`8,512 KiB`) totals include the `1,808 KiB` Postgres `tasks` table. WarpSync adds only `+112 KiB` (+6%) in steady state because it never stores a second copy of your slices on the server — cold sync reads your Postgres tables directly, and `sync_outbox` holds only recent unpruned deltas (`48 KiB` for 30 writes + `64 KiB` metadata). PowerSync permanently duplicates the synced dataset into `powersync.current_data` (`3,336 KiB`) and `powersync.bucket_data` (`3,008 KiB`) plus metadata (`360 KiB`), for **4.4× more total server disk**. (During a write burst, WarpSync's `sync_outbox` temporarily holds deltas up to its configured retention window before pruning.)
 - **Sync server RAM:** WarpSync's Rust binary uses **6.5 MiB** vs **389 MiB** for PowerSync (`320.5 MiB` sync service + `68.5 MiB` bucket-storage Postgres) — **60× less RAM** (49× comparing the sync service container alone).
 
 ---
