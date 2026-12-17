@@ -1,0 +1,23 @@
+[package]
+name = "warpsync-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+name = "warpsync_uniffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+
+[dependencies]
+warpsync-protocol = { path = "../warpsync-protocol" }
+warpsync-sqlite = { path = "../warpsync-sqlite" }
+warpsync-client = { path = "../warpsync-client" }
+uniffi = { version = "0.28", features = ["cli"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

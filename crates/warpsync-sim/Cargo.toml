@@ -1,0 +1,10 @@
+[package]
+name = "warpsync-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warpsync-protocol = { path = "../warpsync-protocol" }
+warpsync-core = { path = "../warpsync-core" }
+serde_json.workspace = true

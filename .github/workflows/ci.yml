@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (clippy + test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL server binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql
+          sudo systemctl stop postgresql || true
+          PG_BIN_DIR="$(dirname "$(find /usr/lib/postgresql -name initdb | sort -V | tail -n 1)")"
+          echo "PG_BIN_DIR=${PG_BIN_DIR}" >> "$GITHUB_ENV"
+          echo "Using Postgres binaries from ${PG_BIN_DIR}"
+          "${PG_BIN_DIR}/postgres" --version
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+  lean:
+    name: Lean 4 proofs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 proofs
+        working-directory: lean
+        run: lake build
+
+  server-sdk:
+    name: Server SDK tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run @warpsync/server-sdk tests
+        working-directory: packages/warpsync-server-sdk
+        run: npm test

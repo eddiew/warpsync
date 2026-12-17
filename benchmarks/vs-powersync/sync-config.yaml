@@ -1,0 +1,21 @@
+config:
+  edition: 3
+streams:
+  workspace:
+    auto_subscribe: true
+    queries:
+      - >-
+          SELECT
+            "id" AS "id",
+            "workspace_id" AS "workspace_id",
+            "board_id" AS "board_id",
+            "owner_id" AS "owner_id",
+            "title" AS "title",
+            "status" AS "status",
+            "priority" AS "priority",
+            "sort_order" AS "sort_order",
+            "done" AS "done",
+            "meta" AS "meta",
+            "updated_at" AS "updated_at"
+          FROM "tasks"
+          WHERE "workspace_id" = auth.user_id()

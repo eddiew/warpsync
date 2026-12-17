@@ -1,0 +1,2822 @@
+use crate::codec::{
+    json_to_sql_output, parse_dynamic_decl_type, sqlite_to_json_typed,
+    sqlite_to_json_with_opt_type, write_sqlite_val_as_json, SqlValue,
+};
+use crate::error::SqliteError;
+use crate::schema::{
+    apply_schema_sliced, create_index_sql, ColumnDef, ColumnType, SchemaDef, SchemaDiffReport,
+    TableDef,
+};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::types::{Null, ToSqlOutput, Value as RusqliteValue, ValueRef};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Statement, Transaction,
+    TransactionBehavior,
+};
+use serde_json::Value as JsonValue;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use warpsync_protocol::{
+    CommittedTx, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
+};
+
+const PREPARED_STMT_CACHE_CAPACITY: usize = 256;
+const VALIDATED_LOCAL_DML_CACHE_CAPACITY: usize = 256;
+const COLD_INDEX_DROP_THRESHOLD: usize = 1_000;
+
+const SQL_SELECT_ACTIVE_SLICES: &str = "SELECT slice FROM _sync_active_slices";
+const SQL_SELECT_ALL_CURSORS: &str = "SELECT slice, cursor FROM _sync_cursors";
+const SQL_UPSERT_CURSOR: &str = "INSERT INTO _sync_cursors (slice, cursor, updated_at) VALUES (?1, ?2, ?3)
+     ON CONFLICT(slice) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at";
+const SQL_INSERT_SLICE_ROW: &str = "INSERT OR IGNORE INTO _sync_slice_rows (slice, table_name, row_id)
+     VALUES (?1, ?2, ?3)";
+const SQL_DELETE_SLICE_ROW: &str = "DELETE FROM _sync_slice_rows
+     WHERE slice = ?1 AND table_name = ?2 AND row_id = ?3";
+const SQL_STILL_OWNED: &str =
+    "SELECT 1 FROM _sync_slice_rows WHERE table_name = ?1 AND row_id = ?2 LIMIT 1";
+const SQL_SELECT_SLICE_ROWS: &str =
+    "SELECT table_name, row_id FROM _sync_slice_rows WHERE slice = ?1";
+const SQL_DELETE_SLICE_ROWS_ALL: &str = "DELETE FROM _sync_slice_rows WHERE slice = ?1";
+const SQL_PENDING_INSERT: &str =
+    "INSERT INTO _sync_pending (request_id, slice, ops_json, created_at) VALUES (?1, ?2, ?3, ?4)";
+const SQL_PENDING_DELETE_BY_REQ: &str = "DELETE FROM _sync_pending WHERE request_id = ?1";
+const SQL_PENDING_DELETE_BY_SLICE_REQ: &str =
+    "DELETE FROM _sync_pending WHERE slice = ?1 AND request_id = ?2";
+const SQL_PENDING_SELECT_ALL_ORDERED: &str =
+    "SELECT seq, request_id, slice, ops_json FROM _sync_pending ORDER BY seq ASC";
+const SQL_PENDING_DELETE_BY_SLICE: &str = "DELETE FROM _sync_pending WHERE slice = ?1";
+const SQL_BACKUP_INSERT: &str =
+    "INSERT INTO _sync_base_backup (table_name, row_id, row_json) VALUES (?1, ?2, ?3)";
+const SQL_BACKUP_SELECT_ALL: &str = "SELECT table_name, row_id, row_json FROM _sync_base_backup";
+const SQL_BACKUP_DELETE_ALL: &str = "DELETE FROM _sync_base_backup";
+
+/// Compact raw SQLite cell value used for zero-allocation reactive query diffing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RawCell {
+    Null,
+    Integer(i64),
+    Real(u64),
+    Text(Box<[u8]>),
+    Blob(Box<[u8]>),
+}
+
+impl RawCell {
+    #[inline]
+    fn matches_ref(&self, val: ValueRef<'_>) -> bool {
+        match (self, val) {
+            (RawCell::Null, ValueRef::Null) => true,
+            (RawCell::Integer(a), ValueRef::Integer(b)) => *a == b,
+            (RawCell::Real(a), ValueRef::Real(b)) => *a == b.to_bits(),
+            (RawCell::Text(a), ValueRef::Text(b)) => a.as_ref() == b,
+            (RawCell::Blob(a), ValueRef::Blob(b)) => a.as_ref() == b,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn from_ref(val: ValueRef<'_>) -> Self {
+        match val {
+            ValueRef::Null => RawCell::Null,
+            ValueRef::Integer(i) => RawCell::Integer(i),
+            ValueRef::Real(f) => RawCell::Real(f.to_bits()),
+            ValueRef::Text(b) => RawCell::Text(b.into()),
+            ValueRef::Blob(b) => RawCell::Blob(b.into()),
+        }
+    }
+
+    #[inline]
+    fn as_value_ref(&self) -> ValueRef<'_> {
+        match self {
+            RawCell::Null => ValueRef::Null,
+            RawCell::Integer(i) => ValueRef::Integer(*i),
+            RawCell::Real(bits) => ValueRef::Real(f64::from_bits(*bits)),
+            RawCell::Text(b) => ValueRef::Text(b.as_ref()),
+            RawCell::Blob(b) => ValueRef::Blob(b.as_ref()),
+        }
+    }
+}
+
+/// Result of applying a frame or optimistic mutation to `SqliteClientStore`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApplyOutcome {
+    /// Synced table names whose visible rows may have changed.
+    pub dirty_tables: BTreeSet<String>,
+    /// Whether any durable store state changed.
+    pub changed: bool,
+}
+
+/// Result of executing a local SQL statement or batch against co-located non-synced tables.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalWriteResult {
+    /// Number of rows affected by DML statements.
+    pub rows_affected: usize,
+    /// Local table names written to or altered by the statement(s).
+    pub touched_tables: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyMode {
+    /// `RowMap` keys are canonical local SQLite column names (`col.name`).
+    Local,
+    /// `RowMap` keys are wire / source column names (`col.source_name()`).
+    Source,
+}
+
+#[derive(Debug, Default)]
+struct StagingSnapshot {
+    cursor: Cursor,
+    tables: HashMap<String, Vec<(String, RowMap)>>,
+}
+
+struct PendingEntry {
+    seq: i64,
+    slice: String,
+    ops: Vec<RowOp>,
+}
+
+enum BackupEntry {
+    Missing,
+    /// Raw column values in `TableStmtCache::upsert_sql` parameter order (`[id, data_cols...]`).
+    RawRow(Vec<RusqliteValue>),
+    /// Deserialized JSON row loaded from disk on crash recovery or after additive schema changes.
+    JsonRow(RowMap),
+}
+
+type BackupMap = HashMap<String, HashMap<String, BackupEntry>>;
+
+struct TableStmtCache {
+    name: String,
+    includes_id: bool,
+    has_col_aliases: bool,
+    /// Sorted lexicographically by `col.name` to match canonical local `RowMap` (`BTreeMap`) iteration order.
+    data_cols: Vec<ColumnDef>,
+    /// Indices into `data_cols` sorted lexicographically by `col.source_name()` for zero-allocation wire merges.
+    source_order: Vec<usize>,
+    /// Maps wire `source_name` -> local `col.name` for aliased columns.
+    source_to_local_col: HashMap<String, String>,
+    json_col_slot: Vec<usize>,
+    json_col_count: usize,
+    upsert_sql: String,
+    select_row_sql: String,
+    select_all_sql: String,
+    delete_row_sql: String,
+    exists_row_sql: String,
+    has_any_rows_sql: String,
+    insert_id_only_sql: String,
+    bulk_own_sql: String,
+    drop_index_sqls: Vec<String>,
+    create_index_sqls: Vec<String>,
+}
+
+impl TableStmtCache {
+    fn from_table(table: &TableDef) -> Self {
+        let mut data_cols: Vec<ColumnDef> = table.data_columns().cloned().collect();
+        data_cols.sort_by(|a, b| a.name.cmp(&b.name));
+        let includes_id = table.includes_id_column();
+
+        let has_col_aliases = data_cols.iter().any(|c| c.source_name() != c.name);
+        let mut source_order: Vec<usize> = (0..data_cols.len()).collect();
+        if has_col_aliases {
+            source_order.sort_by(|&a, &b| {
+                data_cols[a]
+                    .source_name()
+                    .cmp(data_cols[b].source_name())
+            });
+        }
+        let mut source_to_local_col = HashMap::new();
+        if has_col_aliases {
+            for col in &data_cols {
+                if col.source_name() != col.name {
+                    source_to_local_col.insert(col.source_name().to_string(), col.name.clone());
+                }
+            }
+        }
+
+        let mut json_col_slot = Vec::with_capacity(data_cols.len());
+        let mut json_col_count = 0usize;
+        for col in &data_cols {
+            if col.col_type == ColumnType::Json {
+                json_col_slot.push(json_col_count);
+                json_col_count += 1;
+            } else {
+                json_col_slot.push(0);
+            }
+        }
+
+        let mut col_list = String::with_capacity(16 + data_cols.len() * 16);
+        col_list.push_str("\"id\"");
+        for col in &data_cols {
+            let _ = write!(col_list, ", \"{}\"", col.name);
+        }
+
+        let mut placeholders = String::with_capacity(8 + data_cols.len() * 5);
+        placeholders.push_str("?1");
+        for idx in 2..=(data_cols.len() + 1) {
+            let _ = write!(placeholders, ", ?{idx}");
+        }
+
+        let upsert_sql = format!(
+            "INSERT OR REPLACE INTO \"{}\" ({col_list}) VALUES ({placeholders})",
+            table.name
+        );
+        let select_all_sql = format!("SELECT {col_list} FROM \"{}\"", table.name);
+        let select_row_sql = format!("SELECT {col_list} FROM \"{}\" WHERE \"id\" = ?1", table.name);
+        let delete_row_sql = format!("DELETE FROM \"{}\" WHERE \"id\" = ?1", table.name);
+        let exists_row_sql = format!("SELECT 1 FROM \"{}\" WHERE \"id\" = ?1", table.name);
+        let has_any_rows_sql = format!("SELECT EXISTS(SELECT 1 FROM \"{}\")", table.name);
+        let insert_id_only_sql = format!("INSERT INTO \"{}\" (\"id\") VALUES (?1)", table.name);
+        let bulk_own_sql = format!(
+            "INSERT OR IGNORE INTO _sync_slice_rows (slice, table_name, row_id) \
+             SELECT ?1, ?2, \"id\" FROM \"{}\"",
+            table.name
+        );
+        let drop_index_sqls = table
+            .indexes
+            .iter()
+            .map(|idx| format!("DROP INDEX IF EXISTS \"{}\"", idx.name))
+            .collect();
+        let create_index_sqls = table
+            .indexes
+            .iter()
+            .map(|idx| create_index_sql(&table.name, idx))
+            .collect();
+
+        Self {
+            name: table.name.clone(),
+            includes_id,
+            has_col_aliases,
+            data_cols,
+            source_order,
+            source_to_local_col,
+            json_col_slot,
+            json_col_count,
+            upsert_sql,
+            select_row_sql,
+            select_all_sql,
+            delete_row_sql,
+            exists_row_sql,
+            has_any_rows_sql,
+            insert_id_only_sql,
+            bulk_own_sql,
+            drop_index_sqls,
+            create_index_sqls,
+        }
+    }
+
+    #[inline]
+    fn has_local_data_col(&self, name: &str) -> bool {
+        self.data_cols
+            .binary_search_by(|c| c.name.as_str().cmp(name))
+            .is_ok()
+    }
+}
+
+fn build_table_stmt_cache(schema: &SchemaDef) -> (HashMap<String, TableStmtCache>, bool) {
+    let mut map = HashMap::with_capacity(schema.tables.len());
+    let mut has_any_aliases = false;
+    for table in &schema.tables {
+        let cache = TableStmtCache::from_table(table);
+        if cache.has_col_aliases {
+            has_any_aliases = true;
+        }
+        map.insert(table.name.clone(), cache);
+    }
+    (map, has_any_aliases)
+}
+
+fn normalize_optimistic_row(cache: &TableStmtCache, row: RowMap) -> RowMap {
+    if !cache.has_col_aliases {
+        return row;
+    }
+    let mut out = RowMap::new();
+    let mut deferred_source: Vec<(String, JsonValue)> = Vec::new();
+    for (k, v) in row {
+        if k == "id" || cache.has_local_data_col(&k) {
+            out.insert(k, v);
+        } else if let Some(local_col) = cache.source_to_local_col.get(&k) {
+            deferred_source.push((local_col.clone(), v));
+        } else {
+            out.insert(k, v);
+        }
+    }
+    for (local_col, v) in deferred_source {
+        out.entry(local_col).or_insert(v);
+    }
+    out
+}
+
+fn normalize_optimistic_op(table_stmts: &HashMap<String, TableStmtCache>, op: RowOp) -> RowOp {
+    let Some(cache) = table_stmts.get(op.table()) else {
+        return op;
+    };
+    if !cache.has_col_aliases {
+        return op;
+    }
+    match op {
+        RowOp::Upsert { table, id, row } => RowOp::Upsert {
+            table,
+            id,
+            row: normalize_optimistic_row(cache, row),
+        },
+        RowOp::Patch { table, id, fields } => RowOp::Patch {
+            table,
+            id,
+            fields: normalize_optimistic_row(cache, fields),
+        },
+        RowOp::Delete { .. } => op,
+    }
+}
+
+/// Typed SQLite client replica store with copy-on-write atomic optimistic overlays.
+///
+/// In steady state (no pending optimistic mutations), `_sync_base_backup` is empty and
+/// typed tables hold exact authoritative base rows with zero read overhead.
+///
+/// While optimistic mutations are pending, typed tables directly reflect the merged
+/// optimistic view so all SQL queries (`WHERE`, `ORDER BY`, `JOIN`, secondary indexes)
+/// immediately see optimistic writes, while `_sync_base_backup` preserves the exact
+/// pre-overlay base rows for atomic rollback or rebase on server reconciliation.
+pub struct SqliteClientStore {
+    conn: Connection,
+    schema: SchemaDef,
+    protected_catalog: Arc<ProtectedCatalog>,
+    authorizer_state: Arc<Mutex<AuthorizerState>>,
+    validated_local_dml: HashMap<String, BTreeSet<String>>,
+    table_stmts: HashMap<String, TableStmtCache>,
+    has_any_aliases: bool,
+    slice_tables: Option<BTreeMap<String, Vec<String>>>,
+    staging: BTreeMap<SliceId, StagingSnapshot>,
+    active_slices: HashSet<String>,
+    cursors: HashMap<String, Cursor>,
+    pending_requests: HashMap<String, PendingEntry>,
+    base_backup: BackupMap,
+    overlay_exact: bool,
+    scratch_json_bufs: Vec<Vec<u8>>,
+    scratch_backup_buf: Vec<u8>,
+    scratch_sql_buf: String,
+}
+
+impl SqliteClientStore {
+    /// Opens (or creates) a file-backed SQLite store in WAL mode and applies `schema`.
+    pub fn open(path: impl AsRef<Path>, schema: SchemaDef) -> Result<Self, SqliteError> {
+        Self::open_internal(path, schema, None)
+    }
+
+    /// Opens (or creates) a file-backed SQLite store in WAL mode and applies `schema` using
+    /// `slice_tables` for sliced resync on breaking table rebuilds.
+    pub fn open_with_slice_tables(
+        path: impl AsRef<Path>,
+        schema: SchemaDef,
+        slice_tables: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, SqliteError> {
+        Self::open_internal(path, schema, Some(slice_tables))
+    }
+
+    fn open_internal(
+        path: impl AsRef<Path>,
+        schema: SchemaDef,
+        slice_tables: Option<BTreeMap<String, Vec<String>>>,
+    ) -> Result<Self, SqliteError> {
+        let conn = Connection::open(path)?;
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 10000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;
+             PRAGMA mmap_size = 268435456;",
+        )?;
+        apply_schema_sliced(&conn, &schema, slice_tables.as_ref())?;
+        Self::from_initialized_conn(conn, schema, slice_tables)
+    }
+
+    /// Opens an in-memory SQLite store and applies `schema`.
+    pub fn open_in_memory(schema: SchemaDef) -> Result<Self, SqliteError> {
+        Self::open_in_memory_internal(schema, None)
+    }
+
+    /// Opens an in-memory SQLite store and applies `schema` using `slice_tables` for sliced
+    /// resync on breaking table rebuilds.
+    pub fn open_in_memory_with_slice_tables(
+        schema: SchemaDef,
+        slice_tables: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, SqliteError> {
+        Self::open_in_memory_internal(schema, Some(slice_tables))
+    }
+
+    fn open_in_memory_internal(
+        schema: SchemaDef,
+        slice_tables: Option<BTreeMap<String, Vec<String>>>,
+    ) -> Result<Self, SqliteError> {
+        let conn = Connection::open_in_memory()?;
+        conn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 10000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;",
+        )?;
+        apply_schema_sliced(&conn, &schema, slice_tables.as_ref())?;
+        Self::from_initialized_conn(conn, schema, slice_tables)
+    }
+
+    fn from_initialized_conn(
+        conn: Connection,
+        schema: SchemaDef,
+        slice_tables: Option<BTreeMap<String, Vec<String>>>,
+    ) -> Result<Self, SqliteError> {
+        let protected_catalog = Arc::new(ProtectedCatalog::from_schema(&schema));
+        let authorizer_state = Arc::new(Mutex::new(AuthorizerState::default()));
+        let (table_stmts, has_any_aliases) = build_table_stmt_cache(&schema);
+        let max_json_cols = table_stmts
+            .values()
+            .map(|c| c.json_col_count)
+            .max()
+            .unwrap_or(0);
+        let (active_slices, cursors, pending_requests, base_backup) = load_state_from_db(&conn)?;
+        let overlay_exact = pending_requests.is_empty();
+        Ok(Self {
+            conn,
+            schema,
+            protected_catalog,
+            authorizer_state,
+            validated_local_dml: HashMap::new(),
+            table_stmts,
+            has_any_aliases,
+            slice_tables,
+            staging: BTreeMap::new(),
+            active_slices,
+            cursors,
+            pending_requests,
+            base_backup,
+            overlay_exact,
+            scratch_json_bufs: (0..max_json_cols)
+                .map(|_| Vec::with_capacity(256))
+                .collect(),
+            scratch_backup_buf: Vec::with_capacity(256),
+            scratch_sql_buf: String::with_capacity(128),
+        })
+    }
+
+    /// Configures (or clears) the slice-to-table ownership map used by [`Self::apply_schema`].
+    pub fn set_slice_tables(&mut self, slice_tables: Option<BTreeMap<String, Vec<String>>>) {
+        self.slice_tables = slice_tables;
+    }
+
+    /// Applies an updated declarative schema to this store (using any configured `slice_tables`).
+    pub fn apply_schema(&mut self, schema: SchemaDef) -> Result<SchemaDiffReport, SqliteError> {
+        let slice_tables = self.slice_tables.clone();
+        self.apply_schema_sliced(schema, slice_tables.as_ref())
+    }
+
+    /// Applies an updated declarative schema to this store with an explicit optional `slice_tables`
+    /// ownership map for sliced resync on breaking table rebuilds.
+    pub fn apply_schema_sliced(
+        &mut self,
+        schema: SchemaDef,
+        slice_tables: Option<&BTreeMap<String, Vec<String>>>,
+    ) -> Result<SchemaDiffReport, SqliteError> {
+        let report = apply_schema_sliced(&self.conn, &schema, slice_tables)?;
+        self.validated_local_dml.clear();
+        if !report.is_empty() {
+            self.conn.flush_prepared_statement_cache();
+        }
+        let protected_catalog = Arc::new(ProtectedCatalog::from_schema(&schema));
+        let (table_stmts, has_any_aliases) = build_table_stmt_cache(&schema);
+        self.protected_catalog = protected_catalog;
+        self.table_stmts = table_stmts;
+        self.has_any_aliases = has_any_aliases;
+        let max_json_cols = self
+            .table_stmts
+            .values()
+            .map(|c| c.json_col_count)
+            .max()
+            .unwrap_or(0);
+        if self.scratch_json_bufs.len() < max_json_cols {
+            self.scratch_json_bufs
+                .resize_with(max_json_cols, || Vec::with_capacity(256));
+        }
+        self.schema = schema;
+        if report.resync_triggered {
+            if slice_tables.is_some() {
+                let mut stmt = self.conn.prepare_cached("SELECT slice FROM _sync_needs_resync")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    self.staging.remove(&SliceId::new(r?));
+                }
+            } else {
+                self.staging.clear();
+            }
+        }
+        let (active_slices, cursors, pending_requests, base_backup) =
+            load_state_from_db(&self.conn)?;
+        self.active_slices = active_slices;
+        self.cursors = cursors;
+        self.pending_requests = pending_requests;
+        self.base_backup = base_backup;
+        if !report.is_empty() {
+            self.overlay_exact = self.pending_requests.is_empty();
+        }
+        Ok(report)
+    }
+
+    /// Returns the currently active declarative schema.
+    pub fn schema(&self) -> &SchemaDef {
+        &self.schema
+    }
+
+    /// Escape hatch for custom read-only SQL against the underlying SQLite connection.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Enqueues a Zero-style optimistic mutation atomically.
+    ///
+    /// Persists the mutation in `_sync_pending` and, if `slice` is currently active,
+    /// immediately overlays `ops` onto the typed tables while backing up pre-overlay base
+    /// rows into `_sync_base_backup`.
+    pub fn mutate_optimistic(
+        &mut self,
+        request_id: RequestId,
+        slice: SliceId,
+        ops: Vec<RowOp>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        if self.pending_requests.contains_key(&request_id.0) {
+            return Err(SqliteError::DuplicateRequestId(request_id.0));
+        }
+
+        let ops: Vec<RowOp> = if self.has_any_aliases {
+            ops.into_iter()
+                .map(|op| normalize_optimistic_op(&self.table_stmts, op))
+                .collect()
+        } else {
+            ops
+        };
+
+        let ops_json = serde_json::to_string(&ops)?;
+        let now = now_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        {
+            let mut insert_stmt = tx.prepare_cached(SQL_PENDING_INSERT)?;
+            insert_stmt.execute(params![&request_id.0, &slice.0, &ops_json, now])?;
+        }
+        let seq = tx.last_insert_rowid();
+
+        let mut new_backups: Vec<(String, String, BackupEntry)> = Vec::new();
+        let mut dirty_tables = BTreeSet::new();
+        if self.active_slices.contains(&slice.0) {
+            for op in &ops {
+                if let Some(cache) = self.table_stmts.get(op.table()) {
+                    let already_backed_up = self
+                        .base_backup
+                        .get(&cache.name)
+                        .is_some_and(|m| m.contains_key(op.id()))
+                        || new_backups
+                            .iter()
+                            .any(|(t, i, _)| t == &cache.name && i == op.id());
+                    if !already_backed_up {
+                        let entry =
+                            backup_row_to_db(&tx, cache, op.id(), &mut self.scratch_backup_buf)?;
+                        new_backups.push((cache.name.clone(), op.id().to_string(), entry));
+                    }
+                    apply_row_op(
+                        &tx,
+                        cache,
+                        op,
+                        KeyMode::Local,
+                        &mut self.scratch_json_bufs,
+                        &mut self.scratch_sql_buf,
+                    )?;
+                    dirty_tables.insert(cache.name.clone());
+                }
+            }
+        }
+
+        tx.commit()?;
+        self.pending_requests.insert(
+            request_id.0,
+            PendingEntry {
+                seq,
+                slice: slice.0,
+                ops,
+            },
+        );
+        for (table_name, row_id, entry) in new_backups {
+            self.base_backup
+                .entry(table_name)
+                .or_default()
+                .insert(row_id, entry);
+        }
+        Ok(ApplyOutcome {
+            dirty_tables,
+            changed: true,
+        })
+    }
+
+    /// Permanently rolls back a rejected optimistic mutation (e.g. 4xx server error).
+    pub fn reject_mutation(&mut self, request_id: &RequestId) -> Result<ApplyOutcome, SqliteError> {
+        let Some(entry) = self.pending_requests.get(&request_id.0) else {
+            return Ok(ApplyOutcome::default());
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        {
+            let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_REQ)?;
+            del_stmt.execute(params![&request_id.0])?;
+        }
+
+        let next_pending_count = self.pending_requests.len() - 1;
+        let mut dirty_tables = BTreeSet::new();
+        let mut next_base_backup = BackupMap::new();
+        let mut backup_replaced = false;
+
+        if self.active_slices.contains(&entry.slice) {
+            collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
+            if !self.base_backup.is_empty() {
+                restore_base_from_backup(
+                    &tx,
+                    &self.table_stmts,
+                    &self.base_backup,
+                    None,
+                    &mut self.scratch_json_bufs,
+                    &mut self.scratch_sql_buf,
+                )?;
+            }
+            if next_pending_count > 0 {
+                next_base_backup = apply_pending_overlay_from_mem(
+                    &tx,
+                    &self.table_stmts,
+                    &self.active_slices,
+                    &self.pending_requests,
+                    &mut self.scratch_json_bufs,
+                    &mut self.scratch_backup_buf,
+                    &mut self.scratch_sql_buf,
+                    |rid, _| rid != request_id.0.as_str(),
+                )?;
+            }
+            backup_replaced = true;
+        }
+
+        tx.commit()?;
+        self.pending_requests.remove(&request_id.0);
+        if backup_replaced {
+            self.base_backup = next_base_backup;
+            self.overlay_exact = true;
+        } else if self.pending_requests.is_empty() {
+            self.overlay_exact = true;
+        }
+        Ok(ApplyOutcome {
+            dirty_tables,
+            changed: true,
+        })
+    }
+
+    /// Processes a batch of incoming `ServerFrame`s in order and returns the combined outcome.
+    pub fn apply_frames_batch(
+        &mut self,
+        frames: Vec<ServerFrame>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        let mut combined = ApplyOutcome::default();
+        for frame in frames {
+            let outcome = self.apply_frame(frame)?;
+            combined.changed |= outcome.changed;
+            combined.dirty_tables.extend(outcome.dirty_tables);
+        }
+        Ok(combined)
+    }
+
+    /// Processes a single incoming `ServerFrame` atomically.
+    pub fn apply_frame(&mut self, frame: ServerFrame) -> Result<ApplyOutcome, SqliteError> {
+        match frame {
+            ServerFrame::Ready { slices_granted, .. } => self.apply_ready(slices_granted),
+            ServerFrame::SnapshotBegin { slice, cursor } => {
+                if !self.active_slices.contains(&slice.0) {
+                    return Ok(ApplyOutcome::default());
+                }
+                self.staging.insert(
+                    slice,
+                    StagingSnapshot {
+                        cursor,
+                        tables: HashMap::new(),
+                    },
+                );
+                Ok(ApplyOutcome::default())
+            }
+            ServerFrame::SnapshotChunk { slice, table, rows } => {
+                if let Some(stage) = self.staging.get_mut(&slice) {
+                    stage.tables.entry(table).or_default().extend(rows);
+                }
+                Ok(ApplyOutcome::default())
+            }
+            ServerFrame::SnapshotEnd {
+                slice,
+                cursor,
+                settled_request_ids,
+            } => self.apply_snapshot_end(slice, cursor, settled_request_ids),
+            ServerFrame::Tx(tx) => self.apply_tx(tx),
+            ServerFrame::SliceRevoked { slice } => self.evict_slice(&slice),
+            ServerFrame::ResyncRequired { slice } => self.apply_resync_required(slice),
+            ServerFrame::Error { .. } => Ok(ApplyOutcome::default()),
+        }
+    }
+
+    fn apply_ready(&mut self, slices_granted: Vec<SliceId>) -> Result<ApplyOutcome, SqliteError> {
+        let granted: HashSet<String> = slices_granted.into_iter().map(|s| s.0).collect();
+        let revoked: Vec<String> = self
+            .active_slices
+            .difference(&granted)
+            .cloned()
+            .collect();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut dirty_tables = BTreeSet::new();
+
+        if !self.base_backup.is_empty() {
+            restore_base_from_backup(
+                &tx,
+                &self.table_stmts,
+                &self.base_backup,
+                None,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_sql_buf,
+            )?;
+        }
+
+        for slice in &revoked {
+            drop_slice_in_tx(
+                &tx,
+                &self.table_stmts,
+                slice,
+                &self.pending_requests,
+                &mut dirty_tables,
+            )?;
+        }
+
+        // Retain pending mutations only for `granted` slices (matching `ClientEngine::apply_frame`).
+        let mut removed_rids: Vec<String> = Vec::new();
+        if !self.pending_requests.is_empty() {
+            for (rid, entry) in &self.pending_requests {
+                if !granted.contains(&entry.slice) {
+                    removed_rids.push(rid.clone());
+                    if !self.active_slices.contains(&entry.slice) {
+                        // Slices in `revoked` already had their pending rows deleted in `drop_slice_in_tx`.
+                        let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_REQ)?;
+                        del_stmt.execute(params![rid])?;
+                    }
+                } else if !self.active_slices.contains(&entry.slice) {
+                    // Pending mutation queued before Ready is now becoming visible.
+                    collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
+                }
+            }
+        }
+
+        let slices_changed = self.active_slices != granted;
+        if slices_changed {
+            {
+                let mut clear_stmt = tx.prepare_cached("DELETE FROM _sync_active_slices")?;
+                clear_stmt.execute([])?;
+            }
+            {
+                let mut insert_stmt =
+                    tx.prepare_cached("INSERT INTO _sync_active_slices (slice) VALUES (?1)")?;
+                for slice in &granted {
+                    insert_stmt.execute(params![slice])?;
+                }
+            }
+        }
+
+        let next_pending_count = self.pending_requests.len() - removed_rids.len();
+        let next_base_backup = if next_pending_count > 0 {
+            apply_pending_overlay_from_mem(
+                &tx,
+                &self.table_stmts,
+                &granted,
+                &self.pending_requests,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_backup_buf,
+                &mut self.scratch_sql_buf,
+                |_, entry| granted.contains(&entry.slice),
+            )?
+        } else {
+            BackupMap::new()
+        };
+
+        tx.commit()?;
+        self.active_slices = granted;
+        for slice in &revoked {
+            self.cursors.remove(slice);
+            self.staging.remove(&SliceId::new(slice.clone()));
+        }
+        for rid in removed_rids {
+            self.pending_requests.remove(&rid);
+        }
+        self.base_backup = next_base_backup;
+        self.overlay_exact = true;
+
+        let changed = slices_changed || !dirty_tables.is_empty();
+        Ok(ApplyOutcome {
+            dirty_tables,
+            changed,
+        })
+    }
+
+    fn apply_snapshot_end(
+        &mut self,
+        slice: SliceId,
+        cursor: Cursor,
+        settled_request_ids: Vec<RequestId>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        if !self.active_slices.contains(&slice.0) {
+            self.staging.remove(&slice);
+            return Ok(ApplyOutcome::default());
+        }
+
+        let Some(stage) = self.staging.remove(&slice) else {
+            return Ok(ApplyOutcome::default());
+        };
+        if stage.cursor != cursor {
+            return Ok(ApplyOutcome::default());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut dirty_tables = BTreeSet::new();
+
+        if !self.base_backup.is_empty() {
+            restore_base_from_backup(
+                &tx,
+                &self.table_stmts,
+                &self.base_backup,
+                None,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_sql_buf,
+            )?;
+        }
+
+        // Collect all rows previously owned by `slice`, grouped by local table name for zero-clone diffing.
+        let mut old_keys: HashMap<String, HashSet<String>> = {
+            let mut stmt = tx.prepare_cached(SQL_SELECT_SLICE_ROWS)?;
+            let iter = stmt.query_map(params![&slice.0], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+            for item in iter {
+                let (t, id) = item?;
+                map.entry(t).or_default().insert(id);
+            }
+            map
+        };
+
+        // Upsert all snapshot rows and record slice ownership, reusing scratch buffers
+        // and holding prepared statements hot across all rows in each table.
+        {
+            let max_cols = self
+                .table_stmts
+                .values()
+                .map(|c| c.data_cols.len() + 1)
+                .max()
+                .unwrap_or(8);
+            let mut param_scratch: Vec<ToSqlOutput<'_>> = Vec::with_capacity(max_cols);
+
+            for (table_name, table_rows) in &stage.tables {
+                let Some(cache) = self.table_stmts.get(table_name) else {
+                    continue;
+                };
+                if table_rows.is_empty() {
+                    continue;
+                }
+                let local_table = cache.name.as_str();
+                dirty_tables.insert(cache.name.clone());
+
+                let mut old_table_ids = old_keys.get_mut(local_table);
+                let is_cold_empty = old_table_ids.is_none()
+                    && !table_has_rows(&tx, &cache.has_any_rows_sql)?;
+                let drop_indexes = is_cold_empty
+                    && table_rows.len() >= COLD_INDEX_DROP_THRESHOLD
+                    && !cache.drop_index_sqls.is_empty();
+
+                if drop_indexes {
+                    for sql in &cache.drop_index_sqls {
+                        tx.execute(sql, [])?;
+                    }
+                }
+
+                if self.scratch_json_bufs.len() < cache.json_col_count {
+                    self.scratch_json_bufs
+                        .resize_with(cache.json_col_count, || Vec::with_capacity(256));
+                }
+
+                {
+                    let mut full_upsert_stmt = tx.prepare_cached(&cache.upsert_sql)?;
+                    if is_cold_empty {
+                        for (id, row) in table_rows {
+                            if bind_full_upsert_params(
+                                &mut full_upsert_stmt,
+                                cache,
+                                id,
+                                row,
+                                KeyMode::Source,
+                                &mut self.scratch_json_bufs,
+                            )? {
+                                full_upsert_stmt.raw_execute()?;
+                            } else {
+                                upsert_row_subset(
+                                    &tx,
+                                    cache,
+                                    id,
+                                    row,
+                                    KeyMode::Source,
+                                    &mut param_scratch,
+                                    &mut self.scratch_sql_buf,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
+                        for (id, row) in table_rows {
+                            if bind_full_upsert_params(
+                                &mut full_upsert_stmt,
+                                cache,
+                                id,
+                                row,
+                                KeyMode::Source,
+                                &mut self.scratch_json_bufs,
+                            )? {
+                                full_upsert_stmt.raw_execute()?;
+                            } else {
+                                upsert_row_subset(
+                                    &tx,
+                                    cache,
+                                    id,
+                                    row,
+                                    KeyMode::Source,
+                                    &mut param_scratch,
+                                    &mut self.scratch_sql_buf,
+                                )?;
+                            }
+                            own_stmt.execute(params![&slice.0, local_table, id])?;
+                            if let Some(ref mut ids) = old_table_ids {
+                                ids.remove(id);
+                            }
+                        }
+                    }
+                }
+
+                if drop_indexes {
+                    for sql in &cache.create_index_sqls {
+                        tx.execute(sql, [])?;
+                    }
+                }
+
+                if is_cold_empty {
+                    let mut bulk_own_stmt = tx.prepare_cached(&cache.bulk_own_sql)?;
+                    bulk_own_stmt.execute(params![&slice.0, local_table])?;
+                }
+            }
+        }
+
+        // Remove rows no longer present in `slice`, deleting from typed tables only if unowned.
+        if !old_keys.is_empty() {
+            let mut del_own_stmt = tx.prepare_cached(SQL_DELETE_SLICE_ROW)?;
+            let mut still_owned_stmt = tx.prepare_cached(SQL_STILL_OWNED)?;
+            for (table_name, row_ids) in old_keys {
+                if row_ids.is_empty() {
+                    continue;
+                }
+                let cache = self.table_stmts.get(&table_name);
+                let mut table_dirty = false;
+                for row_id in row_ids {
+                    del_own_stmt.execute(params![&slice.0, &table_name, &row_id])?;
+                    let still_owned: Option<i64> = still_owned_stmt
+                        .query_row(params![&table_name, &row_id], |row| row.get(0))
+                        .optional()?;
+                    if still_owned.is_none() {
+                        if let Some(c) = cache {
+                            delete_row(&tx, c, &row_id)?;
+                            table_dirty = true;
+                        }
+                    }
+                }
+                if table_dirty {
+                    dirty_tables.insert(table_name);
+                }
+            }
+        }
+
+        // Advance cursor and clear resync flag.
+        let now = now_ms();
+        {
+            let mut cursor_stmt = tx.prepare_cached(SQL_UPSERT_CURSOR)?;
+            cursor_stmt.execute(params![&slice.0, cursor as i64, now])?;
+        }
+        {
+            let mut resync_stmt =
+                tx.prepare_cached("DELETE FROM _sync_needs_resync WHERE slice = ?1")?;
+            resync_stmt.execute(params![&slice.0])?;
+        }
+
+        // Clear settled optimistic requests for this slice.
+        let mut settled_rids: HashSet<String> = HashSet::new();
+        if !self.pending_requests.is_empty() && !settled_request_ids.is_empty() {
+            let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_SLICE_REQ)?;
+            for rid in &settled_request_ids {
+                if let Some(entry) = self.pending_requests.get(&rid.0) {
+                    if entry.slice == slice.0 && settled_rids.insert(rid.0.clone()) {
+                        collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
+                        del_stmt.execute(params![&slice.0, &rid.0])?;
+                    }
+                }
+            }
+        }
+
+        let next_pending_count = self.pending_requests.len() - settled_rids.len();
+        let next_base_backup = if next_pending_count > 0 {
+            apply_pending_overlay_from_mem(
+                &tx,
+                &self.table_stmts,
+                &self.active_slices,
+                &self.pending_requests,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_backup_buf,
+                &mut self.scratch_sql_buf,
+                |rid, _| !settled_rids.contains(rid),
+            )?
+        } else {
+            BackupMap::new()
+        };
+
+        tx.commit()?;
+        self.cursors.insert(slice.0, cursor);
+        for rid in settled_rids {
+            self.pending_requests.remove(&rid);
+        }
+        self.base_backup = next_base_backup;
+        self.overlay_exact = true;
+        Ok(ApplyOutcome {
+            dirty_tables,
+            changed: true,
+        })
+    }
+
+    fn apply_tx(&mut self, committed_tx: CommittedTx) -> Result<ApplyOutcome, SqliteError> {
+        // Fast in-memory guards before even opening a SQLite transaction.
+        if !self.active_slices.contains(&committed_tx.slice.0) {
+            return Ok(ApplyOutcome::default());
+        }
+        let Some(&current_cursor) = self.cursors.get(&committed_tx.slice.0) else {
+            return Ok(ApplyOutcome::default());
+        };
+        if committed_tx.cursor <= current_cursor {
+            return Ok(ApplyOutcome::default());
+        }
+
+        let single_active_slice = self.active_slices.len() == 1;
+        let settled_rid: Option<&str> = committed_tx.request_id.as_ref().and_then(|rid| {
+            self.pending_requests
+                .contains_key(&rid.0)
+                .then_some(rid.0.as_str())
+        });
+        let next_pending_count = self.pending_requests.len() - usize::from(settled_rid.is_some());
+
+        // Fast path: confirming the sole pending optimistic mutation whose ops match identically
+        // on a single active slice. The typed tables already contain the exact post-Tx state!
+        let identical_confirm = !self.has_any_aliases
+            && self.overlay_exact
+            && single_active_slice
+            && next_pending_count == 0
+            && settled_rid.is_some_and(|rid| {
+                self.pending_requests
+                    .get(rid)
+                    .is_some_and(|e| e.slice == committed_tx.slice.0 && e.ops == committed_tx.ops)
+            });
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut dirty_tables = BTreeSet::new();
+
+        if identical_confirm {
+            let single_op = committed_tx.ops.len() == 1;
+            for op in &committed_tx.ops {
+                let Some(cache) = self.table_stmts.get(op.table()) else {
+                    continue;
+                };
+                let local_table = cache.name.as_str();
+                dirty_tables.insert(cache.name.clone());
+                match op {
+                    RowOp::Upsert { id, .. } | RowOp::Patch { id, .. } => {
+                        let already_existed_in_base = single_op
+                            && matches!(
+                                self.base_backup.get(local_table).and_then(|m| m.get(id)),
+                                Some(BackupEntry::RawRow(_))
+                            );
+                        if !already_existed_in_base {
+                            let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
+                            own_stmt.execute(params![&committed_tx.slice.0, local_table, id])?;
+                        }
+                    }
+                    RowOp::Delete { id, .. } => {
+                        let mut del_own = tx.prepare_cached(SQL_DELETE_SLICE_ROW)?;
+                        del_own.execute(params![&committed_tx.slice.0, local_table, id])?;
+                    }
+                }
+            }
+
+            if !self.base_backup.is_empty() {
+                let mut del_backup = tx.prepare_cached(SQL_BACKUP_DELETE_ALL)?;
+                del_backup.execute([])?;
+            }
+
+            let now = now_ms();
+            {
+                let mut cursor_stmt = tx.prepare_cached(SQL_UPSERT_CURSOR)?;
+                cursor_stmt.execute(params![
+                    &committed_tx.slice.0,
+                    committed_tx.cursor as i64,
+                    now
+                ])?;
+            }
+
+            if let Some(rid) = settled_rid {
+                let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_REQ)?;
+                del_stmt.execute(params![rid])?;
+            }
+
+            tx.commit()?;
+            self.cursors
+                .insert(committed_tx.slice.0, committed_tx.cursor);
+            if let Some(rid) = settled_rid {
+                self.pending_requests.remove(rid);
+            }
+            self.base_backup.clear();
+            self.overlay_exact = true;
+            return Ok(ApplyOutcome {
+                dirty_tables,
+                changed: true,
+            });
+        }
+
+        // General path: restore backed-up rows (skipping rows immediately overwritten by Upsert
+        // or single-slice Delete), apply committed ops, clear settled pending, replay remaining.
+        if !self.base_backup.is_empty() {
+            restore_base_from_backup(
+                &tx,
+                &self.table_stmts,
+                &self.base_backup,
+                Some((&committed_tx.ops, single_active_slice)),
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_sql_buf,
+            )?;
+        }
+
+        for op in &committed_tx.ops {
+            let Some(cache) = self.table_stmts.get(op.table()) else {
+                continue;
+            };
+            let local_table = cache.name.as_str();
+            match op {
+                RowOp::Upsert { id, row, .. } => {
+                    upsert_row(
+                        &tx,
+                        cache,
+                        id,
+                        row,
+                        KeyMode::Source,
+                        &mut self.scratch_json_bufs,
+                        &mut self.scratch_sql_buf,
+                    )?;
+                    let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
+                    own_stmt.execute(params![&committed_tx.slice.0, local_table, id])?;
+                    dirty_tables.insert(cache.name.clone());
+                }
+                RowOp::Patch { id, fields, .. } => {
+                    let existed = patch_row(
+                        &tx,
+                        cache,
+                        id,
+                        fields,
+                        KeyMode::Source,
+                        &mut self.scratch_sql_buf,
+                    )?;
+                    if !(existed && single_active_slice) {
+                        let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
+                        own_stmt.execute(params![&committed_tx.slice.0, local_table, id])?;
+                    }
+                    dirty_tables.insert(cache.name.clone());
+                }
+                RowOp::Delete { id, .. } => {
+                    {
+                        let mut del_own = tx.prepare_cached(SQL_DELETE_SLICE_ROW)?;
+                        del_own.execute(params![&committed_tx.slice.0, local_table, id])?;
+                    }
+                    if single_active_slice {
+                        delete_row(&tx, cache, id)?;
+                        dirty_tables.insert(cache.name.clone());
+                    } else if delete_if_unowned(&tx, &self.table_stmts, local_table, id)? {
+                        dirty_tables.insert(cache.name.clone());
+                    }
+                }
+            }
+        }
+
+        let now = now_ms();
+        {
+            let mut cursor_stmt = tx.prepare_cached(SQL_UPSERT_CURSOR)?;
+            cursor_stmt.execute(params![
+                &committed_tx.slice.0,
+                committed_tx.cursor as i64,
+                now
+            ])?;
+        }
+
+        if let Some(rid) = settled_rid {
+            if let Some(entry) = self.pending_requests.get(rid) {
+                collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
+            }
+            let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_REQ)?;
+            del_stmt.execute(params![rid])?;
+        }
+
+        let next_base_backup = if next_pending_count > 0 {
+            apply_pending_overlay_from_mem(
+                &tx,
+                &self.table_stmts,
+                &self.active_slices,
+                &self.pending_requests,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_backup_buf,
+                &mut self.scratch_sql_buf,
+                |rid, _| settled_rid != Some(rid),
+            )?
+        } else {
+            BackupMap::new()
+        };
+
+        tx.commit()?;
+        self.cursors
+            .insert(committed_tx.slice.0, committed_tx.cursor);
+        if let Some(rid) = settled_rid {
+            self.pending_requests.remove(rid);
+        }
+        self.base_backup = next_base_backup;
+        self.overlay_exact = true;
+        Ok(ApplyOutcome {
+            dirty_tables,
+            changed: true,
+        })
+    }
+
+    /// Cleanly evicts `slice` from local SQLite state:
+    /// - Removes `slice` from `_sync_active_slices`, `_sync_cursors`, and `_sync_needs_resync`.
+    /// - Drops any rows in `_sync_slice_rows` exclusively owned by `slice`, preserving rows
+    ///   shared with another active slice.
+    /// - Removes pending optimistic mutations for `slice` (restoring base backups and replaying
+    ///   any remaining pending mutations for other active slices).
+    /// - Returns `ApplyOutcome` with exact `dirty_tables`.
+    pub fn evict_slice(&mut self, slice: &SliceId) -> Result<ApplyOutcome, SqliteError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut dirty_tables = BTreeSet::new();
+
+        if !self.base_backup.is_empty() {
+            restore_base_from_backup(
+                &tx,
+                &self.table_stmts,
+                &self.base_backup,
+                None,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_sql_buf,
+            )?;
+        }
+
+        let was_active = self.active_slices.contains(&slice.0);
+        if was_active {
+            let mut stmt = tx.prepare_cached("DELETE FROM _sync_active_slices WHERE slice = ?1")?;
+            stmt.execute(params![&slice.0])?;
+        }
+        let had_cursor = self.cursors.contains_key(&slice.0);
+        let had_resync = {
+            let mut stmt =
+                tx.prepare_cached("SELECT 1 FROM _sync_needs_resync WHERE slice = ?1")?;
+            stmt.query_row(params![&slice.0], |row| row.get::<_, i64>(0))
+                .optional()?
+                .is_some()
+        };
+
+        drop_slice_in_tx(
+            &tx,
+            &self.table_stmts,
+            &slice.0,
+            &self.pending_requests,
+            &mut dirty_tables,
+        )?;
+
+        let removed_rids: Vec<String> = self
+            .pending_requests
+            .iter()
+            .filter(|(_, entry)| entry.slice == slice.0)
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        let had_pending = !removed_rids.is_empty();
+        let next_pending_count = self.pending_requests.len() - removed_rids.len();
+
+        let next_base_backup = if next_pending_count > 0 {
+            apply_pending_overlay_from_mem(
+                &tx,
+                &self.table_stmts,
+                &self.active_slices,
+                &self.pending_requests,
+                &mut self.scratch_json_bufs,
+                &mut self.scratch_backup_buf,
+                &mut self.scratch_sql_buf,
+                |_, entry| entry.slice != slice.0,
+            )?
+        } else {
+            BackupMap::new()
+        };
+
+        tx.commit()?;
+        self.active_slices.remove(&slice.0);
+        self.cursors.remove(&slice.0);
+        for rid in removed_rids {
+            self.pending_requests.remove(&rid);
+        }
+        self.base_backup = next_base_backup;
+        self.overlay_exact = true;
+        self.staging.remove(slice);
+
+        Ok(ApplyOutcome {
+            changed: was_active
+                || had_cursor
+                || had_resync
+                || had_pending
+                || !dirty_tables.is_empty(),
+            dirty_tables,
+        })
+    }
+
+    fn apply_resync_required(&mut self, slice: SliceId) -> Result<ApplyOutcome, SqliteError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        {
+            let mut stmt =
+                tx.prepare_cached("INSERT OR IGNORE INTO _sync_needs_resync (slice) VALUES (?1)")?;
+            stmt.execute(params![&slice.0])?;
+        }
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM _sync_cursors WHERE slice = ?1")?;
+            stmt.execute(params![&slice.0])?;
+        }
+
+        tx.commit()?;
+        self.cursors.remove(&slice.0);
+        self.staging.remove(&slice);
+
+        Ok(ApplyOutcome {
+            dirty_tables: BTreeSet::new(),
+            changed: true,
+        })
+    }
+
+    /// Builds subscription requests for all desired slices, resuming from stored cursors
+    /// unless a slice is cold or marked in `_sync_needs_resync`.
+    pub fn build_subscriptions(
+        &self,
+        desired_slices: &[SliceId],
+    ) -> Result<Vec<SliceSubscription>, SqliteError> {
+        let mut resync_stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM _sync_needs_resync WHERE slice = ?1")?;
+
+        let mut subs = Vec::with_capacity(desired_slices.len());
+        for slice in desired_slices {
+            let needs_resync: Option<i64> = resync_stmt
+                .query_row(params![&slice.0], |row| row.get(0))
+                .optional()?;
+            let cursor = if needs_resync.is_some() {
+                None
+            } else {
+                self.cursors.get(&slice.0).copied()
+            };
+            subs.push(SliceSubscription::new(slice.clone(), cursor));
+        }
+        Ok(subs)
+    }
+
+    /// Returns the stored cursor for `slice`, if any.
+    pub fn cursor(&self, slice: &SliceId) -> Result<Option<Cursor>, SqliteError> {
+        Ok(self.cursors.get(&slice.0).copied())
+    }
+
+    /// Returns all currently active slices in sorted order.
+    pub fn active_slices(&self) -> Result<Vec<SliceId>, SqliteError> {
+        let mut slices: Vec<SliceId> = self
+            .active_slices
+            .iter()
+            .cloned()
+            .map(SliceId::new)
+            .collect();
+        slices.sort();
+        Ok(slices)
+    }
+
+    /// Returns the number of currently unconfirmed local optimistic mutations.
+    pub fn pending_count(&self) -> Result<usize, SqliteError> {
+        Ok(self.pending_requests.len())
+    }
+
+    /// Executes a typed SQL query against the local SQLite database and returns each row
+    /// as a `RowMap` (column name -> typed JSON value).
+    pub fn query_rows(&self, sql: &str, params: &[SqlValue]) -> Result<Vec<RowMap>, SqliteError> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let col_meta: Vec<(String, Option<ColumnType>)> = stmt
+            .columns()
+            .into_iter()
+            .map(|c| (c.name().to_string(), parse_dynamic_decl_type(c.decl_type())))
+            .collect();
+
+        let mut rows_out = Vec::with_capacity(16);
+        let mut rows = stmt.query(params_from_iter(params.iter()))?;
+        while let Some(row) = rows.next()? {
+            let mut map = RowMap::new();
+            for (idx, (name, col_type)) in col_meta.iter().enumerate() {
+                let val_ref = row.get_ref(idx)?;
+                let json_val = sqlite_to_json_with_opt_type(*col_type, val_ref)?;
+                map.insert(name.clone(), json_val);
+            }
+            rows_out.push(map);
+        }
+        Ok(rows_out)
+    }
+
+    /// Evaluates a reactive SQL query against cached raw SQLite cells in a single pass.
+    ///
+    /// - Fast path (result set identical): performs ZERO heap allocations and returns `Ok(None)`.
+    /// - Changed path: updates `prev_cells` in place from the first differing cell onward,
+    ///   materializes `Vec<RowMap>` once from `prev_cells`, and returns `Ok(Some(rows))`.
+    pub(crate) fn query_rows_if_changed(
+        &self,
+        sql: &str,
+        params: &[SqlValue],
+        prev_cells: &mut Vec<RawCell>,
+        prev_row_count: &mut usize,
+        prev_col_count: &mut usize,
+    ) -> Result<Option<Vec<RowMap>>, SqliteError> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let col_count = stmt.column_count();
+        let mut matched = *prev_col_count == col_count;
+        if !matched {
+            prev_cells.clear();
+        }
+
+        let mut row_count = 0usize;
+        let mut cell_idx = 0usize;
+        let scan_result: Result<(), SqliteError> = (|| {
+            let mut rows = stmt.query(params_from_iter(params.iter()))?;
+            while let Some(row) = rows.next()? {
+                row_count += 1;
+                if matched {
+                    if cell_idx + col_count > prev_cells.len() {
+                        matched = false;
+                        for c in 0..col_count {
+                            prev_cells.push(RawCell::from_ref(row.get_ref(c)?));
+                        }
+                    } else {
+                        for c in 0..col_count {
+                            let val_ref = row.get_ref(c)?;
+                            if !prev_cells[cell_idx + c].matches_ref(val_ref) {
+                                matched = false;
+                                prev_cells.truncate(cell_idx + c);
+                                prev_cells.push(RawCell::from_ref(val_ref));
+                                for rem_c in (c + 1)..col_count {
+                                    prev_cells.push(RawCell::from_ref(row.get_ref(rem_c)?));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    cell_idx += col_count;
+                } else {
+                    for c in 0..col_count {
+                        prev_cells.push(RawCell::from_ref(row.get_ref(c)?));
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = scan_result {
+            *prev_col_count = usize::MAX;
+            return Err(err);
+        }
+
+        if matched && row_count == *prev_row_count {
+            return Ok(None);
+        }
+
+        if matched {
+            prev_cells.truncate(row_count * col_count);
+        }
+
+        *prev_row_count = row_count;
+        *prev_col_count = col_count;
+
+        if row_count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if col_count == 0 {
+            return Ok(Some(vec![RowMap::new(); row_count]));
+        }
+
+        let col_meta: Vec<(String, Option<ColumnType>)> = stmt
+            .columns()
+            .into_iter()
+            .map(|c| (c.name().to_string(), parse_dynamic_decl_type(c.decl_type())))
+            .collect();
+
+        let mut rows_out = Vec::with_capacity(row_count);
+        for row_cells in prev_cells.chunks_exact(col_count) {
+            let mut map = RowMap::new();
+            for (idx, (name, col_type)) in col_meta.iter().enumerate() {
+                let json_val =
+                    sqlite_to_json_with_opt_type(*col_type, row_cells[idx].as_value_ref())?;
+                map.insert(name.clone(), json_val);
+            }
+            rows_out.push(map);
+        }
+        Ok(Some(rows_out))
+    }
+
+    /// Executes a single SQL statement against co-located local (non-synced) tables with a
+    /// SQLite authorizer guard active.
+    ///
+    /// Any attempt to write or alter a managed synced table or internal `_sync_*` table is
+    /// rejected with [`SqliteError::ProtectedTableWrite`]. Read queries against synced tables
+    /// (including `JOIN`s between synced and local tables) are allowed.
+    pub fn execute_local(
+        &mut self,
+        sql: &str,
+        params: &[JsonValue],
+    ) -> Result<LocalWriteResult, SqliteError> {
+        let converted: Vec<ToSqlOutput<'_>> = params
+            .iter()
+            .map(json_param_to_sql)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let single_stmt = !sql.contains(';');
+        if single_stmt {
+            if let Some(cached_touched) = self.validated_local_dml.get(sql) {
+                let before = self.conn.total_changes();
+                let mut stmt = self.conn.prepare_cached(sql)?;
+                let rows_affected = if stmt.column_count() > 0 {
+                    let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+                    while rows.next()?.is_some() {}
+                    self.conn.total_changes().saturating_sub(before) as usize
+                } else {
+                    stmt.execute(params_from_iter(converted.iter()))?
+                };
+                return Ok(LocalWriteResult {
+                    rows_affected,
+                    touched_tables: cached_touched.clone(),
+                });
+            }
+        }
+
+        // Cache miss: ALWAYS use uncached `prepare(sql)` while the authorizer is installed so
+        // SQLite is guaranteed to validate the SQL against `protected_catalog`.
+        let guard = install_local_authorizer(
+            &mut self.conn,
+            Arc::clone(&self.protected_catalog),
+            Arc::clone(&self.authorizer_state),
+        );
+        let exec_res: Result<usize, SqliteError> = (|| {
+            let before = guard.conn.total_changes();
+            let mut stmt = guard.conn.prepare(sql)?;
+            if stmt.column_count() > 0 {
+                let mut rows = stmt.query(params_from_iter(converted.iter()))?;
+                while rows.next()?.is_some() {}
+                Ok(guard.conn.total_changes().saturating_sub(before) as usize)
+            } else {
+                let n = stmt.execute(params_from_iter(converted.iter()))?;
+                Ok(n)
+            }
+        })();
+        drop(guard);
+
+        let (violation, touched_tables, saw_ddl) = {
+            let mut st = self
+                .authorizer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                st.violation.take(),
+                std::mem::take(&mut st.touched_tables),
+                st.saw_ddl,
+            )
+        };
+        if saw_ddl {
+            self.validated_local_dml.clear();
+        }
+        if let Some((table, action)) = violation {
+            return Err(SqliteError::ProtectedTableWrite { table, action });
+        }
+        let rows_affected = exec_res?;
+        if single_stmt && !saw_ddl {
+            if self.validated_local_dml.len() >= VALIDATED_LOCAL_DML_CACHE_CAPACITY {
+                self.validated_local_dml.clear();
+            }
+            self.validated_local_dml
+                .insert(sql.to_string(), touched_tables.clone());
+        }
+        Ok(LocalWriteResult {
+            rows_affected,
+            touched_tables,
+        })
+    }
+
+    /// Executes a SQL batch against co-located local (non-synced) tables with a SQLite
+    /// authorizer guard active.
+    pub fn execute_local_batch(&mut self, sql: &str) -> Result<LocalWriteResult, SqliteError> {
+        let guard = install_local_authorizer(
+            &mut self.conn,
+            Arc::clone(&self.protected_catalog),
+            Arc::clone(&self.authorizer_state),
+        );
+        let before = guard.conn.total_changes();
+        let exec_res = guard.conn.execute_batch(sql).map_err(SqliteError::from);
+        let rows_affected = guard.conn.total_changes().saturating_sub(before) as usize;
+        drop(guard);
+
+        // Unconditionally invalidate cached DML plans so DDL inside batches can never leave stale
+        // cached validations behind.
+        self.validated_local_dml.clear();
+
+        let (violation, touched_tables) = {
+            let mut st = self
+                .authorizer_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (st.violation.take(), std::mem::take(&mut st.touched_tables))
+        };
+        if let Some((table, action)) = violation {
+            return Err(SqliteError::ProtectedTableWrite { table, action });
+        }
+        exec_res?;
+        Ok(LocalWriteResult {
+            rows_affected,
+            touched_tables,
+        })
+    }
+
+    /// Runs `f` inside an `IMMEDIATE` SQLite transaction with the local-table authorizer guard
+    /// active, returning `(result, touched_tables)` on commit.
+    pub fn with_local_tx<F, T>(&mut self, f: F) -> Result<(T, BTreeSet<String>), SqliteError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, SqliteError>,
+    {
+        let state = Arc::clone(&self.authorizer_state);
+        let guard = install_local_authorizer(
+            &mut self.conn,
+            Arc::clone(&self.protected_catalog),
+            Arc::clone(&state),
+        );
+        let tx_res: Result<T, SqliteError> = (|| {
+            let tx = guard
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let val = f(&tx)?;
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((table, action)) = st.violation.take() {
+                    return Err(SqliteError::ProtectedTableWrite { table, action });
+                }
+            }
+            tx.commit()?;
+            Ok(val)
+        })();
+        drop(guard);
+
+        // Unconditionally invalidate cached DML plans so DDL inside local transactions can never
+        // leave stale cached validations behind.
+        self.validated_local_dml.clear();
+
+        let (violation, touched_tables) = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.violation.take(), std::mem::take(&mut st.touched_tables))
+        };
+        if let Some((table, action)) = violation {
+            return Err(SqliteError::ProtectedTableWrite { table, action });
+        }
+        let val = tx_res?;
+        Ok((val, touched_tables))
+    }
+
+    /// Reads all currently visible rows across every table in the schema.
+    pub fn read_all_rows(&self) -> Result<BTreeMap<RowKey, RowMap>, SqliteError> {
+        let mut out = BTreeMap::new();
+        for table in &self.schema.tables {
+            let Some(cache) = self.table_stmts.get(&table.name) else {
+                continue;
+            };
+            let mut stmt = self.conn.prepare_cached(&cache.select_all_sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let mut map = RowMap::new();
+                if cache.includes_id {
+                    map.insert("id".to_string(), serde_json::Value::String(id.clone()));
+                }
+                for (i, col) in cache.data_cols.iter().enumerate() {
+                    let val_ref = row.get_ref(i + 1)?;
+                    let json_val = sqlite_to_json_typed(col.col_type, val_ref)?;
+                    map.insert(col.name.clone(), json_val);
+                }
+                out.insert(RowKey::new(cache.name.clone(), id), map);
+            }
+        }
+        Ok(out)
+    }
+}
+
+type LoadedDbState = (
+    HashSet<String>,
+    HashMap<String, Cursor>,
+    HashMap<String, PendingEntry>,
+    BackupMap,
+);
+
+fn load_state_from_db(conn: &Connection) -> Result<LoadedDbState, SqliteError> {
+    let active_slices: HashSet<String> = {
+        let mut stmt = conn.prepare_cached(SQL_SELECT_ACTIVE_SLICES)?;
+        let iter = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut set = HashSet::new();
+        for item in iter {
+            set.insert(item?);
+        }
+        set
+    };
+
+    let cursors: HashMap<String, Cursor> = {
+        let mut stmt = conn.prepare_cached(SQL_SELECT_ALL_CURSORS)?;
+        let iter = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+        })?;
+        let mut map = HashMap::new();
+        for item in iter {
+            let (slice, cursor) = item?;
+            map.insert(slice, cursor);
+        }
+        map
+    };
+
+    let pending_requests: HashMap<String, PendingEntry> = {
+        let mut stmt = conn.prepare_cached(SQL_PENDING_SELECT_ALL_ORDERED)?;
+        let iter = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for item in iter {
+            let (seq, rid, slice, ops_json) = item?;
+            let ops: Vec<RowOp> = serde_json::from_str(&ops_json)?;
+            map.insert(rid, PendingEntry { seq, slice, ops });
+        }
+        map
+    };
+
+    let base_backup: BackupMap = {
+        let mut stmt = conn.prepare_cached(SQL_BACKUP_SELECT_ALL)?;
+        let iter = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut map: BackupMap = HashMap::new();
+        for item in iter {
+            let (table_name, row_id, row_json) = item?;
+            let entry = match row_json {
+                None => BackupEntry::Missing,
+                Some(raw) => BackupEntry::JsonRow(serde_json::from_str(&raw)?),
+            };
+            map.entry(table_name).or_default().insert(row_id, entry);
+        }
+        map
+    };
+
+    Ok((active_slices, cursors, pending_requests, base_backup))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn table_has_rows(conn: &Connection, sql: &str) -> Result<bool, SqliteError> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let exists: i64 = stmt.query_row([], |row| row.get(0))?;
+    Ok(exists != 0)
+}
+
+/// Binds full `INSERT OR REPLACE` parameters in lockstep by walking sorted `cache.data_cols`
+/// (or `cache.source_order` for aliased wire rows) and `row.iter()` (O(C) two-pointer merge),
+/// reusing `json_bufs` across rows for `ColumnType::Json`.
+/// Returns `Ok(false)` if a column with `default_sql` is omitted and needs `upsert_row_subset`.
+fn bind_full_upsert_params(
+    stmt: &mut Statement<'_>,
+    cache: &TableStmtCache,
+    id: &str,
+    row: &RowMap,
+    key_mode: KeyMode,
+    json_bufs: &mut [Vec<u8>],
+) -> Result<bool, SqliteError> {
+    stmt.raw_bind_parameter(1, id)?;
+    let mut row_iter = row.iter().peekable();
+    if key_mode == KeyMode::Local || !cache.has_col_aliases {
+        for (idx, col) in cache.data_cols.iter().enumerate() {
+            let val_opt = loop {
+                match row_iter.peek() {
+                    Some(&(k, v)) => match k.as_str().cmp(col.name.as_str()) {
+                        Ordering::Less => {
+                            row_iter.next();
+                        }
+                        Ordering::Equal => {
+                            let val = v;
+                            row_iter.next();
+                            break Some(val);
+                        }
+                        Ordering::Greater => break None,
+                    },
+                    None => break None,
+                }
+            };
+
+            let bind_idx = idx + 2;
+            if let Some(val) = val_opt {
+                if col.col_type == ColumnType::Json && !val.is_null() {
+                    let slot = cache.json_col_slot[idx];
+                    let buf = &mut json_bufs[slot];
+                    buf.clear();
+                    serde_json::to_writer(&mut *buf, val)?;
+                    stmt.raw_bind_parameter(
+                        bind_idx,
+                        ToSqlOutput::Borrowed(ValueRef::Text(buf.as_slice())),
+                    )?;
+                } else {
+                    let sql_val = json_to_sql_output(&cache.name, &col.name, col.col_type, val)?;
+                    stmt.raw_bind_parameter(bind_idx, sql_val)?;
+                }
+            } else if col.default_sql.is_some() {
+                return Ok(false);
+            } else {
+                stmt.raw_bind_parameter(bind_idx, Null)?;
+            }
+        }
+    } else {
+        for &idx in &cache.source_order {
+            let col = &cache.data_cols[idx];
+            let wire_key = col.source_name();
+            let val_opt = loop {
+                match row_iter.peek() {
+                    Some(&(k, v)) => match k.as_str().cmp(wire_key) {
+                        Ordering::Less => {
+                            row_iter.next();
+                        }
+                        Ordering::Equal => {
+                            let val = v;
+                            row_iter.next();
+                            break Some(val);
+                        }
+                        Ordering::Greater => break None,
+                    },
+                    None => break None,
+                }
+            };
+
+            let bind_idx = idx + 2;
+            if let Some(val) = val_opt {
+                if col.col_type == ColumnType::Json && !val.is_null() {
+                    let slot = cache.json_col_slot[idx];
+                    let buf = &mut json_bufs[slot];
+                    buf.clear();
+                    serde_json::to_writer(&mut *buf, val)?;
+                    stmt.raw_bind_parameter(
+                        bind_idx,
+                        ToSqlOutput::Borrowed(ValueRef::Text(buf.as_slice())),
+                    )?;
+                } else {
+                    let sql_val = json_to_sql_output(&cache.name, &col.name, col.col_type, val)?;
+                    stmt.raw_bind_parameter(bind_idx, sql_val)?;
+                }
+            } else if col.default_sql.is_some() {
+                return Ok(false);
+            } else {
+                stmt.raw_bind_parameter(bind_idx, Null)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn upsert_row_subset<'a>(
+    tx: &Transaction<'_>,
+    cache: &TableStmtCache,
+    id: &'a str,
+    row: &'a RowMap,
+    key_mode: KeyMode,
+    scratch: &mut Vec<ToSqlOutput<'a>>,
+    sql_buf: &mut String,
+) -> Result<(), SqliteError> {
+    scratch.clear();
+    scratch.push(ToSqlOutput::Borrowed(ValueRef::Text(id.as_bytes())));
+
+    sql_buf.clear();
+    let _ = write!(sql_buf, "INSERT OR REPLACE INTO \"{}\" (\"id\"", cache.name);
+
+    let mut row_iter = row.iter().peekable();
+    if key_mode == KeyMode::Local || !cache.has_col_aliases {
+        for col in &cache.data_cols {
+            let val_opt = loop {
+                match row_iter.peek() {
+                    Some(&(k, v)) => match k.as_str().cmp(col.name.as_str()) {
+                        Ordering::Less => {
+                            row_iter.next();
+                        }
+                        Ordering::Equal => {
+                            let val = v;
+                            row_iter.next();
+                            break Some(val);
+                        }
+                        Ordering::Greater => break None,
+                    },
+                    None => break None,
+                }
+            };
+            if let Some(val) = val_opt {
+                let _ = write!(sql_buf, ", \"{}\"", col.name);
+                scratch.push(json_to_sql_output(&cache.name, &col.name, col.col_type, val)?);
+            }
+        }
+    } else {
+        for &idx in &cache.source_order {
+            let col = &cache.data_cols[idx];
+            let wire_key = col.source_name();
+            let val_opt = loop {
+                match row_iter.peek() {
+                    Some(&(k, v)) => match k.as_str().cmp(wire_key) {
+                        Ordering::Less => {
+                            row_iter.next();
+                        }
+                        Ordering::Equal => {
+                            let val = v;
+                            row_iter.next();
+                            break Some(val);
+                        }
+                        Ordering::Greater => break None,
+                    },
+                    None => break None,
+                }
+            };
+            if let Some(val) = val_opt {
+                let _ = write!(sql_buf, ", \"{}\"", col.name);
+                scratch.push(json_to_sql_output(&cache.name, &col.name, col.col_type, val)?);
+            }
+        }
+    }
+    sql_buf.push_str(") VALUES (?1");
+    for i in 2..=scratch.len() {
+        let _ = write!(sql_buf, ", ?{i}");
+    }
+    sql_buf.push(')');
+
+    let mut stmt = tx.prepare_cached(sql_buf)?;
+    stmt.execute(params_from_iter(scratch.iter()))?;
+    Ok(())
+}
+
+fn upsert_row(
+    tx: &Transaction<'_>,
+    cache: &TableStmtCache,
+    id: &str,
+    row: &RowMap,
+    key_mode: KeyMode,
+    json_bufs: &mut Vec<Vec<u8>>,
+    sql_buf: &mut String,
+) -> Result<(), SqliteError> {
+    if json_bufs.len() < cache.json_col_count {
+        json_bufs.resize_with(cache.json_col_count, || Vec::with_capacity(256));
+    }
+    let mut stmt = tx.prepare_cached(&cache.upsert_sql)?;
+    if bind_full_upsert_params(&mut stmt, cache, id, row, key_mode, json_bufs)? {
+        stmt.raw_execute()?;
+        Ok(())
+    } else {
+        drop(stmt);
+        let mut scratch = Vec::with_capacity(cache.data_cols.len() + 1);
+        upsert_row_subset(tx, cache, id, row, key_mode, &mut scratch, sql_buf)
+    }
+}
+
+/// Applies a partial field patch to `(cache.name, id)`.
+/// Returns `Ok(true)` if an existing row was updated in place, `Ok(false)` if a new row was inserted.
+fn patch_row(
+    tx: &Transaction<'_>,
+    cache: &TableStmtCache,
+    id: &str,
+    fields: &RowMap,
+    key_mode: KeyMode,
+    sql_buf: &mut String,
+) -> Result<bool, SqliteError> {
+    let mut matched_cols: Vec<&str> = Vec::with_capacity(fields.len());
+    let mut all_params: Vec<ToSqlOutput<'_>> = Vec::with_capacity(fields.len() + 1);
+    all_params.push(ToSqlOutput::Borrowed(ValueRef::Text(id.as_bytes())));
+
+    let mut field_iter = fields.iter().peekable();
+    if key_mode == KeyMode::Local || !cache.has_col_aliases {
+        for col in &cache.data_cols {
+            let val_opt = loop {
+                match field_iter.peek() {
+                    Some(&(k, v)) => match k.as_str().cmp(col.name.as_str()) {
+                        Ordering::Less => {
+                            field_iter.next();
+                        }
+                        Ordering::Equal => {
+                            let val = v;
+                            field_iter.next();
+                            break Some(val);
+                        }
+                        Ordering::Greater => break None,
+                    },
+                    None => break None,
+                }
+            };
+            if let Some(val) = val_opt {
+                matched_cols.push(col.name.as_str());
+                all_params.push(json_to_sql_output(&cache.name, &col.name, col.col_type, val)?);
+            }
+        }
+    } else {
+        for &idx in &cache.source_order {
+            let col = &cache.data_cols[idx];
+            let wire_key = col.source_name();
+            let val_opt = loop {
+                match field_iter.peek() {
+                    Some(&(k, v)) => match k.as_str().cmp(wire_key) {
+                        Ordering::Less => {
+                            field_iter.next();
+                        }
+                        Ordering::Equal => {
+                            let val = v;
+                            field_iter.next();
+                            break Some(val);
+                        }
+                        Ordering::Greater => break None,
+                    },
+                    None => break None,
+                }
+            };
+            if let Some(val) = val_opt {
+                matched_cols.push(col.name.as_str());
+                all_params.push(json_to_sql_output(&cache.name, &col.name, col.col_type, val)?);
+            }
+        }
+    }
+
+    if matched_cols.is_empty() {
+        let exists: Option<i64> = {
+            let mut exists_stmt = tx.prepare_cached(&cache.exists_row_sql)?;
+            exists_stmt
+                .query_row(params![id], |row| row.get(0))
+                .optional()?
+        };
+        if exists.is_none() {
+            let mut insert_stmt = tx.prepare_cached(&cache.insert_id_only_sql)?;
+            insert_stmt.execute(params![id])?;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+
+    // Attempt UPDATE first so existing NOT NULL columns not included in `fields` are preserved.
+    sql_buf.clear();
+    let _ = write!(sql_buf, "UPDATE \"{}\" SET ", cache.name);
+    for (idx, col_name) in matched_cols.iter().enumerate() {
+        if idx > 0 {
+            sql_buf.push_str(", ");
+        }
+        let _ = write!(sql_buf, "\"{col_name}\" = ?{}", idx + 2);
+    }
+    sql_buf.push_str(" WHERE \"id\" = ?1");
+
+    let updated = {
+        let mut update_stmt = tx.prepare_cached(sql_buf)?;
+        update_stmt.execute(params_from_iter(all_params.iter()))?
+    };
+    if updated > 0 {
+        return Ok(true);
+    }
+
+    sql_buf.clear();
+    let _ = write!(sql_buf, "INSERT INTO \"{}\" (\"id\"", cache.name);
+    for col_name in &matched_cols {
+        let _ = write!(sql_buf, ", \"{col_name}\"");
+    }
+    sql_buf.push_str(") VALUES (?1");
+    for i in 2..=all_params.len() {
+        let _ = write!(sql_buf, ", ?{i}");
+    }
+    sql_buf.push(')');
+
+    let mut insert_stmt = tx.prepare_cached(sql_buf)?;
+    insert_stmt.execute(params_from_iter(all_params.iter()))?;
+    Ok(false)
+}
+
+fn delete_row(
+    tx: &Transaction<'_>,
+    cache: &TableStmtCache,
+    id: &str,
+) -> Result<(), SqliteError> {
+    let mut stmt = tx.prepare_cached(&cache.delete_row_sql)?;
+    stmt.execute(params![id])?;
+    Ok(())
+}
+
+fn apply_row_op(
+    tx: &Transaction<'_>,
+    cache: &TableStmtCache,
+    op: &RowOp,
+    key_mode: KeyMode,
+    json_bufs: &mut Vec<Vec<u8>>,
+    sql_buf: &mut String,
+) -> Result<(), SqliteError> {
+    match op {
+        RowOp::Upsert { id, row, .. } => {
+            upsert_row(tx, cache, id, row, key_mode, json_bufs, sql_buf)
+        }
+        RowOp::Patch { id, fields, .. } => {
+            patch_row(tx, cache, id, fields, key_mode, sql_buf)?;
+            Ok(())
+        }
+        RowOp::Delete { id, .. } => delete_row(tx, cache, id),
+    }
+}
+
+/// Reads `(cache.name, id)` from SQLite once, writes a durable crash-recovery JSON backup into
+/// `_sync_base_backup` without parsing/re-serializing `ColumnType::Json` columns, and returns the
+/// in-memory `BackupEntry::RawRow` (or `Missing`) for zero-parse restore.
+fn backup_row_to_db(
+    tx: &Transaction<'_>,
+    cache: &TableStmtCache,
+    id: &str,
+    json_buf: &mut Vec<u8>,
+) -> Result<BackupEntry, SqliteError> {
+    let entry = {
+        let mut stmt = tx.prepare_cached(&cache.select_row_sql)?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            let total_cols = cache.data_cols.len() + 1;
+            let mut raw_vals = Vec::with_capacity(total_cols);
+            raw_vals.push(row.get_ref(0)?.into());
+
+            json_buf.clear();
+            json_buf.push(b'{');
+            let mut first = true;
+            if cache.includes_id {
+                json_buf.extend_from_slice(b"\"id\":");
+                serde_json::to_writer(&mut *json_buf, id)?;
+                first = false;
+            }
+            for (i, col) in cache.data_cols.iter().enumerate() {
+                let val_ref = row.get_ref(i + 1)?;
+                raw_vals.push(val_ref.into());
+                if !first {
+                    json_buf.push(b',');
+                }
+                first = false;
+                json_buf.push(b'"');
+                json_buf.extend_from_slice(col.name.as_bytes());
+                json_buf.extend_from_slice(b"\":");
+                write_sqlite_val_as_json(col.col_type, val_ref, json_buf)?;
+            }
+            json_buf.push(b'}');
+            Some(raw_vals)
+        } else {
+            None
+        }
+    };
+
+    let mut insert_stmt = tx.prepare_cached(SQL_BACKUP_INSERT)?;
+    match entry {
+        Some(raw_vals) => {
+            insert_stmt.execute(params![
+                &cache.name,
+                id,
+                ToSqlOutput::Borrowed(ValueRef::Text(json_buf.as_slice()))
+            ])?;
+            Ok(BackupEntry::RawRow(raw_vals))
+        }
+        None => {
+            insert_stmt.execute(params![&cache.name, id, Option::<&str>::None])?;
+            Ok(BackupEntry::Missing)
+        }
+    }
+}
+
+fn should_skip_restore(
+    table_name: &str,
+    row_id: &str,
+    tx_ops: &[RowOp],
+    single_active_slice: bool,
+) -> bool {
+    for op in tx_ops {
+        if op.table() == table_name && op.id() == row_id {
+            return match op {
+                RowOp::Upsert { .. } => true,
+                RowOp::Delete { .. } => single_active_slice,
+                RowOp::Patch { .. } => false,
+            };
+        }
+    }
+    false
+}
+
+/// Restores every backed-up `(table_name, row_id)` directly from the in-memory `base_backup`
+/// (skipping keys immediately overwritten by `skip_for_tx`) and clears `_sync_base_backup`.
+#[allow(clippy::too_many_arguments)]
+fn restore_base_from_backup(
+    tx: &Transaction<'_>,
+    table_stmts: &HashMap<String, TableStmtCache>,
+    base_backup: &BackupMap,
+    skip_for_tx: Option<(&[RowOp], bool)>,
+    json_bufs: &mut Vec<Vec<u8>>,
+    sql_buf: &mut String,
+) -> Result<(), SqliteError> {
+    if base_backup.is_empty() {
+        return Ok(());
+    }
+
+    for (table_name, rows) in base_backup {
+        let Some(cache) = table_stmts.get(table_name) else {
+            continue;
+        };
+        for (row_id, entry) in rows {
+            if let Some((tx_ops, single_active_slice)) = skip_for_tx {
+                if should_skip_restore(table_name, row_id, tx_ops, single_active_slice) {
+                    continue;
+                }
+            }
+            match entry {
+                BackupEntry::Missing => delete_row(tx, cache, row_id)?,
+                BackupEntry::RawRow(vals) => {
+                    let mut stmt = tx.prepare_cached(&cache.upsert_sql)?;
+                    stmt.execute(params_from_iter(vals.iter()))?;
+                }
+                BackupEntry::JsonRow(map) => {
+                    upsert_row(tx, cache, row_id, map, KeyMode::Local, json_bufs, sql_buf)?
+                }
+            }
+        }
+    }
+
+    let mut del_stmt = tx.prepare_cached(SQL_BACKUP_DELETE_ALL)?;
+    del_stmt.execute([])?;
+    Ok(())
+}
+
+/// Replays all matching pending optimistic mutations for currently active slices in `seq ASC` order,
+/// copying each touched base row into `_sync_base_backup` and returning the new in-memory `BackupMap`.
+#[allow(clippy::too_many_arguments)]
+fn apply_pending_overlay_from_mem(
+    tx: &Transaction<'_>,
+    table_stmts: &HashMap<String, TableStmtCache>,
+    active_slices: &HashSet<String>,
+    pending_requests: &HashMap<String, PendingEntry>,
+    json_bufs: &mut Vec<Vec<u8>>,
+    backup_json_buf: &mut Vec<u8>,
+    sql_buf: &mut String,
+    mut include: impl FnMut(&str, &PendingEntry) -> bool,
+) -> Result<BackupMap, SqliteError> {
+    let mut active_entries: Vec<&PendingEntry> = pending_requests
+        .iter()
+        .filter_map(|(rid, entry)| {
+            (include(rid, entry) && active_slices.contains(&entry.slice)).then_some(entry)
+        })
+        .collect();
+
+    if active_entries.is_empty() {
+        return Ok(BackupMap::new());
+    }
+
+    active_entries.sort_unstable_by_key(|e| e.seq);
+
+    let mut next_backup: BackupMap = HashMap::new();
+
+    for entry in active_entries {
+        for op in &entry.ops {
+            if let Some(cache) = table_stmts.get(op.table()) {
+                let already_backed_up = next_backup
+                    .get(&cache.name)
+                    .is_some_and(|m| m.contains_key(op.id()));
+                if !already_backed_up {
+                    let backup_entry =
+                        backup_row_to_db(tx, cache, op.id(), backup_json_buf)?;
+                    next_backup
+                        .entry(cache.name.clone())
+                        .or_default()
+                        .insert(op.id().to_string(), backup_entry);
+                }
+                apply_row_op(tx, cache, op, KeyMode::Local, json_bufs, sql_buf)?;
+            }
+        }
+    }
+    Ok(next_backup)
+}
+
+/// Deletes `(table_name, row_id)` from its typed table ONLY if no active slice still owns it in `_sync_slice_rows`.
+fn delete_if_unowned(
+    tx: &Transaction<'_>,
+    table_stmts: &HashMap<String, TableStmtCache>,
+    table_name: &str,
+    row_id: &str,
+) -> Result<bool, SqliteError> {
+    let still_owned: Option<i64> = {
+        let mut stmt = tx.prepare_cached(SQL_STILL_OWNED)?;
+        stmt.query_row(params![table_name, row_id], |row| row.get(0))
+            .optional()?
+    };
+    if still_owned.is_some() {
+        return Ok(false);
+    }
+    if let Some(cache) = table_stmts.get(table_name) {
+        delete_row(tx, cache, row_id)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn drop_slice_in_tx(
+    tx: &Transaction<'_>,
+    table_stmts: &HashMap<String, TableStmtCache>,
+    slice: &str,
+    pending_requests: &HashMap<String, PendingEntry>,
+    dirty_tables: &mut BTreeSet<String>,
+) -> Result<(), SqliteError> {
+    let owned_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare_cached(SQL_SELECT_SLICE_ROWS)?;
+        let iter = stmt.query_map(params![slice], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut vec = Vec::new();
+        for item in iter {
+            vec.push(item?);
+        }
+        vec
+    };
+
+    {
+        let mut stmt = tx.prepare_cached(SQL_DELETE_SLICE_ROWS_ALL)?;
+        stmt.execute(params![slice])?;
+    }
+
+    for (table_name, row_id) in owned_rows {
+        if delete_if_unowned(tx, table_stmts, &table_name, &row_id)? {
+            dirty_tables.insert(table_name);
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM _sync_cursors WHERE slice = ?1")?;
+        stmt.execute(params![slice])?;
+    }
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM _sync_needs_resync WHERE slice = ?1")?;
+        stmt.execute(params![slice])?;
+    }
+
+    let mut had_pending = false;
+    for entry in pending_requests.values() {
+        if entry.slice == slice {
+            had_pending = true;
+            collect_row_ops_tables(table_stmts, &entry.ops, dirty_tables);
+        }
+    }
+    if had_pending {
+        let mut stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_SLICE)?;
+        stmt.execute(params![slice])?;
+    }
+    Ok(())
+}
+
+fn collect_row_ops_tables(
+    table_stmts: &HashMap<String, TableStmtCache>,
+    ops: &[RowOp],
+    dirty_tables: &mut BTreeSet<String>,
+) {
+    for op in ops {
+        if let Some(cache) = table_stmts.get(op.table()) {
+            dirty_tables.insert(cache.name.clone());
+        }
+    }
+}
+
+/// Precomputed lowercased set of managed synced tables and indexes for O(1) zero-allocation
+/// authorizer checks. Built once on `open*` and rebuilt only inside `apply_schema*`.
+struct ProtectedCatalog {
+    tables: HashSet<String>,
+    indexes: HashSet<String>,
+}
+
+impl ProtectedCatalog {
+    fn from_schema(schema: &SchemaDef) -> Self {
+        let mut tables = HashSet::with_capacity(schema.tables.len());
+        let mut indexes = HashSet::new();
+        for table in &schema.tables {
+            tables.insert(table.name.to_ascii_lowercase());
+            for idx in &table.indexes {
+                indexes.insert(idx.name.to_ascii_lowercase());
+            }
+        }
+        Self { tables, indexes }
+    }
+
+    #[inline]
+    fn is_protected_table(&self, name: &str) -> bool {
+        with_ascii_lower(name, |lower| {
+            self.tables.contains(lower)
+                || lower.starts_with("_sync_")
+                || lower.starts_with("sqlite_")
+        })
+    }
+
+    #[inline]
+    fn is_protected_index(&self, name: &str) -> bool {
+        with_ascii_lower(name, |lower| {
+            self.indexes.contains(lower)
+                || lower.starts_with("_sync_")
+                || lower.starts_with("idx_sync_")
+        })
+    }
+}
+
+#[inline]
+fn with_ascii_lower<R>(name: &str, f: impl FnOnce(&str) -> R) -> R {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 128 && bytes.is_ascii() {
+        let mut buf = [0u8; 128];
+        for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return f(lower);
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    f(&lower)
+}
+
+struct AuthorizerGuard<'a> {
+    conn: &'a mut Connection,
+}
+
+impl Drop for AuthorizerGuard<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
+#[derive(Default)]
+struct AuthorizerState {
+    violation: Option<(String, String)>,
+    touched_tables: BTreeSet<String>,
+    saw_ddl: bool,
+}
+
+impl AuthorizerState {
+    fn reset(&mut self) {
+        self.violation = None;
+        self.touched_tables.clear();
+        self.saw_ddl = false;
+    }
+}
+
+fn is_sqlite_internal_catalog(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sqlite_master")
+        || name.eq_ignore_ascii_case("sqlite_schema")
+        || name.eq_ignore_ascii_case("sqlite_temp_master")
+        || name.eq_ignore_ascii_case("sqlite_temp_schema")
+        || name.eq_ignore_ascii_case("sqlite_sequence")
+}
+
+fn install_local_authorizer<'a>(
+    conn: &'a mut Connection,
+    protected: Arc<ProtectedCatalog>,
+    state: Arc<Mutex<AuthorizerState>>,
+) -> AuthorizerGuard<'a> {
+    {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        st.reset();
+    }
+
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
+        let record_violation = |table: &str, action: &str| {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.violation.is_none() {
+                st.violation = Some((table.to_string(), action.to_string()));
+            }
+        };
+        let record_touched = |table: &str| {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.touched_tables.insert(table.to_string());
+        };
+        let record_ddl = || {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.saw_ddl = true;
+        };
+
+        match ctx.action {
+            AuthAction::Select
+            | AuthAction::Read { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Transaction { .. }
+            | AuthAction::Savepoint { .. }
+            | AuthAction::Recursive
+            | AuthAction::Analyze { .. } => Authorization::Allow,
+
+            AuthAction::Pragma { pragma_name, .. } => {
+                record_ddl();
+                if pragma_name.eq_ignore_ascii_case("writable_schema") {
+                    record_violation(pragma_name, "PRAGMA");
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }
+
+            AuthAction::Attach { filename } => {
+                record_ddl();
+                record_violation(filename, "ATTACH");
+                Authorization::Deny
+            }
+            AuthAction::Detach { database_name } => {
+                record_ddl();
+                record_violation(database_name, "DETACH");
+                Authorization::Deny
+            }
+
+            AuthAction::Insert { table_name } => {
+                if is_sqlite_internal_catalog(table_name) {
+                    Authorization::Allow
+                } else if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "INSERT");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::Update { table_name, .. } => {
+                if is_sqlite_internal_catalog(table_name) {
+                    Authorization::Allow
+                } else if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "UPDATE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::Delete { table_name } => {
+                if is_sqlite_internal_catalog(table_name) {
+                    Authorization::Allow
+                } else if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "DELETE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+
+            AuthAction::CreateTable { table_name } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "CREATE TABLE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::DropTable { table_name } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "DROP TABLE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::AlterTable { table_name, .. } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "ALTER TABLE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::CreateVtable { table_name, .. } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "CREATE VTABLE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::DropVtable { table_name, .. } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "DROP VTABLE");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::CreateIndex {
+                index_name,
+                table_name,
+            }
+            | AuthAction::CreateTempIndex {
+                index_name,
+                table_name,
+            } => {
+                record_ddl();
+                if protected.is_protected_table(table_name)
+                    || protected.is_protected_index(index_name)
+                {
+                    record_violation(table_name, "CREATE INDEX");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::DropIndex {
+                index_name,
+                table_name,
+            }
+            | AuthAction::DropTempIndex {
+                index_name,
+                table_name,
+            } => {
+                record_ddl();
+                if protected.is_protected_table(table_name)
+                    || protected.is_protected_index(index_name)
+                {
+                    record_violation(table_name, "DROP INDEX");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::CreateTrigger { table_name, .. }
+            | AuthAction::CreateTempTrigger { table_name, .. } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "CREATE TRIGGER");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::DropTrigger { table_name, .. }
+            | AuthAction::DropTempTrigger { table_name, .. } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "DROP TRIGGER");
+                    Authorization::Deny
+                } else {
+                    record_touched(table_name);
+                    Authorization::Allow
+                }
+            }
+            AuthAction::CreateTempTable { table_name } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "CREATE TEMP TABLE");
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }
+            AuthAction::DropTempTable { table_name } => {
+                record_ddl();
+                if protected.is_protected_table(table_name) {
+                    record_violation(table_name, "DROP TEMP TABLE");
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }
+            AuthAction::CreateView { view_name }
+            | AuthAction::DropView { view_name }
+            | AuthAction::CreateTempView { view_name }
+            | AuthAction::DropTempView { view_name } => {
+                record_ddl();
+                if protected.is_protected_table(view_name) {
+                    record_violation(view_name, "VIEW");
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }
+            AuthAction::Reindex { index_name } => {
+                record_ddl();
+                if protected.is_protected_table(index_name)
+                    || protected.is_protected_index(index_name)
+                {
+                    record_violation(index_name, "REINDEX");
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }
+            AuthAction::Unknown { code, arg1, .. } => {
+                record_ddl();
+                record_violation(arg1.unwrap_or("unknown"), &format!("UNKNOWN({code})"));
+                Authorization::Deny
+            }
+            _ => {
+                record_ddl();
+                record_violation("unknown", "UNKNOWN");
+                Authorization::Deny
+            }
+        }
+    }));
+
+    AuthorizerGuard { conn }
+}
+
+fn json_param_to_sql<'a>(value: &'a JsonValue) -> Result<ToSqlOutput<'a>, SqliteError> {
+    match value {
+        JsonValue::Null => Ok(ToSqlOutput::Owned(RusqliteValue::Null)),
+        JsonValue::Bool(b) => Ok(ToSqlOutput::Owned(RusqliteValue::Integer(if *b {
+            1
+        } else {
+            0
+        }))),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(ToSqlOutput::Owned(RusqliteValue::Integer(i)))
+            } else if let Some(u) = n.as_u64() {
+                match i64::try_from(u) {
+                    Ok(i) => Ok(ToSqlOutput::Owned(RusqliteValue::Integer(i))),
+                    Err(_) => Ok(ToSqlOutput::Owned(RusqliteValue::Real(u as f64))),
+                }
+            } else if let Some(f) = n.as_f64() {
+                Ok(ToSqlOutput::Owned(RusqliteValue::Real(f)))
+            } else {
+                Ok(ToSqlOutput::Owned(RusqliteValue::Null))
+            }
+        }
+        JsonValue::String(s) => Ok(ToSqlOutput::Borrowed(ValueRef::Text(s.as_bytes()))),
+        JsonValue::Array(_) | JsonValue::Object(_) => Ok(ToSqlOutput::Owned(RusqliteValue::Text(
+            serde_json::to_string(value)?,
+        ))),
+    }
+}

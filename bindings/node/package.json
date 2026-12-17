@@ -1,0 +1,32 @@
+{
+  "name": "@warpsync/node",
+  "version": "0.1.0",
+  "description": "Node.js and Electron N-API native bindings for WarpSync",
+  "license": "MIT",
+  "repository": "https://github.com/eddiew/warpsync",
+  "main": "./index.cjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    }
+  },
+  "files": [
+    "index.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "loader.cjs",
+    "prebuilds"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "cargo build -p warpsync-napi",
+    "build:release": "cargo build --release -p warpsync-napi",
+    "test": "node ./test.mjs"
+  }
+}

@@ -1,0 +1,23 @@
+replication:
+  connections:
+    - type: postgresql
+      uri: !env PS_DATABASE_URL
+      sslmode: disable
+storage:
+  type: postgresql
+  uri: !env PS_STORAGE_DATABASE_URL
+  sslmode: disable
+port: 8080
+sync_config:
+  path: sync-config.yaml
+client_auth:
+  jwks_uri: !env PS_JWKS_URL
+  allow_local_jwks: true
+  audience: ['warpsync-bench-powersync']
+telemetry:
+  disable_telemetry_sharing: true
+api:
+  tokens: [!env PS_ADMIN_TOKEN]
+  parameters:
+    max_parameter_query_results: 20000
+    max_buckets_per_connection: 5000

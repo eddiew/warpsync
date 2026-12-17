@@ -1,0 +1,104 @@
+# WarpSync Contract
+
+A local-first, database-agnostic sync engine in Rust with machine-checked Lean 4 protocol proofs and deterministic simulation testing.
+
+## 1. Boundaries
+
+**Inside WarpSync:**
+- Server-to-client replication of committed relational state into local typed SQLite tables.
+- Consistent server snapshots for initial sync and catch-up past log retention.
+- Live WebSocket delta fan-out with per-slice cursors.
+- Declarative local SQLite schema management (typed tables, optional column `source_name` aliasing, no JSON blobs).
+- Authorizer-guarded co-located local/FTS5 writes (`execute_local`) and batched table change notifications (`subscribe_tables`).
+- Reactive local query subscriptions over SQLite.
+- Built-in Zero-style optimistic overlay and mutation lifecycle with atomic `request_id` reconciliation.
+
+**Outside WarpSync:**
+- **Command execution, business validation, and write authorization:** Clients submit named commands to the application server, which validates and commits them to the database.
+- **Collaborative rich text:** Yjs / Hocuspocus.
+- **Large blobs and cold archives:** Object storage (R2/S3) and local file caches.
+- **Ephemeral high-frequency streaming:** Live in-progress token or tool deltas over WebSocket.
+
+## 2. Core Primitives
+
+- **Slice (`SliceId`):** The single uniform sync and authorization unit (for example `workspace:<id>`, `space:<id>`, `user:<id>`, or `catalog:global`). There is no separate "on-demand" slice type; every slice uses the same protocol and storage path. Moving a row emits `delete` on the old slice and `upsert` on the new slice. Losing access emits `SliceRevoked`.
+- **Per-Slice Cursors:** Opaque monotonic `(slice_id, cursor)` pairs. Clients work unchanged across single-node Postgres, sharded Postgres, or an in-memory per-workspace engine.
+- **Atomic Transactions:** Server transactions (`tx_id`) apply atomically to local SQLite and optionally carry a `request_id` for optimistic reconciliation.
+
+## 3. Wire Protocol
+
+All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
+
+**Client → Server:**
+- `Hello { token, client_id, protocol_version }`
+- `Subscribe { slices: [{ slice, cursor?, priority? }] }` — requests live sync (and catch-up or snapshot) for one or more slices. Lower `priority` syncs first (`0` is highest). No per-slice `grant_token` is passed on the wire.
+- `Unsubscribe { slices }` — stops live delivery for the listed slices.
+
+**Server → Client:**
+- `Ready { slices_granted, expires_at_ms }`
+- `SnapshotBegin { slice, cursor }` / `SnapshotChunk { slice, table, rows }` / `SnapshotEnd { slice, cursor, settled_request_ids? }`
+- `Tx { slice, cursor, tx_id, request_id?, ops }`
+- `SliceRevoked { slice }` — access lost; the client drops local rows, cursor, and pending optimistic ops for `slice` (keeping any row still owned by another active slice).
+- `ResyncRequired { slice }` — client cursor fell behind outbox retention; the client requests a fresh snapshot.
+- `Error { code, message }`
+
+## 4. Subscription & Local Cache Semantics
+
+Clients expose two subscription commands (`subscribe` and `unsubscribe`) plus explicit local cache reclamation (`evictSlice` or an optional `ttl`):
+
+- **`subscribe(slice, opts?)`:** Adds `slice` to the active set and syncs from its stored cursor (or fetches a snapshot if none exists).
+- **`unsubscribe(slice)`:** Stops live updates from the server but keeps local rows and the slice cursor on disk, so re-subscribing later catches up incrementally.
+- **`evictSlice(slice)` / optional `ttl`:** Explicitly deletes local rows (not owned by another slice) and clears the stored cursor to reclaim disk space.
+
+## 5. Authorization
+
+- **Default (recommended):** Clients present an **identity-only JWT (`{ sub, exp }`)** in `Hello`. On `Subscribe`, `warpsync-server` runs the configured per-prefix or exact `slice_auth_sql` check (`SELECT EXISTS (...)`) against Postgres and caches the decision in a bounded TTL auth cache (`auth_cache_ttl_secs`, `auth_cache_max_entries`).
+- **Immediate revocation:** Calling `POST /internal/revoke` with `{ "slice": "<slice>", "client_id"?: "<id>" }` drops active subscriptions (sending `SliceRevoked`) and invalidates matching auth cache entries immediately.
+- **Stateless capability JWTs:** Tokens carrying `{ sub, slices, exp }` are also supported when you prefer granting the allowed slice list at token-mint time without DB auth queries.
+
+## 6. Storage Adapter & Postgres Capture
+
+All server database access sits behind the DB-agnostic `ChangeSource` / `AsyncChangeSource` trait:
+- `read_changes(slice, after_cursor, limit)` → committed transactions strictly after `after_cursor`, or `CursorExpired`
+- `read_snapshot(slice)` → `(cursor, rows)` from a consistent point-in-time read
+- `tail_committed(after_watermark, limit)` → newly committed transactions for live WebSocket fan-out
+
+### Postgres Capture & ACID Guarantees
+
+- **Managed statement-level triggers (default for Postgres):** `apply_capture_triggers` installs versioned, hash-tracked statement-level triggers on synced tables (checked at startup with `verify_capture_triggers`, tracked in `sync_trigger_meta`). Triggers capture inserts, updates, deletes, slice moves (`delete` old slice + `upsert` new slice), and `filter_sql` predicate transitions automatically into `sync_outbox(xid, slice, ops, request_id)` and `sync_settled_requests(slice, request_id, xid)`.
+- **PgBouncer-safe request attribution:** Application transactions tag optimistic writes with `SET LOCAL warpsync.request_id` (`withRequestId` / `setRequestId` in `@warpsync/server-sdk`), and can mute triggers during bulk backfills with `SET LOCAL warpsync.suppress_outbox = '1'` (`suppressOutbox`).
+- **Wakeups:** Triggers call `pg_notify('warpsync_wakeup', '')` when `notify_on_write` is enabled, waking `LISTEN warpsync_wakeup` on `warpsync-server`. High-concurrency write clusters can disable `notify_on_write` and rely on `POST /internal/wakeup` or the fallback poll.
+- **Explicit writes:** Non-Postgres backends or services that prefer manual outbox writes can call `write_tx` (`writeSyncOutbox` / `TxOutboxCollector`) inside their transaction.
+- **Commit-order safety (`pg_snapshot_xmin`):** Tailers and slice readers only expose rows with `xid < pg_snapshot_xmin(pg_current_snapshot())`, so out-of-order commits can never be skipped.
+
+## 7. Table & Column Projection
+
+WarpSync splits projection cleanly between server and client so each side does one job:
+
+- **Server projection (`TableConfig`):** Runs in Postgres during snapshots and capture triggers before bytes hit the wire.
+  - `table`: physical Postgres table name.
+  - `target_table` (optional): logical table name emitted on the wire (defaults to `table`). Use it both for table renames and vertical splits (for example projecting `items` into `items` metadata and `itemContents` payloads).
+  - `columns`: list of columns to emit.
+  - `column_expressions` (optional): per-column SQL expressions keyed by column name (for example truncating a preview column with `substring("body", 1, 500)`).
+- **Client projection (`TableDef` / `ColumnDef`):** Runs when writing rows into local SQLite.
+  - `TableDef.name`: local SQLite table name, matching the server's effective `target_table` 1:1.
+  - `ColumnDef.source_name` (optional): maps a wire column name to a different local SQLite column name (for example `snake_case` → `camelCase`).
+  - `ColumnDef.col_type`: typed SQLite storage (`Text`, `Integer`, `Real`, `Boolean`, `Json`, `Blob`), with automatic ISO-8601 `timestamptz` → epoch-millisecond coercion for `Real` and `Integer` columns.
+
+## 8. Local SQLite Client
+
+- **Raw typed tables:** Synced rows live directly in declared typed SQLite tables (`TEXT`, `INTEGER`, `REAL`, `BOOLEAN`, `JSON_TEXT`, `BLOB`) with secondary indexes. `apply_schema_sliced` migrates schemas safely without losing unaffected slices.
+- **Column aliasing:** Columns accept an optional `source_name` so local SQLite column names can differ from wire names while table names match the server's `target_table` 1:1.
+- **Co-located local tables & FTS5:** `execute_local` runs caller SQL inside the same SQLite database behind a SQLite authorizer that blocks direct writes to synced tables and `_sync_*` metadata while allowing local tables, caches, and FTS5 indexes.
+- **Reactive updates:** Applications can watch specific queries or subscribe to batched dirty-table notifications via `subscribe_tables`.
+
+## 9. Optimistic Overlay (Zero-Style)
+
+1. The client stores `request_id`, `slice`, and local ops in `_sync_pending`, backs up overwritten base rows in `_sync_base_backup`, and overlays them directly on the typed tables.
+2. When the committed server transaction carrying `request_id` arrives (or a snapshot lists `request_id` in `settled_request_ids`), the client applies authoritative rows, removes `_sync_pending[request_id]`, and rebases remaining in-flight mutations in one atomic SQLite transaction.
+3. On permanent server rejection, the client removes `_sync_pending[request_id]` and rolls back its overlay cleanly.
+
+## 10. Verification
+
+- **Lean 4 proofs (`lean/WarpSync/`):** Zero-`sorry` proofs of `xmin` commit completeness, snapshot + delta convergence, optimistic `request_id` convergence, and slice revocation safety.
+- **Deterministic Simulation Testing (`crates/warpsync-sim`):** Seeded fuzzer injecting out-of-order commits, WebSocket drops, frame duplicates, outbox truncation, slice revocations, and optimistic collisions and rejections.

@@ -1,0 +1,683 @@
+use crate::auth::{AuthError, SliceAuthorizer, TokenVerifier};
+use crate::hub::{AsyncSyncHub, OutboundFrame};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::future::join_all;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use warpsync_protocol::{ClientFrame, ServerFrame, SliceId, PROTOCOL_VERSION};
+
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_EXPIRY_SLEEP_CHUNK_MS: u64 = 86_400_000; // 24h
+
+/// Asynchronous readiness probe callback invoked by `GET /readyz`.
+pub type ReadinessCheck =
+    Arc<dyn Fn() -> warpsync_protocol::BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// Configuration for the Axum HTTP + WebSocket sync server.
+#[derive(Debug, Clone, Default)]
+pub struct ServerConfig {
+    /// Optional shared bearer secret required by `/internal/wakeup` and `/internal/revoke`.
+    pub internal_secret: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    hub: Arc<AsyncSyncHub>,
+    auth: Arc<dyn TokenVerifier>,
+    config: Arc<ServerConfig>,
+    readiness: Option<ReadinessCheck>,
+    slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeRequest {
+    slice: String,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OkResponse {
+    ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct ReadyErrorResponse {
+    status: &'static str,
+    error: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorResponse {
+    error: &'static str,
+}
+
+/// Builds the Axum [`Router`] serving:
+/// - `GET /sync/ws` — WarpSync WebSocket endpoint
+/// - `POST /internal/wakeup` — Post-commit tailer nudge
+/// - `POST /internal/revoke` — Immediate slice revocation
+/// - `GET /healthz` — Liveness probe
+/// - `GET /readyz` — Readiness probe (returns `200 OK` when no readiness check is configured)
+/// - `GET /metrics` — JSON snapshot of hub gauges and counters (no user data)
+pub fn build_router(
+    hub: Arc<AsyncSyncHub>,
+    auth: Arc<dyn TokenVerifier>,
+    config: ServerConfig,
+) -> Router {
+    build_router_with_readiness(hub, auth, config, None)
+}
+
+/// Builds the Axum [`Router`] with an optional asynchronous [`ReadinessCheck`] for `GET /readyz`.
+///
+/// Serves:
+/// - `GET /sync/ws` — WarpSync WebSocket endpoint
+/// - `POST /internal/wakeup` — Post-commit tailer nudge (bearer-protected when `internal_secret` is set)
+/// - `POST /internal/revoke` — Immediate slice revocation (bearer-protected when `internal_secret` is set)
+/// - `GET /healthz` — Liveness probe
+/// - `GET /readyz` — Readiness probe invoking `readiness` when provided
+/// - `GET /metrics` — Unauthenticated numeric hub gauges/counters (zero user data)
+pub fn build_router_with_readiness(
+    hub: Arc<AsyncSyncHub>,
+    auth: Arc<dyn TokenVerifier>,
+    config: ServerConfig,
+    readiness: Option<ReadinessCheck>,
+) -> Router {
+    build_router_with_authorizer(hub, auth, config, readiness, None)
+}
+
+/// Builds the Axum [`Router`] with an optional [`ReadinessCheck`] and an optional dynamic
+/// [`SliceAuthorizer`] (used to authorize slices for identity-only JWTs on `Subscribe`).
+pub fn build_router_with_authorizer(
+    hub: Arc<AsyncSyncHub>,
+    auth: Arc<dyn TokenVerifier>,
+    config: ServerConfig,
+    readiness: Option<ReadinessCheck>,
+    slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
+) -> Router {
+    let state = AppState {
+        hub,
+        auth,
+        config: Arc::new(config),
+        readiness,
+        slice_authorizer,
+    };
+
+    Router::new()
+        .route("/sync/ws", get(ws_handler))
+        .route("/internal/wakeup", post(wakeup_handler))
+        .route("/internal/revoke", post(revoke_handler))
+        .route("/healthz", get(healthz_handler))
+        .route("/readyz", get(readyz_handler))
+        .route("/metrics", get(metrics_handler))
+        .with_state(state)
+}
+
+async fn healthz_handler() -> impl IntoResponse {
+    (StatusCode::OK, Json(HealthResponse { status: "ok" }))
+}
+
+async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
+    if let Some(check) = &state.readiness {
+        if let Err(err) = check().await {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(
+                    serde_json::to_value(ReadyErrorResponse {
+                        status: "not_ready",
+                        error: err,
+                    })
+                    .unwrap(),
+                ),
+            );
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(HealthResponse { status: "ready" }).unwrap()),
+    )
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    (StatusCode::OK, Json(state.hub.metrics()))
+}
+
+async fn wakeup_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_internal_auth(&headers, state.config.internal_secret.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::to_value(ErrorResponse { error: "unauthorized" }).unwrap()),
+        );
+    }
+    state.hub.notify_wakeup();
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(OkResponse { ok: true }).unwrap()),
+    )
+}
+
+async fn revoke_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeRequest>,
+) -> impl IntoResponse {
+    if !check_internal_auth(&headers, state.config.internal_secret.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::to_value(ErrorResponse { error: "unauthorized" }).unwrap()),
+        );
+    }
+    let slice = SliceId::new(body.slice);
+    if let Some(ref authorizer) = state.slice_authorizer {
+        authorizer.invalidate_slice(&slice);
+    }
+    match body.client_id {
+        Some(client_id) => {
+            state.hub.revoke_slice(&client_id, &slice);
+        }
+        None => {
+            state.hub.revoke_slice_all(&slice);
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(OkResponse { ok: true }).unwrap()),
+    )
+}
+
+fn check_internal_auth(headers: &HeaderMap, expected_secret: Option<&str>) -> bool {
+    let Some(expected) = expected_secret else {
+        return true;
+    };
+    let Some(raw) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(value) = raw.to_str() else {
+        return false;
+    };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+struct DisconnectGuard {
+    hub: Arc<AsyncSyncHub>,
+    client_id: String,
+    connection_id: u64,
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        self.hub
+            .disconnect_client_connection(&self.client_id, self.connection_id);
+    }
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    // 1. Handshake: wait for ClientFrame::Hello.
+    let hello = match read_hello(&mut ws_rx, &mut ws_tx).await {
+        Some(hello) => hello,
+        None => return,
+    };
+
+    let (token, client_id, protocol_version) = hello;
+
+    if protocol_version != PROTOCOL_VERSION {
+        let _ = send_ws_frame(
+            &mut ws_tx,
+            &ServerFrame::Error {
+                code: "unsupported_protocol".into(),
+                message: format!(
+                    "unsupported protocol version {protocol_version}; expected {PROTOCOL_VERSION}"
+                ),
+            },
+        )
+        .await;
+        let _ = ws_tx.send(Message::Close(None)).await;
+        return;
+    }
+
+    if client_id.is_empty() {
+        let _ = send_ws_frame(
+            &mut ws_tx,
+            &ServerFrame::Error {
+                code: "invalid_client_id".into(),
+                message: "client_id must be non-empty".into(),
+            },
+        )
+        .await;
+        let _ = ws_tx.send(Message::Close(None)).await;
+        return;
+    }
+
+    let claims = match state.auth.verify(&token) {
+        Ok(claims) => claims,
+        Err(AuthError::Expired) => {
+            let _ = send_ws_frame(
+                &mut ws_tx,
+                &ServerFrame::Error {
+                    code: "token_expired".into(),
+                    message: "authentication token expired".into(),
+                },
+            )
+            .await;
+            let _ = ws_tx.send(Message::Close(None)).await;
+            return;
+        }
+        Err(err) => {
+            let _ = send_ws_frame(
+                &mut ws_tx,
+                &ServerFrame::Error {
+                    code: "unauthorized".into(),
+                    message: err.to_string(),
+                },
+            )
+            .await;
+            let _ = ws_tx.send(Message::Close(None)).await;
+            return;
+        }
+    };
+
+    if now_epoch_ms() >= claims.expires_at_ms {
+        let _ = send_ws_frame(
+            &mut ws_tx,
+            &ServerFrame::Error {
+                code: "token_expired".into(),
+                message: "authentication token expired".into(),
+            },
+        )
+        .await;
+        let _ = ws_tx.send(Message::Close(None)).await;
+        return;
+    }
+
+    // 2. Register client with hub (queues ServerFrame::Ready) and guard cleanup on exit/drop.
+    let conn = state
+        .hub
+        .connect_client_raw(client_id.clone(), claims.slices, claims.expires_at_ms);
+    let _disconnect_guard = DisconnectGuard {
+        hub: Arc::clone(&state.hub),
+        client_id: client_id.clone(),
+        connection_id: conn.connection_id,
+    };
+
+    // 3. Run the outbound writer concurrently with inbound frame handling so snapshots larger
+    //    than `client_queue_capacity` stream smoothly with backpressure instead of blocking
+    //    their own reader loop.
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Message>(16);
+    let mut outbound_rx = conn.rx;
+    let expires_at_ms = claims.expires_at_ms;
+
+    let writer_fut = async move {
+        let expiry_sleep = tokio::time::sleep(next_expiry_sleep(expires_at_ms));
+        tokio::pin!(expiry_sleep);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut expiry_sleep => {
+                    if now_epoch_ms() >= expires_at_ms {
+                        let _ = send_ws_frame(
+                            &mut ws_tx,
+                            &ServerFrame::Error {
+                                code: "token_expired".into(),
+                                message: "authentication token expired".into(),
+                            },
+                        )
+                        .await;
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                    expiry_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + next_expiry_sleep(expires_at_ms));
+                }
+                maybe_ctrl = ctrl_rx.recv() => {
+                    match maybe_ctrl {
+                        Some(msg) => {
+                            if tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                }
+                maybe_frame = outbound_rx.recv() => {
+                    match maybe_frame {
+                        Some(OutboundFrame::RawJson(raw)) => {
+                            if send_ws_text(&mut ws_tx, raw.as_ref()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(OutboundFrame::Frame(frame)) => {
+                            if send_ws_frame(&mut ws_tx, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let reader_fut = async {
+        while let Some(msg_res) = ws_rx.next().await {
+            match msg_res {
+                Ok(Message::Text(text)) => {
+                    match serde_json::from_str::<ClientFrame>(text.as_str()) {
+                        Ok(ClientFrame::Subscribe { slices }) => {
+                            if slices.is_empty() {
+                                continue;
+                            }
+                            let Some(ref authorizer) = state.slice_authorizer else {
+                                state.hub.subscribe(&client_id, slices).await;
+                                continue;
+                            };
+                            let Some(already_granted_mask) =
+                                state.hub.all_slices_granted(&client_id, &slices)
+                            else {
+                                state.hub.subscribe(&client_id, slices).await;
+                                continue;
+                            };
+
+                            let mut unique_to_check: Vec<SliceId> = Vec::new();
+                            let mut seen_to_check: HashSet<&SliceId> = HashSet::new();
+                            for (sub, &granted) in slices.iter().zip(&already_granted_mask) {
+                                if !granted && seen_to_check.insert(&sub.slice) {
+                                    unique_to_check.push(sub.slice.clone());
+                                }
+                            }
+                            drop(seen_to_check);
+
+                            let results = join_all(
+                                unique_to_check
+                                    .iter()
+                                    .map(|slice| authorizer.authorize(&claims.subject, slice)),
+                            )
+                            .await;
+                            let auth_map: HashMap<SliceId, Result<bool, AuthError>> =
+                                unique_to_check.into_iter().zip(results).collect();
+
+                            let mut newly_granted = Vec::new();
+                            let mut allowed_subs = Vec::with_capacity(slices.len());
+                            let mut direct_frames: Vec<ServerFrame> = Vec::new();
+
+                            for (sub, already_granted) in
+                                slices.into_iter().zip(already_granted_mask)
+                            {
+                                if already_granted {
+                                    allowed_subs.push(sub);
+                                } else {
+                                    match auth_map.get(&sub.slice) {
+                                        Some(Ok(true)) => {
+                                            if !newly_granted.contains(&sub.slice) {
+                                                newly_granted.push(sub.slice.clone());
+                                            }
+                                            allowed_subs.push(sub);
+                                        }
+                                        Some(Ok(false)) => {
+                                            if sub.cursor.is_some() {
+                                                direct_frames.push(ServerFrame::SliceRevoked {
+                                                    slice: sub.slice,
+                                                });
+                                            } else {
+                                                allowed_subs.push(sub);
+                                            }
+                                        }
+                                        Some(Err(err)) => {
+                                            direct_frames.push(ServerFrame::Error {
+                                                code: "auth_error".into(),
+                                                message: format!(
+                                                    "authorization failed for slice {:?}: {err}",
+                                                    sub.slice
+                                                ),
+                                            });
+                                        }
+                                        None => {
+                                            allowed_subs.push(sub);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !newly_granted.is_empty() {
+                                state.hub.grant_slices(
+                                    &client_id,
+                                    &newly_granted,
+                                    expires_at_ms,
+                                );
+                            }
+
+                            for frame in direct_frames {
+                                state.hub.send_frame(&client_id, frame);
+                            }
+
+                            if !allowed_subs.is_empty() {
+                                state.hub.subscribe(&client_id, allowed_subs).await;
+                            }
+                        }
+                        Ok(ClientFrame::Unsubscribe { slices }) => {
+                            state.hub.unsubscribe(&client_id, &slices);
+                        }
+                        Ok(ClientFrame::Hello { .. }) => {
+                            if send_ctrl_frame(
+                                &ctrl_tx,
+                                &ServerFrame::Error {
+                                    code: "unexpected_hello".into(),
+                                    message: "client already authenticated".into(),
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if send_ctrl_frame(
+                                &ctrl_tx,
+                                &ServerFrame::Error {
+                                    code: "invalid_frame".into(),
+                                    message: err.to_string(),
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    if ctrl_tx.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(Message::Binary(_)) => {
+                    if send_ctrl_frame(
+                        &ctrl_tx,
+                        &ServerFrame::Error {
+                            code: "invalid_frame".into(),
+                            message: "expected JSON text frame".into(),
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = writer_fut => {}
+        _ = reader_fut => {}
+    }
+}
+
+async fn send_ctrl_frame(
+    ctrl_tx: &tokio::sync::mpsc::Sender<Message>,
+    frame: &ServerFrame,
+) -> Result<(), ()> {
+    let text = serde_json::to_string(frame).map_err(|_| ())?;
+    ctrl_tx
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn read_hello(
+    ws_rx: &mut futures_util::stream::SplitStream<WebSocket>,
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+) -> Option<(String, String, u32)> {
+    let deadline = tokio::time::Instant::now() + WS_HANDSHAKE_TIMEOUT;
+    loop {
+        let next = tokio::time::timeout_at(deadline, ws_rx.next()).await;
+        match next {
+            Err(_) => {
+                let _ = send_ws_frame(
+                    ws_tx,
+                    &ServerFrame::Error {
+                        code: "handshake_timeout".into(),
+                        message: "timed out waiting for hello frame".into(),
+                    },
+                )
+                .await;
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return None;
+            }
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                    return None;
+                }
+            }
+            Ok(Some(Ok(Message::Pong(_)))) => {}
+            Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<ClientFrame>(text.as_str()) {
+                Ok(ClientFrame::Hello {
+                    token,
+                    client_id,
+                    protocol_version,
+                }) => return Some((token, client_id, protocol_version)),
+                Ok(_) => {
+                    let _ = send_ws_frame(
+                        ws_tx,
+                        &ServerFrame::Error {
+                            code: "expected_hello".into(),
+                            message: "first frame must be hello".into(),
+                        },
+                    )
+                    .await;
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    return None;
+                }
+                Err(err) => {
+                    let _ = send_ws_frame(
+                        ws_tx,
+                        &ServerFrame::Error {
+                            code: "invalid_frame".into(),
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    return None;
+                }
+            },
+            Ok(Some(Ok(Message::Binary(_)))) => {
+                let _ = send_ws_frame(
+                    ws_tx,
+                    &ServerFrame::Error {
+                        code: "invalid_frame".into(),
+                        message: "expected JSON text hello frame".into(),
+                    },
+                )
+                .await;
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return None;
+            }
+            Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => return None,
+        }
+    }
+}
+
+async fn send_ws_text(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    text: &str,
+) -> Result<(), ()> {
+    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
+async fn send_ws_frame(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    frame: &ServerFrame,
+) -> Result<(), ()> {
+    let text = serde_json::to_string(frame).map_err(|_| ())?;
+    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into())))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn next_expiry_sleep(expires_at_ms: u64) -> Duration {
+    let remaining = expires_at_ms.saturating_sub(now_epoch_ms());
+    Duration::from_millis(remaining.min(MAX_EXPIRY_SLEEP_CHUNK_MS))
+}

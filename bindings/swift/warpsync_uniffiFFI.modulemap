@@ -1,0 +1,4 @@
+module warpsync_uniffiFFI {
+    header "warpsync_uniffiFFI.h"
+    export *
+}

@@ -1,0 +1,13 @@
+target/
+/lean/.lake
+.DS_Store
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.node
+bindings/node/prebuilds/
+bindings/node/warpsync_napi.node
+bindings/node/warpsync.node
+.cargo/config.toml
+scripts/env.local.sh
+benchmarks/vs-powersync/last-results.json

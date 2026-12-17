@@ -1,0 +1,6 @@
+name = "warpsync"
+version = "0.1.0"
+defaultTargets = ["WarpSync"]
+
+[[lean_lib]]
+name = "WarpSync"

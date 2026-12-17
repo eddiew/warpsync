@@ -1,0 +1,2035 @@
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
+use warpsync_client::{
+    AuthSession, ClientError, ConnectionState, FnTokenProvider, QuerySubscription, SliceOptions,
+    StaticTokenProvider, TableChangeEvent, WarpSyncClient, WarpSyncClientConfig,
+};
+use warpsync_protocol::{
+    AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RequestId, RowMap, RowOp, SliceId,
+    SliceSnapshot, SourceError,
+};
+use warpsync_server::{
+    build_router, AsyncSyncHub, Hs256JwtAuth, HubConfig, InMemorySourceAdapter, ServerConfig,
+    SyncSourceAdapter,
+};
+use warpsync_sqlite::{ColumnDef, ColumnType, IndexDef, SchemaDef, SqliteError, TableDef};
+
+const JWT_SECRET: &str = "warpsync-phase4-client-test-secret";
+
+struct TestServer {
+    addr: SocketAddr,
+    hub: Arc<AsyncSyncHub>,
+    tailer_shutdown: watch::Sender<bool>,
+    tailer_handle: JoinHandle<()>,
+    server_shutdown: watch::Sender<bool>,
+    server_handle: JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(
+        addr: SocketAddr,
+        adapter: InMemorySourceAdapter,
+        auth: Hs256JwtAuth,
+    ) -> Self {
+        Self::start_with_source(addr, Arc::new(adapter), auth).await
+    }
+
+    async fn start_with_source(
+        addr: SocketAddr,
+        source: Arc<dyn AsyncChangeSource>,
+        auth: Hs256JwtAuth,
+    ) -> Self {
+        let hub = Arc::new(AsyncSyncHub::new(
+            source,
+            HubConfig {
+                fallback_poll_interval: Duration::from_millis(50),
+                ..HubConfig::default()
+            },
+        ));
+        let (tailer_shutdown, tailer_rx) = watch::channel(false);
+        let tailer_handle = Arc::clone(&hub).spawn_tailer(tailer_rx);
+
+        let router = build_router(Arc::clone(&hub), Arc::new(auth), ServerConfig::default());
+
+        let listener = bind_with_retry(addr).await;
+        let bound_addr = listener.local_addr().expect("local_addr");
+
+        let (server_shutdown, mut server_rx) = watch::channel(false);
+        let server_handle = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = server_rx.wait_for(|&stop| stop).await;
+                })
+                .await
+                .expect("axum serve failed");
+        });
+
+        Self {
+            addr: bound_addr,
+            hub,
+            tailer_shutdown,
+            tailer_handle,
+            server_shutdown,
+            server_handle,
+        }
+    }
+
+    fn ws_url(&self) -> String {
+        format!("ws://{}/sync/ws", self.addr)
+    }
+
+    async fn shutdown(self, client_ids: &[&str]) {
+        for cid in client_ids {
+            self.hub.disconnect_client(cid);
+        }
+        let _ = self.server_shutdown.send(true);
+        let _ = self.tailer_shutdown.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.server_handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.tailer_handle).await;
+    }
+}
+
+async fn bind_with_retry(addr: SocketAddr) -> TcpListener {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return listener,
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("failed to bind {addr}: {err}"),
+        }
+    }
+}
+
+fn tasks_schema() -> SchemaDef {
+    SchemaDef::new(vec![TableDef::new(
+        "tasks",
+        vec![
+            ColumnDef::new("id", ColumnType::Text, false),
+            ColumnDef::new("title", ColumnType::Text, false),
+            ColumnDef::new("done", ColumnType::Boolean, false).with_default("0"),
+        ],
+        vec![IndexDef::new("idx_tasks_done", vec!["done".into()], false)],
+    )])
+}
+
+fn task_row(id: &str, title: &str, done: bool) -> RowMap {
+    let mut m = RowMap::new();
+    m.insert("id".into(), json!(id));
+    m.insert("title".into(), json!(title));
+    m.insert("done".into(), json!(done));
+    m
+}
+
+async fn recv_until(
+    sub: &mut QuerySubscription,
+    timeout: Duration,
+    mut predicate: impl FnMut(&[RowMap]) -> bool,
+) -> Vec<RowMap> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rows = tokio::time::timeout(remaining, sub.recv())
+            .await
+            .expect("timed out waiting for reactive subscription update")
+            .expect("reactive subscription closed unexpectedly");
+        if predicate(&rows) {
+            return rows;
+        }
+    }
+}
+
+async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for condition"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn cold_sync_live_delta_and_reactive_subscription() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:ws1");
+
+    // Seed initial snapshot row before client connects.
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row: task_row("t1", "Initial task", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+
+    let token = auth
+        .sign_for_duration("user-1", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("client.sqlite");
+    let config = WarpSyncClientConfig {
+        ws_url: server.ws_url(),
+        client_id: "client-cold-sync".into(),
+        db_path: Some(db_path.clone()),
+        ..WarpSyncClientConfig::default()
+    };
+
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert!(db_path.exists());
+
+    // Verify initial snapshot via direct SQL query.
+    let rows = client
+        .query("SELECT id, title, done FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], json!("t1"));
+    assert_eq!(rows[0]["title"], json!("Initial task"));
+    assert_eq!(rows[0]["done"], json!(false));
+
+    // Register reactive QuerySubscription and verify immediate initial emission.
+    let mut sub = client
+        .subscribe_query("SELECT id, title, done FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["id"], json!("t1"));
+
+    // Commit live transaction and nudge hub tailer.
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t2".into(),
+            row: task_row("t2", "Live delta task", true),
+        }],
+    );
+    server.hub.notify_wakeup();
+
+    // Reactive subscription receives updated rows immediately.
+    let updated = recv_until(&mut sub, Duration::from_secs(3), |rows| rows.len() == 2).await;
+    assert_eq!(updated[1]["id"], json!("t2"));
+    assert_eq!(updated[1]["title"], json!("Live delta task"));
+    assert_eq!(updated[1]["done"], json!(true));
+
+    // Verify helper inspection APIs and optimistic rejection rollback.
+    assert_eq!(client.active_slices().await.unwrap(), vec![slice.clone()]);
+    assert_eq!(client.read_all_rows().await.unwrap().len(), 2);
+
+    let rejected_req = RequestId::new("req-reject-1");
+    client
+        .mutate_optimistic(
+            rejected_req.clone(),
+            slice.clone(),
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t-temp".into(),
+                row: task_row("t-temp", "Will be rolled back", false),
+            }],
+        )
+        .await
+        .unwrap();
+    let with_temp = recv_until(&mut sub, Duration::from_secs(2), |rows| rows.len() == 3).await;
+    assert!(with_temp.iter().any(|r| r["id"] == json!("t-temp")));
+    assert_eq!(client.pending_count().await.unwrap(), 1);
+
+    client.reject_mutation(&rejected_req).await.unwrap();
+    let rolled_back = recv_until(&mut sub, Duration::from_secs(2), |rows| rows.len() == 2).await;
+    assert!(!rolled_back.iter().any(|r| r["id"] == json!("t-temp")));
+    assert_eq!(client.pending_count().await.unwrap(), 0);
+
+    // Drop subscription cleanly and shut down client.
+    drop(sub);
+    client.shutdown().await.unwrap();
+    assert_eq!(client.status().state, ConnectionState::Disconnected);
+
+    server.shutdown(&["client-cold-sync"]).await;
+}
+
+#[tokio::test]
+async fn server_restart_offline_optimistic_and_auto_reconnect() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:restart");
+
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row: task_row("t1", "Before restart", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server1 = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+    let addr = server1.addr;
+
+    let token = auth
+        .sign_for_duration("user-restart", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+
+    let dir = TempDir::new().unwrap();
+    let config = WarpSyncClientConfig {
+        ws_url: server1.ws_url(),
+        client_id: "client-restart".into(),
+        db_path: Some(dir.path().join("restart.sqlite")),
+        initial_backoff: Duration::from_millis(40),
+        max_backoff: Duration::from_millis(200),
+        ..WarpSyncClientConfig::default()
+    };
+
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(client.cursor(&slice).await.unwrap(), Some(1));
+
+    let mut sub = client
+        .subscribe_query("SELECT id, title, done FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+
+    // Completely shut down Axum server #1.
+    let mut status_rx = client.subscribe_status();
+    server1.shutdown(&["client-restart"]).await;
+
+    // Wait for client to detect disconnection.
+    tokio::time::timeout(Duration::from_secs(3), status_rx.wait_for(|s| !s.connected))
+        .await
+        .expect("timed out waiting for disconnect status")
+        .unwrap();
+    assert!(!client.status().connected);
+
+    // Queue a local optimistic mutation while offline.
+    let req_id = RequestId::new("req-offline-1");
+    client
+        .mutate_optimistic(
+            req_id.clone(),
+            slice.clone(),
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t-opt".into(),
+                row: task_row("t-opt", "Optimistic draft", false),
+            }],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(client.pending_count().await.unwrap(), 1);
+    assert_eq!(client.status().pending_mutations, 1);
+
+    // Local query and reactive subscription immediately show the optimistic row while disconnected.
+    let offline_rows = client
+        .query("SELECT id, title, done FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(offline_rows.len(), 2);
+    assert_eq!(offline_rows[0]["id"], json!("t-opt"));
+    assert_eq!(offline_rows[0]["title"], json!("Optimistic draft"));
+
+    let sub_offline = recv_until(&mut sub, Duration::from_secs(2), |rows| rows.len() == 2).await;
+    assert_eq!(sub_offline[0]["id"], json!("t-opt"));
+    assert_eq!(sub_offline[0]["title"], json!("Optimistic draft"));
+
+    // Commit BOTH a missed server tx AND the authoritative tx reconciling `req-offline-1`.
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t-missed".into(),
+                row: task_row("t-missed", "Missed while offline", true),
+            }],
+        );
+        outbox.commit_immediate(
+            slice.clone(),
+            Some(req_id.clone()),
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t-opt".into(),
+                row: task_row("t-opt", "Authoritative confirmed", true),
+            }],
+        );
+    }
+
+    // Restart Axum server #2 on the EXACT same TCP port.
+    let server2 = TestServer::start(addr, adapter.clone(), auth.clone()).await;
+
+    // Wait for auto-reconnect + catch-up + optimistic reconciliation.
+    let reconciled = recv_until(&mut sub, Duration::from_secs(5), |rows| {
+        rows.len() == 3
+            && rows
+                .iter()
+                .any(|r| r["id"] == json!("t-missed") && r["title"] == json!("Missed while offline"))
+            && rows.iter().any(|r| {
+                r["id"] == json!("t-opt")
+                    && r["title"] == json!("Authoritative confirmed")
+                    && r["done"] == json!(true)
+            })
+    })
+    .await;
+    assert_eq!(reconciled.len(), 3);
+
+    assert_eq!(client.pending_count().await.unwrap(), 0);
+    assert_eq!(client.cursor(&slice).await.unwrap(), Some(3));
+    client.wait_synced(Duration::from_secs(3)).await.unwrap();
+    let final_status = client.status();
+    assert_eq!(final_status.state, ConnectionState::Synced);
+    assert!(final_status.connected);
+    assert_eq!(final_status.pending_mutations, 0);
+
+    client.shutdown().await.unwrap();
+    server2.shutdown(&["client-restart"]).await;
+}
+
+#[tokio::test]
+async fn proactive_token_refresh_on_short_lived_jwt() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:jwt-refresh");
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let provider_fetches = Arc::clone(&fetch_count);
+    let provider_auth = auth.clone();
+    let provider_slice = slice.clone();
+
+    let token_provider = Arc::new(FnTokenProvider::new(move || {
+        let fetches = Arc::clone(&provider_fetches);
+        let auth = provider_auth.clone();
+        let slice = provider_slice.clone();
+        async move {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            let token = auth
+                .sign_for_duration("user-refresh", std::slice::from_ref(&slice), Duration::from_secs(2))
+                .map_err(|e| ClientError::Auth(e.to_string()))?;
+            Ok(AuthSession::new(token, vec![slice]))
+        }
+    }));
+
+    let config = WarpSyncClientConfig {
+        ws_url: server.ws_url(),
+        client_id: "client-jwt-refresh".into(),
+        db_path: None,
+        initial_backoff: Duration::from_millis(50),
+        max_backoff: Duration::from_millis(200),
+        refresh_before_expiry: Duration::from_secs(1),
+        ..WarpSyncClientConfig::default()
+    };
+
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+    // Commit transactions continuously across the proactive token refresh boundary.
+    let total_commits = 10usize;
+    for i in 0..total_commits {
+        let id = format!("task-{i:02}");
+        adapter.write().commit_immediate(
+            slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: id.clone(),
+                row: task_row(&id, &format!("Task {i}"), i % 2 == 0),
+            }],
+        );
+        server.hub.notify_wakeup();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // Verify token provider was called automatically >= 2 times before expiry.
+    wait_until(Duration::from_secs(4), || {
+        fetch_count.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert!(fetch_count.load(Ordering::SeqCst) >= 2);
+
+    // Verify every single commit across the refresh boundary arrived with zero dropped ops.
+    let mut sub = client
+        .subscribe_query("SELECT id FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    let rows = recv_until(&mut sub, Duration::from_secs(5), |rows| {
+        rows.len() == total_commits
+    })
+    .await;
+    for (i, row) in rows.iter().enumerate().take(total_commits) {
+        assert_eq!(row["id"], json!(format!("task-{i:02}")));
+    }
+
+    client.wait_synced(Duration::from_secs(3)).await.unwrap();
+    let final_status = client.status();
+    assert_eq!(final_status.state, ConnectionState::Synced);
+    assert_eq!(final_status.last_error, None);
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-jwt-refresh"]).await;
+}
+
+#[tokio::test]
+async fn dynamic_set_slices_and_graceful_shutdown() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice_a = SliceId::new("slice:a");
+    let slice_b = SliceId::new("slice:b");
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_a.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "a1".into(),
+                row: task_row("a1", "Slice A initial", false),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_b.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "b1".into(),
+                row: task_row("b1", "Slice B initial", false),
+            }],
+        );
+    }
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+
+    // JWT grants both slices, but initial session starts subscribed only to `slice:a`.
+    let token = auth
+        .sign_for_duration(
+            "user-slices",
+            &[slice_a.clone(), slice_b.clone()],
+            Duration::from_secs(300),
+        )
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice_a.clone()]));
+
+    let config = WarpSyncClientConfig {
+        ws_url: server.ws_url(),
+        client_id: "client-dynamic-slices".into(),
+        db_path: None,
+        ..WarpSyncClientConfig::default()
+    };
+
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(server.hub.connected_client_count(), 1);
+
+    let initial_rows = client
+        .query("SELECT id FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(initial_rows.len(), 1);
+    assert_eq!(initial_rows[0]["id"], json!("a1"));
+    assert_eq!(client.status().active_slices, vec![slice_a.clone()]);
+
+    let mut sub = client
+        .subscribe_query("SELECT id, title FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Dynamically add `slice:b` -> receives `slice:b` snapshot + live deltas.
+    client
+        .set_slices(vec![slice_a.clone(), slice_b.clone()])
+        .await
+        .unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(
+        client.status().active_slices,
+        vec![slice_a.clone(), slice_b.clone()]
+    );
+
+    let after_add = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b1"))
+    })
+    .await;
+    assert_eq!(after_add.len(), 2);
+
+    adapter.write().commit_immediate(
+        slice_b.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "b2".into(),
+            row: task_row("b2", "Slice B live", true),
+        }],
+    );
+    server.hub.notify_wakeup();
+
+    let after_b_live = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b2"))
+    })
+    .await;
+    assert_eq!(after_b_live.len(), 3);
+
+    // Dynamically unsubscribe `slice:a` (keep only `slice:b`).
+    client.set_slices(vec![slice_b.clone()]).await.unwrap();
+    assert_eq!(client.status().active_slices, vec![slice_b.clone()]);
+    assert_eq!(client.status().synced_slices, vec![slice_b.clone()]);
+
+    // Wait briefly for server to process Unsubscribe before committing to both slices.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_a.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "a2-ignored".into(),
+                row: task_row("a2-ignored", "Should not arrive", false),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_b.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "b3".into(),
+                row: task_row("b3", "Slice B after unsub", true),
+            }],
+        );
+    }
+    server.hub.notify_wakeup();
+
+    // `b3` arrives, proving the tailer pumped both commits, while `a2-ignored` was NOT delivered.
+    let after_unsub = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b3"))
+    })
+    .await;
+    assert!(
+        !after_unsub.iter().any(|r| r["id"] == json!("a2-ignored")),
+        "unsubscribed slice:a delta should not be delivered"
+    );
+
+    // Graceful shutdown disconnects cleanly from the hub.
+    client.shutdown().await.unwrap();
+    wait_until(Duration::from_secs(3), || {
+        server.hub.connected_client_count() == 0
+    })
+    .await;
+    assert_eq!(server.hub.connected_client_count(), 0);
+    assert_eq!(client.status().state, ConnectionState::Disconnected);
+    assert!(matches!(
+        client.query("SELECT id FROM tasks", vec![]).await,
+        Err(ClientError::Closed)
+    ));
+
+    server.shutdown(&[]).await;
+}
+
+#[tokio::test]
+async fn breaking_schema_change_triggers_automatic_resubscribe() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:schema-resync");
+
+    let mut row = task_row("t1", "Needs priority", false);
+    row.insert("priority".into(), json!(42));
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row,
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+
+    let token = auth
+        .sign_for_duration("user-schema", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+
+    let config = WarpSyncClientConfig::new(server.ws_url(), "client-schema-resync");
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    // Breaking schema change: add a NOT NULL `priority` column without a default -> triggers resync.
+    let v2_schema = SchemaDef::new(vec![TableDef::new(
+        "tasks",
+        vec![
+            ColumnDef::new("id", ColumnType::Text, false),
+            ColumnDef::new("title", ColumnType::Text, false),
+            ColumnDef::new("done", ColumnType::Boolean, false).with_default("0"),
+            ColumnDef::new("priority", ColumnType::Integer, false),
+        ],
+        vec![],
+    )]);
+
+    let report = client.apply_schema(v2_schema).await.unwrap();
+    assert!(report.resync_triggered);
+
+    // Wait for automatic re-subscribe + fresh snapshot with the new column populated.
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    let rows = client
+        .query("SELECT id, title, priority FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], json!("t1"));
+    assert_eq!(rows[0]["priority"], json!(42));
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-schema-resync"]).await;
+}
+
+struct InstrumentedSource {
+    inner: InMemorySourceAdapter,
+    snapshot_calls: Arc<Mutex<Vec<SliceId>>>,
+    snapshot_delays: BTreeMap<SliceId, Duration>,
+}
+
+impl InstrumentedSource {
+    fn new(inner: InMemorySourceAdapter) -> Self {
+        Self {
+            inner,
+            snapshot_calls: Arc::new(Mutex::new(Vec::new())),
+            snapshot_delays: BTreeMap::new(),
+        }
+    }
+
+    fn with_delay(mut self, slice: SliceId, delay: Duration) -> Self {
+        self.snapshot_delays.insert(slice, delay);
+        self
+    }
+
+    fn snapshot_calls(&self) -> Vec<SliceId> {
+        self.snapshot_calls.lock().unwrap().clone()
+    }
+
+    fn snapshot_count(&self, slice: &SliceId) -> usize {
+        self.snapshot_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == slice)
+            .count()
+    }
+}
+
+impl AsyncChangeSource for InstrumentedSource {
+    fn read_changes<'a>(
+        &'a self,
+        slice: &'a SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
+        self.inner.read_changes(slice, after_cursor, limit)
+    }
+
+    fn read_snapshot<'a>(
+        &'a self,
+        slice: &'a SliceId,
+    ) -> BoxFuture<'a, Result<SliceSnapshot, SourceError>> {
+        let delay = self.snapshot_delays.get(slice).copied();
+        self.snapshot_calls.lock().unwrap().push(slice.clone());
+        Box::pin(async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            self.inner.read_snapshot(slice).await
+        })
+    }
+
+    fn tail_committed<'a>(
+        &'a self,
+        after_watermark: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<(Cursor, Vec<CommittedTx>), SourceError>> {
+        self.inner.tail_committed(after_watermark, limit)
+    }
+}
+
+#[tokio::test]
+async fn sliced_schema_rebuild_only_resyncs_affected_slices() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let ws_slice = SliceId::new("workspace:w1");
+    let notes_slice = SliceId::new("notes:n1");
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            ws_slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t1".into(),
+                row: task_row("t1", "Unchanged task", false),
+            }],
+        );
+        let mut note = RowMap::new();
+        note.insert("id".into(), json!("n1"));
+        note.insert("body".into(), json!("Hello notes"));
+        note.insert("pinned".into(), json!(true));
+        outbox.commit_immediate(
+            notes_slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "notes".into(),
+                id: "n1".into(),
+                row: note,
+            }],
+        );
+    }
+
+    let source = Arc::new(InstrumentedSource::new(adapter.clone()));
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start_with_source(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&source) as Arc<dyn AsyncChangeSource>,
+        auth.clone(),
+    )
+    .await;
+
+    let token = auth
+        .sign_for_duration(
+            "user-sliced-rebuild",
+            &[ws_slice.clone(), notes_slice.clone()],
+            Duration::from_secs(300),
+        )
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(
+        token,
+        vec![ws_slice.clone(), notes_slice.clone()],
+    ));
+
+    let v1_schema = SchemaDef::new(vec![
+        TableDef::new(
+            "tasks",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("title", ColumnType::Text, false),
+                ColumnDef::new("done", ColumnType::Boolean, false).with_default("0"),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "notes",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+            vec![],
+        ),
+    ]);
+
+    let mut slice_tables = BTreeMap::new();
+    slice_tables.insert("workspace".to_string(), vec!["tasks".to_string()]);
+    slice_tables.insert("notes".to_string(), vec!["notes".to_string()]);
+
+    let config = WarpSyncClientConfig::new(server.ws_url(), "client-sliced-rebuild")
+        .with_slice_tables(slice_tables);
+
+    let client = WarpSyncClient::connect(config, v1_schema, token_provider)
+        .await
+        .unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    assert_eq!(source.snapshot_count(&ws_slice), 1);
+    assert_eq!(source.snapshot_count(&notes_slice), 1);
+    assert_eq!(client.cursor(&ws_slice).await.unwrap(), Some(1));
+    assert_eq!(client.cursor(&notes_slice).await.unwrap(), Some(2));
+
+    // Breaking rebuild on `notes` only (adding non-null `pinned` without default).
+    let v2_schema = SchemaDef::new(vec![
+        TableDef::new(
+            "tasks",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("title", ColumnType::Text, false),
+                ColumnDef::new("done", ColumnType::Boolean, false).with_default("0"),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "notes",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+                ColumnDef::new("pinned", ColumnType::Boolean, false),
+            ],
+            vec![],
+        ),
+    ]);
+
+    let report = client.apply_schema(v2_schema).await.unwrap();
+    assert!(report.resync_triggered);
+    assert_eq!(report.rebuilt_tables, vec!["notes".to_string()]);
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    // Only `notes:n1` re-synced; `workspace:w1` kept its cursor and was never re-snapshotted.
+    assert_eq!(source.snapshot_count(&ws_slice), 1);
+    assert_eq!(source.snapshot_count(&notes_slice), 2);
+
+    let notes = client
+        .query("SELECT id, body, pinned FROM notes ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pinned"], json!(true));
+
+    let tasks = client
+        .query("SELECT id, title FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], json!("t1"));
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-sliced-rebuild"]).await;
+}
+
+#[tokio::test]
+async fn subscribe_slice_refcounting_and_ttl_grace_eviction() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice_a = SliceId::new("slice:pinned");
+    let slice_b = SliceId::new("slice:ephemeral");
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_a.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "a1".into(),
+                row: task_row("a1", "Pinned task", false),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_b.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "b1".into(),
+                row: task_row("b1", "Ephemeral task", false),
+            }],
+        );
+    }
+
+    let source = Arc::new(InstrumentedSource::new(adapter.clone()));
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start_with_source(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&source) as Arc<dyn AsyncChangeSource>,
+        auth.clone(),
+    )
+    .await;
+
+    // JWT grants both slices, but only `slice:pinned` is subscribed by default.
+    let token = auth
+        .sign_for_duration(
+            "user-ttl",
+            &[slice_a.clone(), slice_b.clone()],
+            Duration::from_secs(300),
+        )
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice_a.clone()]));
+    let config = WarpSyncClientConfig::new(server.ws_url(), "client-ttl");
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_for_slice(&slice_a, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(client.status().active_slices, vec![slice_a.clone()]);
+
+    // Ref-count 2 handles on `slice_b` with different TTLs -> effective TTL is max(150ms, 50ms) = 150ms.
+    let h1 = client
+        .subscribe_slice(
+            slice_b.clone(),
+            SliceOptions::default()
+                .with_priority(2)
+                .with_ttl(Duration::from_millis(150)),
+        )
+        .await
+        .unwrap();
+    let h2 = client
+        .subscribe_slice(
+            slice_b.clone(),
+            SliceOptions::default()
+                .with_priority(0)
+                .with_ttl(Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+
+    client.wait_for_slice(&slice_b, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(source.snapshot_count(&slice_b), 1);
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), Some(2));
+
+    // Unsubscribing h1 leaves refcount == 1 -> slice stays subscribed indefinitely.
+    h1.unsubscribe().await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(client.status().active_slices.contains(&slice_b));
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), Some(2));
+
+    // Unsubscribing h2 drops refcount to 0 -> enters 150ms TTL grace window.
+    h2.unsubscribe().await;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(
+        client.status().active_slices.contains(&slice_b),
+        "slice_b must remain active during 150ms TTL grace window"
+    );
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), Some(2));
+    let rows_during_grace = client
+        .query("SELECT id FROM tasks WHERE id = 'b1'", vec![])
+        .await
+        .unwrap();
+    assert_eq!(rows_during_grace.len(), 1);
+
+    // Re-subscribe before 150ms elapses with ttl = 60ms -> cancels eviction with zero round-trip!
+    let h3 = client
+        .subscribe_slice(
+            slice_b.clone(),
+            SliceOptions::default()
+                .with_priority(0)
+                .with_ttl(Duration::from_millis(60)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        source.snapshot_count(&slice_b),
+        1,
+        "re-subscribing during TTL grace must not trigger a new snapshot round-trip"
+    );
+
+    // Wait past the original 150ms deadline while holding h3 -> still active & hot.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(client.status().active_slices.contains(&slice_b));
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), Some(2));
+
+    // Drop h3 (testing Drop path as well) with 60ms TTL -> evicts after ~60ms.
+    let release_at = Instant::now();
+    drop(h3);
+
+    wait_until(Duration::from_secs(2), || {
+        !client.status().active_slices.contains(&slice_b)
+    })
+    .await;
+    assert!(
+        release_at.elapsed() >= Duration::from_millis(45),
+        "slice should not evict before its 60ms TTL grace window elapses"
+    );
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), None);
+    let evicted_rows = client
+        .query("SELECT id FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(evicted_rows.len(), 1);
+    assert_eq!(evicted_rows[0]["id"], json!("a1"));
+
+    // Confirm server also unsubscribed `slice_b`: commit to both slices and verify only `a2` arrives.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_b.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "b2".into(),
+                row: task_row("b2", "Should not arrive while unsubscribed", false),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_a.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "a2".into(),
+                row: task_row("a2", "Pinned live delta", true),
+            }],
+        );
+    }
+    server.hub.notify_wakeup();
+
+    let mut sub = client
+        .subscribe_query("SELECT id FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    let after_evict = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("a2"))
+    })
+    .await;
+    assert!(!after_evict.iter().any(|r| r["id"] == json!("b2")));
+
+    // Re-subscribing after full eviction on the same WS session works cleanly and receives `b1` + `b2`.
+    let h4 = client
+        .subscribe_slice(slice_b.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    client.wait_for_slice(&slice_b, Duration::from_secs(5)).await.unwrap();
+    let rehydrated = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b2"))
+    })
+    .await;
+    assert!(rehydrated.iter().any(|r| r["id"] == json!("b1")));
+    assert!(rehydrated.iter().any(|r| r["id"] == json!("b2")));
+    assert_eq!(source.snapshot_count(&slice_b), 2);
+
+    // Explicitly unsubscribing and evicting immediately unsubscribes and wipes local cursor + rows.
+    h4.unsubscribe_and_evict().await;
+    assert!(!client.status().active_slices.contains(&slice_b));
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), None);
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-ttl"]).await;
+}
+
+#[tokio::test]
+async fn priority_ordering_wait_for_priority_and_wait_for_slice() {
+    let adapter = SyncSourceAdapter::in_memory();
+    // Choose lexicographically inverted names so priority (0 vs 3) overrides alphabetical order.
+    let slice_low = SliceId::new("slice:a_history_low");
+    let slice_high = SliceId::new("slice:z_workspace_high");
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_low.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "low-1".into(),
+                row: task_row("low-1", "Background history", false),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_high.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "high-1".into(),
+                row: task_row("high-1", "Active workspace", false),
+            }],
+        );
+    }
+
+    // Delay only the low-priority slice snapshot so we can prove `wait_for_priority(0)` resolves
+    // well before the priority-3 history slice completes.
+    let source = Arc::new(
+        InstrumentedSource::new(adapter.clone())
+            .with_delay(slice_low.clone(), Duration::from_millis(350)),
+    );
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start_with_source(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&source) as Arc<dyn AsyncChangeSource>,
+        auth.clone(),
+    )
+    .await;
+
+    // Gate token fetch until both handles are registered so both slices travel in one Subscribe frame.
+    let gate = Arc::new(Notify::new());
+    let provider_gate = Arc::clone(&gate);
+    let token = auth
+        .sign_for_duration(
+            "user-prio",
+            &[slice_low.clone(), slice_high.clone()],
+            Duration::from_secs(300),
+        )
+        .unwrap();
+    let token_provider = Arc::new(FnTokenProvider::new(move || {
+        let g = Arc::clone(&provider_gate);
+        let tok = token.clone();
+        async move {
+            g.notified().await;
+            Ok(AuthSession::new(tok, vec![]))
+        }
+    }));
+
+    let config = WarpSyncClientConfig::new(server.ws_url(), "client-prio");
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    // Register low-priority slice first, then high-priority slice.
+    let _h_low = client
+        .subscribe_slice(slice_low.clone(), SliceOptions::default().with_priority(3))
+        .await
+        .unwrap();
+    let _h_high = client
+        .subscribe_slice(slice_high.clone(), SliceOptions::default().with_priority(0))
+        .await
+        .unwrap();
+
+    // Release handshake.
+    let started = Instant::now();
+    gate.notify_one();
+
+    // `wait_for_priority(0)` must complete as soon as `slice_high` finishes, BEFORE `slice_low` (350ms).
+    client
+        .wait_for_priority(0, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let p0_elapsed = started.elapsed();
+    let st_after_p0 = client.status();
+    assert!(st_after_p0.synced_slices.contains(&slice_high));
+    assert!(
+        !st_after_p0.synced_slices.contains(&slice_low),
+        "priority-3 slice should still be streaming when wait_for_priority(0) returns (elapsed={p0_elapsed:?})"
+    );
+
+    // Confirm high-priority slice was snapshotted before low-priority slice.
+    let calls = source.snapshot_calls();
+    assert!(!calls.is_empty());
+    assert_eq!(
+        calls[0], slice_high,
+        "priority 0 slice must be streamed before priority 3 slice, got {calls:?}"
+    );
+
+    // `wait_for_slice` on an unsubscribed slice times out cleanly.
+    let missing_slice = SliceId::new("slice:not-subscribed");
+    let timeout_err = client
+        .wait_for_slice(&missing_slice, Duration::from_millis(50))
+        .await;
+    assert!(matches!(timeout_err, Err(ClientError::Timeout)));
+
+    // `wait_for_slice` on the priority-3 slice resolves once its delayed snapshot finishes.
+    client
+        .wait_for_slice(&slice_low, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let final_rows = client
+        .query("SELECT id FROM tasks ORDER BY id", vec![])
+        .await
+        .unwrap();
+    assert_eq!(final_rows.len(), 2);
+    assert_eq!(final_rows[0]["id"], json!("high-1"));
+    assert_eq!(final_rows[1]["id"], json!("low-1"));
+
+    // After shutdown, `wait_for_slice` returns `Err(ClientError::Closed)`.
+    client.shutdown().await.unwrap();
+    assert!(matches!(
+        client
+            .wait_for_slice(&slice_high, Duration::from_secs(1))
+            .await,
+        Err(ClientError::Closed)
+    ));
+
+    server.shutdown(&["client-prio"]).await;
+}
+
+#[tokio::test]
+async fn execute_local_fts5_join_reactivity_and_protected_table_guard() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:local-writes");
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice.clone(),
+            None,
+            vec![
+                RowOp::Upsert {
+                    table: "tasks".into(),
+                    id: "t1".into(),
+                    row: task_row("t1", "Build WarpSync runtime", false),
+                },
+                RowOp::Upsert {
+                    table: "tasks".into(),
+                    id: "t2".into(),
+                    row: task_row("t2", "Ship release notes", false),
+                },
+            ],
+        );
+    }
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+
+    let token = auth
+        .sign_for_duration("user-local", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+    let config = WarpSyncClientConfig::new(server.ws_url(), "client-local");
+    let client = WarpSyncClient::connect(config, tasks_schema(), token_provider)
+        .await
+        .unwrap();
+
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    // Create a co-located local table + FTS5 virtual table in one batch.
+    let ddl_res = client
+        .execute_local_batch(
+            "CREATE TABLE local_notes (task_id TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL);
+             CREATE VIRTUAL TABLE notes_fts USING fts5(task_id UNINDEXED, body);",
+        )
+        .await
+        .unwrap();
+    assert!(ddl_res.touched_tables.contains("local_notes"));
+
+    // Populate both local tables via parameterized `execute_local`.
+    let ins_res = client
+        .execute_local(
+            "INSERT INTO local_notes (task_id, note) VALUES (?1, ?2)",
+            vec![json!("t1"), json!("local draft v1")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(ins_res.rows_affected, 1);
+    assert!(ins_res.touched_tables.contains("local_notes"));
+
+    client
+        .execute_local(
+            "INSERT INTO notes_fts (task_id, body) VALUES (?1, ?2)",
+            vec![json!("t1"), json!("warpsync offline first sqlite")],
+        )
+        .await
+        .unwrap();
+
+    // Query FTS5 joined with synced `tasks`.
+    let fts_rows = client
+        .query(
+            "SELECT t.id, t.title
+             FROM tasks t
+             JOIN notes_fts f ON f.task_id = t.id
+             WHERE notes_fts MATCH 'warpsync'",
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(fts_rows.len(), 1);
+    assert_eq!(fts_rows[0]["id"], json!("t1"));
+
+    // Subscribe to a reactive JOIN query spanning synced `tasks` and local `local_notes`.
+    let mut join_sub = client
+        .subscribe_query(
+            "SELECT t.id, t.title, n.note
+             FROM tasks t
+             JOIN local_notes n ON n.task_id = t.id
+             ORDER BY t.id",
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let initial = tokio::time::timeout(Duration::from_secs(2), join_sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["note"], json!("local draft v1"));
+
+    // Updating the local table immediately triggers the reactive JOIN subscription.
+    client
+        .execute_local(
+            "UPDATE local_notes SET note = ?1 WHERE task_id = ?2",
+            vec![json!("local draft v2"), json!("t1")],
+        )
+        .await
+        .unwrap();
+    let after_local = recv_until(&mut join_sub, Duration::from_secs(2), |rows| {
+        rows.len() == 1 && rows[0]["note"] == json!("local draft v2")
+    })
+    .await;
+    assert_eq!(after_local[0]["title"], json!("Build WarpSync runtime"));
+
+    // Updating the synced table from the server also fires the same reactive JOIN subscription.
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row: task_row("t1", "Build WarpSync runtime v2", true),
+        }],
+    );
+    server.hub.notify_wakeup();
+    let after_server = recv_until(&mut join_sub, Duration::from_secs(3), |rows| {
+        rows.len() == 1 && rows[0]["title"] == json!("Build WarpSync runtime v2")
+    })
+    .await;
+    assert_eq!(after_server[0]["note"], json!("local draft v2"));
+
+    // Authorizer guard rejects direct INSERT / DELETE on synced tables and internal `_sync_*` tables.
+    let insert_err = client
+        .execute_local(
+            "INSERT INTO tasks (id, title, done) VALUES (?1, ?2, ?3)",
+            vec![json!("illegal"), json!("nope"), json!(0)],
+        )
+        .await;
+    assert!(
+        matches!(
+            insert_err,
+            Err(ClientError::Sqlite(SqliteError::ProtectedTableWrite { ref table, .. }))
+            if table == "tasks"
+        ),
+        "expected ProtectedTableWrite on tasks INSERT, got {insert_err:?}"
+    );
+
+    let delete_err = client
+        .execute_local("DELETE FROM tasks WHERE id = ?1", vec![json!("t1")])
+        .await;
+    assert!(
+        matches!(
+            delete_err,
+            Err(ClientError::Sqlite(SqliteError::ProtectedTableWrite { ref table, .. }))
+            if table == "tasks"
+        ),
+        "expected ProtectedTableWrite on tasks DELETE, got {delete_err:?}"
+    );
+
+    let internal_err = client
+        .execute_local_batch("DELETE FROM _sync_cursors;")
+        .await;
+    assert!(
+        matches!(
+            internal_err,
+            Err(ClientError::Sqlite(SqliteError::ProtectedTableWrite { .. }))
+        ),
+        "expected ProtectedTableWrite on _sync_cursors, got {internal_err:?}"
+    );
+
+    drop(join_sub);
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-local"]).await;
+}
+
+#[tokio::test]
+async fn subscribe_tables_filtered_and_unfiltered_events() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:table-events");
+
+    let mut comment_row = RowMap::new();
+    comment_row.insert("id".into(), json!("c1"));
+    comment_row.insert("body".into(), json!("First comment"));
+
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![
+            RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t1".into(),
+                row: task_row("t1", "Initial task", false),
+            },
+            RowOp::Upsert {
+                table: "comments".into(),
+                id: "c1".into(),
+                row: comment_row,
+            },
+        ],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+
+    // Start connected with zero initial slices so table listeners are attached before snapshot.
+    let token = auth
+        .sign_for_duration("user-tables", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![]));
+
+    let multi_schema = SchemaDef::new(vec![
+        TableDef::new(
+            "tasks",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("title", ColumnType::Text, false),
+                ColumnDef::new("done", ColumnType::Boolean, false).with_default("0"),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "comments",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+            vec![],
+        ),
+    ]);
+
+    let config = WarpSyncClientConfig::new(server.ws_url(), "client-table-events");
+    let client = WarpSyncClient::connect(config, multi_schema, token_provider)
+        .await
+        .unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    let mut all_sub = client.subscribe_tables(None).await.unwrap();
+    let mut tasks_sub = client
+        .subscribe_tables(Some(BTreeSet::from(["tasks".to_string()])))
+        .await
+        .unwrap();
+    let mut local_sub = client
+        .subscribe_tables(Some(BTreeSet::from(["drafts".to_string()])))
+        .await
+        .unwrap();
+
+    // 1. Snapshot touches both `tasks` and `comments`.
+    let _slice_handle = client
+        .subscribe_slice(slice.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    client.wait_for_slice(&slice, Duration::from_secs(5)).await.unwrap();
+
+    let snap_all = tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snap_all,
+        TableChangeEvent {
+            tables: BTreeSet::from(["comments".to_string(), "tasks".to_string()]),
+        }
+    );
+    let snap_tasks = tokio::time::timeout(Duration::from_secs(2), tasks_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snap_tasks,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+
+    // 2. Live delta on `comments` only: fires unfiltered `all_sub`, NOT `tasks_sub`.
+    let mut comment2 = RowMap::new();
+    comment2.insert("id".into(), json!("c2"));
+    comment2.insert("body".into(), json!("Second comment"));
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "comments".into(),
+            id: "c2".into(),
+            row: comment2,
+        }],
+    );
+    server.hub.notify_wakeup();
+
+    let delta_comments = tokio::time::timeout(Duration::from_secs(3), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delta_comments,
+        TableChangeEvent {
+            tables: BTreeSet::from(["comments".to_string()]),
+        }
+    );
+    assert!(tasks_sub.try_next().is_err());
+
+    // 3. Live delta on `tasks`: fires both `all_sub` and `tasks_sub`.
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t2".into(),
+            row: task_row("t2", "Live task", true),
+        }],
+    );
+    server.hub.notify_wakeup();
+
+    let delta_all = tokio::time::timeout(Duration::from_secs(3), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delta_all,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+    let delta_tasks = tokio::time::timeout(Duration::from_secs(3), tasks_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delta_tasks,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+
+    // 4. Optimistic mutation on `tasks`: fires both `all_sub` and `tasks_sub`.
+    let req_id = RequestId::new("req-table-event-opt");
+    client
+        .mutate_optimistic(
+            req_id.clone(),
+            slice.clone(),
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t-opt".into(),
+                row: task_row("t-opt", "Optimistic", false),
+            }],
+        )
+        .await
+        .unwrap();
+    let opt_all = tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        opt_all,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+    let opt_tasks = tokio::time::timeout(Duration::from_secs(2), tasks_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        opt_tasks,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+
+    // 5. Rejecting the optimistic mutation fires both `all_sub` and `tasks_sub`.
+    client.reject_mutation(&req_id).await.unwrap();
+    let rej_all = tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rej_all,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+    let rej_tasks = tokio::time::timeout(Duration::from_secs(2), tasks_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rej_tasks,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+
+    // 6. `execute_local` / `execute_local_batch` on local table `drafts` fires `all_sub` and `local_sub`.
+    client
+        .execute_local_batch("CREATE TABLE drafts (id TEXT PRIMARY KEY NOT NULL, body TEXT);")
+        .await
+        .unwrap();
+    let ddl_all = tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ddl_all.tables.contains("drafts"));
+    let ddl_local = tokio::time::timeout(Duration::from_secs(2), local_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ddl_local,
+        TableChangeEvent {
+            tables: BTreeSet::from(["drafts".to_string()]),
+        }
+    );
+
+    client
+        .execute_local(
+            "INSERT INTO drafts (id, body) VALUES (?1, ?2)",
+            vec![json!("d1"), json!("hello")],
+        )
+        .await
+        .unwrap();
+    let ins_all = tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ins_all,
+        TableChangeEvent {
+            tables: BTreeSet::from(["drafts".to_string()]),
+        }
+    );
+    let ins_local = tokio::time::timeout(Duration::from_secs(2), local_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ins_local,
+        TableChangeEvent {
+            tables: BTreeSet::from(["drafts".to_string()]),
+        }
+    );
+    assert!(tasks_sub.try_next().is_err());
+
+    // Dropping `local_sub` unsubscribes cleanly without affecting remaining listeners.
+    drop(local_sub);
+    client
+        .execute_local(
+            "INSERT INTO drafts (id, body) VALUES (?1, ?2)",
+            vec![json!("d2"), json!("after drop")],
+        )
+        .await
+        .unwrap();
+    let after_drop = tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_drop,
+        TableChangeEvent {
+            tables: BTreeSet::from(["drafts".to_string()]),
+        }
+    );
+
+    // Shutting down closes active table subscriptions cleanly (`next()` returns `None`).
+    client.shutdown().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), all_sub.next())
+            .await
+            .unwrap(),
+        None
+    );
+
+    server.shutdown(&["client-table-events"]).await;
+}
+
+#[tokio::test]
+async fn unsubscribe_keeps_cache_for_incremental_catchup_and_evict_slice_wipes_local_rows() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice_a = SliceId::new("slice:pinned-cache");
+    let slice_b = SliceId::new("slice:warm-cache");
+
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_a.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "a1".into(),
+                row: task_row("a1", "Pinned task", false),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_b.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "b1".into(),
+                row: task_row("b1", "Cached slice initial row", false),
+            }],
+        );
+    }
+
+    let source = Arc::new(InstrumentedSource::new(adapter.clone()));
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start_with_source(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&source) as Arc<dyn AsyncChangeSource>,
+        auth.clone(),
+    )
+    .await;
+
+    let token = auth
+        .sign_for_duration(
+            "user-cache-evict",
+            &[slice_a.clone(), slice_b.clone()],
+            Duration::from_secs(300),
+        )
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice_a.clone()]));
+    let client = WarpSyncClient::connect(
+        WarpSyncClientConfig::new(server.ws_url(), "client-cache-evict"),
+        tasks_schema(),
+        token_provider,
+    )
+    .await
+    .unwrap();
+
+    client
+        .wait_for_slice(&slice_a, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    let mut sub = client
+        .subscribe_query("SELECT id, title FROM tasks ORDER BY id", vec![], None)
+        .await
+        .unwrap();
+    let mut table_sub = client
+        .subscribe_tables(Some(BTreeSet::from(["tasks".to_string()])))
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["id"], json!("a1"));
+
+    // 1. Subscribe to `slice_b` with `ttl: None` -> snapshot_count == 1, rows + cursor present.
+    let h1 = client
+        .subscribe_slice(slice_b.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(h1.slice(), &slice_b);
+    client
+        .wait_for_slice(&slice_b, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(source.snapshot_count(&slice_b), 1);
+    let cursor_after_first = client.cursor(&slice_b).await.unwrap();
+    assert_eq!(cursor_after_first, Some(2));
+    let with_b1 = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b1"))
+    })
+    .await;
+    assert_eq!(with_b1.len(), 2);
+    let _ = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 2. Call `h1.unsubscribe().await` -> stops live WS updates while KEEPING local rows + cursor warm!
+    h1.unsubscribe().await;
+    assert!(!client.status().active_slices.contains(&slice_b));
+    assert!(!client.status().synced_slices.contains(&slice_b));
+    assert_eq!(
+        client.cursor(&slice_b).await.unwrap(),
+        cursor_after_first,
+        "plain unsubscribe must preserve local cursor for incremental catch-up"
+    );
+    let cached_rows = client
+        .query("SELECT id FROM tasks WHERE id = 'b1'", vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        cached_rows.len(),
+        1,
+        "plain unsubscribe must keep local SQLite rows warm"
+    );
+
+    // 3. Commit a new delta to `slice_b` (and a probe delta to `slice_a`) while unsubscribed.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let mut outbox = adapter.write();
+        outbox.commit_immediate(
+            slice_b.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "b2-missed".into(),
+                row: task_row("b2-missed", "Committed while unsubscribed", true),
+            }],
+        );
+        outbox.commit_immediate(
+            slice_a.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "a2".into(),
+                row: task_row("a2", "Pinned probe delta", false),
+            }],
+        );
+    }
+    server.hub.notify_wakeup();
+
+    // `a2` arrives immediately, proving tailer pumped both commits, while `b2-missed` is NOT delivered yet.
+    let while_unsub = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("a2"))
+    })
+    .await;
+    assert!(
+        !while_unsub.iter().any(|r| r["id"] == json!("b2-missed")),
+        "delta on unsubscribed slice_b must not arrive while unsubscribed"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 4. Re-subscribe to `slice_b` -> catches up INCREMENTALLY from saved cursor with ZERO second snapshot!
+    let h2 = client
+        .subscribe_slice(slice_b.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    client
+        .wait_for_slice(&slice_b, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let caught_up = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b2-missed"))
+    })
+    .await;
+    assert!(caught_up.iter().any(|r| r["id"] == json!("b1")));
+    assert!(caught_up.iter().any(|r| r["id"] == json!("b2-missed")));
+    assert_eq!(
+        source.snapshot_count(&slice_b),
+        1,
+        "re-subscribing after plain unsubscribe must catch up incrementally with ZERO second snapshot"
+    );
+    assert!(
+        client.cursor(&slice_b).await.unwrap().unwrap() > cursor_after_first.unwrap(),
+        "cursor should advance incrementally on catch-up"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 5a. Call `h2.unsubscribe_and_evict().await` -> deletes local rows & cursor and fires reactive queries + table listeners!
+    h2.unsubscribe_and_evict().await;
+    assert!(!client.status().active_slices.contains(&slice_b));
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), None);
+    let after_unsub_evict = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        !rows.iter().any(|r| r["id"] == json!("b1"))
+            && !rows.iter().any(|r| r["id"] == json!("b2-missed"))
+    })
+    .await;
+    assert_eq!(after_unsub_evict.len(), 2); // only a1, a2 remain
+    let evict_event = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evict_event,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+
+    // 5b. Re-subscribe (cold snapshot #2 since it was evicted) and test explicit `client.evict_slice(&slice_b).await`!
+    let _h3 = client
+        .subscribe_slice(slice_b.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    client
+        .wait_for_slice(&slice_b, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let rehydrated = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        rows.iter().any(|r| r["id"] == json!("b1"))
+            && rows.iter().any(|r| r["id"] == json!("b2-missed"))
+    })
+    .await;
+    assert_eq!(rehydrated.len(), 4);
+    assert_eq!(source.snapshot_count(&slice_b), 2);
+    let _ = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+
+    client.evict_slice(&slice_b).await.unwrap();
+    assert!(!client.status().active_slices.contains(&slice_b));
+    assert_eq!(client.cursor(&slice_b).await.unwrap(), None);
+    let after_explicit_evict = recv_until(&mut sub, Duration::from_secs(3), |rows| {
+        !rows.iter().any(|r| r["id"] == json!("b1"))
+            && !rows.iter().any(|r| r["id"] == json!("b2-missed"))
+    })
+    .await;
+    assert_eq!(after_explicit_evict.len(), 2);
+    let evict_event_2 = tokio::time::timeout(Duration::from_secs(2), table_sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evict_event_2,
+        TableChangeEvent {
+            tables: BTreeSet::from(["tasks".to_string()]),
+        }
+    );
+
+    drop(_h3);
+    drop(sub);
+    drop(table_sub);
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-cache-evict"]).await;
+}

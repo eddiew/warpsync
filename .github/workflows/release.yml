@@ -1,0 +1,243 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0). Defaults to current ref name.'
+        required: false
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-node:
+    name: Node N-API (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            lib_name: libwarpsync_napi.dylib
+            asset_name: warpsync-node-darwin-arm64.node
+          - os: macos-15
+            target: x86_64-apple-darwin
+            lib_name: libwarpsync_napi.dylib
+            asset_name: warpsync-node-darwin-x64.node
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            lib_name: libwarpsync_napi.so
+            asset_name: warpsync-node-linux-x64.node
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            lib_name: libwarpsync_napi.so
+            asset_name: warpsync-node-linux-arm64.node
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib_name: warpsync_napi.dll
+            asset_name: warpsync-node-win32-x64.node
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: napi-${{ matrix.target }}
+
+      - name: Build warpsync-napi
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: |
+          cargo build --release --locked -p warpsync-napi --target "${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib_name }}" "dist/${{ matrix.asset_name }}"
+          ls -lh "dist/${{ matrix.asset_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  build-ios-xcframework:
+    name: iOS XCFramework (UniFFI)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-uniffi
+
+      - name: Build iOS static libraries and Swift bindings
+        shell: bash
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+        run: |
+          cargo build --release --locked -p warpsync-uniffi --target aarch64-apple-ios
+          cargo build --release --locked -p warpsync-uniffi --target aarch64-apple-ios-sim
+
+          mkdir -p dist/swift-generated dist/headers
+          cargo run --release --locked -p warpsync-uniffi --bin uniffi-bindgen -- \
+            generate \
+            --library target/aarch64-apple-ios/release/libwarpsync_uniffi.a \
+            --language swift \
+            --out-dir dist/swift-generated
+
+          cp dist/swift-generated/warpsync_uniffiFFI.h dist/headers/warpsync_uniffiFFI.h
+          cp dist/swift-generated/warpsync_uniffiFFI.modulemap dist/headers/module.modulemap
+          cp dist/swift-generated/warpsync_uniffi.swift dist/warpsync_uniffi.swift
+
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libwarpsync_uniffi.a \
+            -headers dist/headers \
+            -library target/aarch64-apple-ios-sim/release/libwarpsync_uniffi.a \
+            -headers dist/headers \
+            -output dist/WarpSyncFFI.xcframework
+
+          (cd dist && zip -r -y WarpSyncFFI.xcframework.zip WarpSyncFFI.xcframework)
+          ls -lh dist/WarpSyncFFI.xcframework.zip dist/warpsync_uniffi.swift
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-xcframework
+          path: |
+            dist/WarpSyncFFI.xcframework.zip
+            dist/warpsync_uniffi.swift
+          if-no-files-found: error
+
+  build-server:
+    name: Server (${{ matrix.asset_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset_name: warpsync-server-linux-x64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_name: warpsync-server-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server-${{ matrix.target }}
+
+      - name: Build warpsync-server
+        shell: bash
+        run: |
+          cargo build --release --locked -p warpsync-server --bin warpsync-server --target "${{ matrix.target }}"
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/warpsync-server" "dist/${{ matrix.asset_name }}"
+          strip "dist/${{ matrix.asset_name }}"
+          chmod +x "dist/${{ matrix.asset_name }}"
+          ls -lh "dist/${{ matrix.asset_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-node, build-ios-xcframework, build-server]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [[ "$TAG" != v* ]]; then
+            TAG="v$(node -p "require('./bindings/node/package.json').version")"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Publishing release ${TAG}"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Pack @warpsync/node tarball with all 5 prebuilt binaries
+        shell: bash
+        run: |
+          mkdir -p bindings/node/prebuilds
+          for bin in \
+            warpsync-node-darwin-arm64.node \
+            warpsync-node-darwin-x64.node \
+            warpsync-node-linux-x64.node \
+            warpsync-node-linux-arm64.node \
+            warpsync-node-win32-x64.node
+          do
+            test -f "release-assets/${bin}"
+            cp "release-assets/${bin}" "bindings/node/prebuilds/${bin}"
+          done
+
+          TARBALL_NAME="$(cd bindings/node && npm pack --silent)"
+          DEST="release-assets/warpsync-node-${{ steps.tag.outputs.tag }}.tgz"
+          mv "bindings/node/${TARBALL_NAME}" "${DEST}"
+
+          echo "Verifying prebuilds inside ${DEST}:"
+          tar -tzf "${DEST}"
+          for bin in \
+            warpsync-node-darwin-arm64.node \
+            warpsync-node-darwin-x64.node \
+            warpsync-node-linux-x64.node \
+            warpsync-node-linux-arm64.node \
+            warpsync-node-win32-x64.node
+          do
+            tar -tzf "${DEST}" | grep -qx "package/prebuilds/${bin}"
+          done
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd release-assets && LC_ALL=C sha256sum $(ls -1 | sort)) > SHA256SUMS.txt
+          mv SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: WarpSync ${{ steps.tag.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*

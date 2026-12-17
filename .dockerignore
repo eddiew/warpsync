@@ -1,0 +1,16 @@
+target/
+lean/
+bindings/
+benchmarks/
+packages/
+docs/
+.git/
+.github/
+node_modules/
+*.sqlite
+*.sqlite*
+*.node
+*.dylib
+*.so
+*.dll
+.DS_Store

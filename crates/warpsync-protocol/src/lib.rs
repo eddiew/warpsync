@@ -1,0 +1,691 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use thiserror::Error;
+
+/// Current WarpSync wire protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Boxed `Send` future alias used by `AsyncChangeSource` without requiring runtime crates.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Named authorization slice (e.g. `workspace:<id>`, `space:<id>`, `user:<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SliceId(pub String);
+
+impl SliceId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+}
+
+/// Monotonic per-slice cursor.
+pub type Cursor = u64;
+
+/// Server transaction identifier (e.g. Postgres `xid8`).
+pub type TxId = u64;
+
+/// Client-generated mutation request ID for atomic optimistic reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RequestId(pub String);
+
+impl RequestId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+}
+
+/// Typed field map for a synced row.
+pub type RowMap = BTreeMap<String, serde_json::Value>;
+
+/// Canonical primary key for a row in a synced table.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RowKey {
+    pub table: String,
+    pub id: String,
+}
+
+impl RowKey {
+    pub fn new(table: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            id: id.into(),
+        }
+    }
+}
+
+/// Row-level mutation operation carried in outbox entries and wire frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RowOp {
+    /// Full row replacement (insert or overwrite).
+    Upsert {
+        table: String,
+        id: String,
+        row: RowMap,
+    },
+    /// Partial field-level merge into an existing row (or create if absent).
+    Patch {
+        table: String,
+        id: String,
+        fields: RowMap,
+    },
+    /// Row removal from the slice.
+    Delete { table: String, id: String },
+}
+
+impl RowOp {
+    pub fn key(&self) -> RowKey {
+        match self {
+            RowOp::Upsert { table, id, .. }
+            | RowOp::Patch { table, id, .. }
+            | RowOp::Delete { table, id } => RowKey::new(table.clone(), id.clone()),
+        }
+    }
+
+    pub fn table(&self) -> &str {
+        match self {
+            RowOp::Upsert { table, .. }
+            | RowOp::Patch { table, .. }
+            | RowOp::Delete { table, .. } => table,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            RowOp::Upsert { id, .. } | RowOp::Patch { id, .. } | RowOp::Delete { id, .. } => id,
+        }
+    }
+}
+
+/// An atomic server transaction belonging to a single `SliceId`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedTx {
+    pub slice: SliceId,
+    pub cursor: Cursor,
+    pub tx_id: TxId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<RequestId>,
+    pub ops: Vec<RowOp>,
+}
+
+/// Consistent full snapshot of a slice at a specific cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceSnapshot {
+    pub slice: SliceId,
+    pub cursor: Cursor,
+    /// Table name -> list of `(row_id, row_fields)`.
+    pub tables: BTreeMap<String, Vec<(String, RowMap)>>,
+    /// Client request IDs already committed at or before `cursor` (for clearing optimistic overlays
+    /// cleanly across `ResyncRequired` snapshot replacements).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_request_ids: Vec<RequestId>,
+}
+
+/// Raw pre-serialized JSON snapshot of a slice, allowing database backends (like Postgres
+/// `to_jsonb(sub)::text`) to stream row JSON straight onto WebSockets without parsing into
+/// `RowMap` and re-serializing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSliceSnapshot {
+    pub slice: SliceId,
+    pub cursor: Cursor,
+    /// Table name -> list of `(row_id, raw_json_object_string)`.
+    pub tables: BTreeMap<String, Vec<(String, String)>>,
+    pub settled_request_ids: Vec<RequestId>,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Subscription request for one slice, optionally resuming from a known cursor.
+///
+/// Lower `priority` values are synced first (0 = highest/default priority, e.g. active workspace;
+/// higher numbers = background/history slices).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceSubscription {
+    pub slice: SliceId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub priority: u8,
+}
+
+impl SliceSubscription {
+    pub fn new(slice: SliceId, cursor: Option<Cursor>) -> Self {
+        Self {
+            slice,
+            cursor,
+            priority: 0,
+        }
+    }
+
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+}
+
+/// Frames sent from client to sync server over WebSocket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello {
+        token: String,
+        client_id: String,
+        protocol_version: u32,
+    },
+    Subscribe {
+        slices: Vec<SliceSubscription>,
+    },
+    Unsubscribe {
+        slices: Vec<SliceId>,
+    },
+}
+
+/// Frames sent from sync server to client over WebSocket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Ready {
+        slices_granted: Vec<SliceId>,
+        expires_at_ms: u64,
+    },
+    SnapshotBegin {
+        slice: SliceId,
+        cursor: Cursor,
+    },
+    SnapshotChunk {
+        slice: SliceId,
+        table: String,
+        rows: Vec<(String, RowMap)>,
+    },
+    SnapshotEnd {
+        slice: SliceId,
+        cursor: Cursor,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settled_request_ids: Vec<RequestId>,
+    },
+    Tx(CommittedTx),
+    SliceRevoked {
+        slice: SliceId,
+    },
+    ResyncRequired {
+        slice: SliceId,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct ReadyWire {
+    slices_granted: Vec<SliceId>,
+    expires_at_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct SnapshotBeginWire {
+    slice: SliceId,
+    cursor: Cursor,
+}
+
+#[derive(Deserialize)]
+struct SnapshotChunkWire {
+    slice: SliceId,
+    table: String,
+    rows: Vec<(String, RowMap)>,
+}
+
+#[derive(Deserialize)]
+struct SnapshotEndWire {
+    slice: SliceId,
+    cursor: Cursor,
+    #[serde(default)]
+    settled_request_ids: Vec<RequestId>,
+}
+
+#[derive(Deserialize)]
+struct SliceRevokedWire {
+    slice: SliceId,
+}
+
+#[derive(Deserialize)]
+struct ResyncRequiredWire {
+    slice: SliceId,
+}
+
+#[derive(Deserialize)]
+struct ErrorWire {
+    code: String,
+    message: String,
+}
+
+/// Scans the leading JSON object key when `"type"` is first, returning its plain ASCII
+/// snake_case tag value without allocating or buffering. Returns `None` if `"type"` is not the
+/// first key or contains escapes/non-tag bytes so the caller can fall back cleanly.
+fn peek_leading_type_tag(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && matches!(bytes[*idx], b' ' | b'\t' | b'\n' | b'\r') {
+            *idx += 1;
+        }
+    };
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+
+    skip_ws(&mut i);
+    if !bytes.get(i..)?.starts_with(b"\"type\"") {
+        return None;
+    }
+    i += b"\"type\"".len();
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+
+    let start = i;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return text.get(start..i);
+        }
+        if !b.is_ascii_lowercase() && b != b'_' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast zero-`Content` deserialization for [`ServerFrame`].
+///
+/// Because [`ServerFrame`] uses serde's internally tagged representation (`#[serde(tag = "type")]`),
+/// `serde_json::from_str::<ServerFrame>` buffers the entire JSON payload into
+/// `serde::__private::de::Content` before converting it into the target variant. On large
+/// `SnapshotChunk` frames this doubles memory traffic and parsing CPU.
+///
+/// When `"type"` is the first key in the JSON object (always true for `serde_json` and WarpSync's
+/// raw snapshot streamer), this peeks the tag in O(1) and deserializes directly into the matching
+/// variant in a single pass with zero intermediate buffering. If `"type"` appears later or the tag
+/// is unrecognized, it falls back cleanly to `serde_json::from_str::<ServerFrame>(text)`.
+pub fn deserialize_server_frame(text: &str) -> Result<ServerFrame, serde_json::Error> {
+    match peek_leading_type_tag(text) {
+        Some("snapshot_chunk") => {
+            let w: SnapshotChunkWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::SnapshotChunk {
+                slice: w.slice,
+                table: w.table,
+                rows: w.rows,
+            })
+        }
+        Some("tx") => serde_json::from_str::<CommittedTx>(text).map(ServerFrame::Tx),
+        Some("snapshot_begin") => {
+            let w: SnapshotBeginWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::SnapshotBegin {
+                slice: w.slice,
+                cursor: w.cursor,
+            })
+        }
+        Some("snapshot_end") => {
+            let w: SnapshotEndWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::SnapshotEnd {
+                slice: w.slice,
+                cursor: w.cursor,
+                settled_request_ids: w.settled_request_ids,
+            })
+        }
+        Some("ready") => {
+            let w: ReadyWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::Ready {
+                slices_granted: w.slices_granted,
+                expires_at_ms: w.expires_at_ms,
+            })
+        }
+        Some("slice_revoked") => {
+            let w: SliceRevokedWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::SliceRevoked { slice: w.slice })
+        }
+        Some("resync_required") => {
+            let w: ResyncRequiredWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::ResyncRequired { slice: w.slice })
+        }
+        Some("error") => {
+            let w: ErrorWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::Error {
+                code: w.code,
+                message: w.message,
+            })
+        }
+        _ => serde_json::from_str::<ServerFrame>(text),
+    }
+}
+
+/// Storage adapter errors returned by `ChangeSource`.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    #[error("cursor {cursor} for slice {slice:?} expired past retention floor {min_retained}")]
+    CursorExpired {
+        slice: SliceId,
+        cursor: Cursor,
+        min_retained: Cursor,
+    },
+    #[error("unknown slice: {0:?}")]
+    UnknownSlice(SliceId),
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+/// DB-agnostic storage adapter trait implemented by Postgres outbox, in-memory test stores,
+/// or future sharded/in-memory engines.
+pub trait ChangeSource {
+    /// Read committed transactions for `slice` strictly after `after_cursor`.
+    fn read_changes(
+        &self,
+        slice: &SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> Result<Vec<CommittedTx>, SourceError>;
+
+    /// Read a consistent point-in-time snapshot of `slice` along with its exact cursor.
+    fn read_snapshot(&self, slice: &SliceId) -> Result<SliceSnapshot, SourceError>;
+
+    /// Tail newly committed transactions globally strictly after `after_seq`.
+    /// Returns `(new_watermark, committed_txs)`.
+    fn tail_committed(
+        &self,
+        after_watermark: Cursor,
+        limit: usize,
+    ) -> Result<(Cursor, Vec<CommittedTx>), SourceError>;
+}
+
+/// Async DB-agnostic storage adapter trait used by networked servers (`warpsync-server`)
+/// and async database backends (`warpsync-postgres`).
+pub trait AsyncChangeSource: Send + Sync {
+    /// Read committed transactions for `slice` strictly after `after_cursor`.
+    fn read_changes<'a>(
+        &'a self,
+        slice: &'a SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>>;
+
+    /// Read a consistent point-in-time snapshot of `slice` along with its exact cursor.
+    fn read_snapshot<'a>(
+        &'a self,
+        slice: &'a SliceId,
+    ) -> BoxFuture<'a, Result<SliceSnapshot, SourceError>>;
+
+    /// Optional zero-parse raw JSON snapshot path. Defaults to converting `read_snapshot`
+    /// so existing implementations require zero changes.
+    fn read_snapshot_raw<'a>(
+        &'a self,
+        slice: &'a SliceId,
+    ) -> BoxFuture<'a, Result<RawSliceSnapshot, SourceError>> {
+        Box::pin(async move {
+            let snap = self.read_snapshot(slice).await?;
+            let mut tables = BTreeMap::new();
+            for (table, rows) in snap.tables {
+                let mut raw_rows = Vec::with_capacity(rows.len());
+                for (id, map) in rows {
+                    let json = serde_json::to_string(&map)
+                        .map_err(|e| SourceError::Storage(e.to_string()))?;
+                    raw_rows.push((id, json));
+                }
+                tables.insert(table, raw_rows);
+            }
+            Ok(RawSliceSnapshot {
+                slice: snap.slice,
+                cursor: snap.cursor,
+                tables,
+                settled_request_ids: snap.settled_request_ids,
+            })
+        })
+    }
+
+    /// Tail newly committed transactions globally strictly after `after_watermark`.
+    /// Returns `(new_watermark, committed_txs)`.
+    fn tail_committed<'a>(
+        &'a self,
+        after_watermark: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<(Cursor, Vec<CommittedTx>), SourceError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_row(id: &str, title: &str, done: bool) -> RowMap {
+        let mut m = RowMap::new();
+        m.insert("id".into(), json!(id));
+        m.insert("title".into(), json!(title));
+        m.insert("done".into(), json!(done));
+        m.insert("meta".into(), json!({"nested": [1, 2, null, "é\"\\"]}));
+        m
+    }
+
+    fn all_sample_frames() -> Vec<ServerFrame> {
+        vec![
+            ServerFrame::Ready {
+                slices_granted: vec![SliceId::new("workspace:w1"), SliceId::new("user:u1")],
+                expires_at_ms: 1_750_000_000_000,
+            },
+            ServerFrame::SnapshotBegin {
+                slice: SliceId::new("workspace:w1"),
+                cursor: 42,
+            },
+            ServerFrame::SnapshotChunk {
+                slice: SliceId::new("workspace:w1"),
+                table: "tasks".into(),
+                rows: vec![
+                    ("t1".into(), sample_row("t1", "Alpha", false)),
+                    ("t2".into(), sample_row("t2", "Beta \"quoted\"", true)),
+                ],
+            },
+            ServerFrame::SnapshotEnd {
+                slice: SliceId::new("workspace:w1"),
+                cursor: 42,
+                settled_request_ids: vec![],
+            },
+            ServerFrame::SnapshotEnd {
+                slice: SliceId::new("workspace:w1"),
+                cursor: 43,
+                settled_request_ids: vec![RequestId::new("req-1"), RequestId::new("req-2")],
+            },
+            ServerFrame::Tx(CommittedTx {
+                slice: SliceId::new("workspace:w1"),
+                cursor: 44,
+                tx_id: 99,
+                request_id: Some(RequestId::new("req-3")),
+                ops: vec![
+                    RowOp::Upsert {
+                        table: "tasks".into(),
+                        id: "t3".into(),
+                        row: sample_row("t3", "Gamma", false),
+                    },
+                    RowOp::Patch {
+                        table: "tasks".into(),
+                        id: "t1".into(),
+                        fields: {
+                            let mut f = RowMap::new();
+                            f.insert("done".into(), json!(true));
+                            f
+                        },
+                    },
+                    RowOp::Delete {
+                        table: "tasks".into(),
+                        id: "t2".into(),
+                    },
+                ],
+            }),
+            ServerFrame::Tx(CommittedTx {
+                slice: SliceId::new("workspace:w1"),
+                cursor: 45,
+                tx_id: 100,
+                request_id: None,
+                ops: vec![],
+            }),
+            ServerFrame::SliceRevoked {
+                slice: SliceId::new("workspace:w1"),
+            },
+            ServerFrame::ResyncRequired {
+                slice: SliceId::new("workspace:w1"),
+            },
+            ServerFrame::Error {
+                code: "forbidden_slice".into(),
+                message: "slice not granted".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn deserialize_server_frame_matches_serde_for_all_variants_normal_and_pretty() {
+        for frame in all_sample_frames() {
+            let compact = serde_json::to_string(&frame).unwrap();
+            assert!(
+                peek_leading_type_tag(&compact).is_some(),
+                "expected fast-path tag hit for {compact}"
+            );
+            let fast = deserialize_server_frame(&compact).unwrap();
+            let std_de: ServerFrame = serde_json::from_str(&compact).unwrap();
+            assert_eq!(fast, frame);
+            assert_eq!(fast, std_de);
+
+            let pretty = format!("  \n\t{}", serde_json::to_string_pretty(&frame).unwrap());
+            assert!(
+                peek_leading_type_tag(&pretty).is_some(),
+                "expected fast-path tag hit for pretty JSON"
+            );
+            assert_eq!(deserialize_server_frame(&pretty).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn deserialize_server_frame_handles_reordered_keys_via_fallback() {
+        let reordered_cases: Vec<(&str, ServerFrame)> = vec![
+            (
+                r#"{"expires_at_ms":12345,"slices_granted":["workspace:w1"],"type":"ready"}"#,
+                ServerFrame::Ready {
+                    slices_granted: vec![SliceId::new("workspace:w1")],
+                    expires_at_ms: 12345,
+                },
+            ),
+            (
+                r#"{"cursor":7,"slice":"workspace:w1","type":"snapshot_begin"}"#,
+                ServerFrame::SnapshotBegin {
+                    slice: SliceId::new("workspace:w1"),
+                    cursor: 7,
+                },
+            ),
+            (
+                r#"{"rows":[["t1",{"id":"t1","title":"Hi"}]],"table":"tasks","slice":"workspace:w1","type":"snapshot_chunk"}"#,
+                ServerFrame::SnapshotChunk {
+                    slice: SliceId::new("workspace:w1"),
+                    table: "tasks".into(),
+                    rows: vec![(
+                        "t1".into(),
+                        [
+                            ("id".into(), json!("t1")),
+                            ("title".into(), json!("Hi")),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )],
+                },
+            ),
+            (
+                r#"{"settled_request_ids":["r1"],"cursor":7,"slice":"workspace:w1","type":"snapshot_end"}"#,
+                ServerFrame::SnapshotEnd {
+                    slice: SliceId::new("workspace:w1"),
+                    cursor: 7,
+                    settled_request_ids: vec![RequestId::new("r1")],
+                },
+            ),
+            (
+                r#"{"ops":[{"id":"t1","op":"delete","table":"tasks"}],"tx_id":9,"cursor":8,"slice":"workspace:w1","type":"tx"}"#,
+                ServerFrame::Tx(CommittedTx {
+                    slice: SliceId::new("workspace:w1"),
+                    cursor: 8,
+                    tx_id: 9,
+                    request_id: None,
+                    ops: vec![RowOp::Delete {
+                        table: "tasks".into(),
+                        id: "t1".into(),
+                    }],
+                }),
+            ),
+            (
+                r#"{"slice":"workspace:w1","type":"slice_revoked"}"#,
+                ServerFrame::SliceRevoked {
+                    slice: SliceId::new("workspace:w1"),
+                },
+            ),
+            (
+                r#"{"slice":"workspace:w1","type":"resync_required"}"#,
+                ServerFrame::ResyncRequired {
+                    slice: SliceId::new("workspace:w1"),
+                },
+            ),
+            (
+                r#"{"message":"boom","code":"err","type":"error"}"#,
+                ServerFrame::Error {
+                    code: "err".into(),
+                    message: "boom".into(),
+                },
+            ),
+            // Unicode-escaped `"type"` key falls back cleanly to standard serde deserialization.
+            (
+                r#"{"\u0074ype":"slice_revoked","slice":"workspace:w1"}"#,
+                ServerFrame::SliceRevoked {
+                    slice: SliceId::new("workspace:w1"),
+                },
+            ),
+        ];
+
+        for (raw, expected) in reordered_cases {
+            assert_eq!(peek_leading_type_tag(raw), None);
+            let parsed = deserialize_server_frame(raw).unwrap();
+            let std_de: ServerFrame = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed, std_de);
+        }
+    }
+
+    #[test]
+    fn deserialize_server_frame_rejects_malformed_and_unknown_variants() {
+        let bad_inputs = [
+            "",
+            "not json",
+            "[]",
+            r#"{"type":"unknown_variant","slice":"w"}"#,
+            r#"{"type":"snapshot_chunk","slice":"w"}"#,
+            r#"{"type":"snapshot_begin","slice":"w","cursor":"not_a_number"}"#,
+            r#"{"type":"slice_revoked","slice":"w"} trailing"#,
+        ];
+        for input in bad_inputs {
+            assert!(
+                deserialize_server_frame(input).is_err(),
+                "expected error for input: {input}"
+            );
+            assert!(serde_json::from_str::<ServerFrame>(input).is_err());
+        }
+    }
+}

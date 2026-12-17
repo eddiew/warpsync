@@ -1,0 +1,57 @@
+name: warpsync-vs-powersync-bench
+services:
+  postgres:
+    image: postgres:18
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+    environment:
+      POSTGRES_DB: bench
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    ports:
+      - '127.0.0.1:55449:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U bench -d bench']
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  storage:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: powersync_storage
+      POSTGRES_USER: powersync_storage
+      POSTGRES_PASSWORD: bench
+    ports:
+      - '127.0.0.1:55448:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U powersync_storage -d powersync_storage']
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  powersync:
+    image: journeyapps/powersync-service:1.29.1
+    command: ['start', '--config-path', '/config/powersync-service.yaml']
+    ports:
+      - '127.0.0.1:8099:8080'
+    environment:
+      PS_DATABASE_URL: postgres://bench:bench@postgres:5432/bench
+      PS_STORAGE_DATABASE_URL: postgres://powersync_storage:bench@storage:5432/powersync_storage
+      PS_JWKS_URL: http://host.docker.internal:4098/sync/keys
+      PS_ADMIN_TOKEN: warpsync-bench-admin
+    volumes:
+      - '${PS_CONFIG_DIR:-.}:/config:ro'
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage:
+        condition: service_healthy

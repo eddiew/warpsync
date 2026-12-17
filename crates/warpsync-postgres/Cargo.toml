@@ -1,0 +1,19 @@
+[package]
+name = "warpsync-postgres"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+warpsync-protocol = { path = "../warpsync-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+deadpool-postgres = "0.14"
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+warpsync-sqlite = { path = "../warpsync-sqlite" }

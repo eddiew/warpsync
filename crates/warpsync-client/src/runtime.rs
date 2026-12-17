@@ -1,0 +1,3242 @@
+use crate::error::ClientError;
+use crate::status::{ConnectionState, SyncStatus};
+use crate::token::TokenProvider;
+use futures_util::{SinkExt, StreamExt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::Message;
+use warpsync_protocol::{
+    deserialize_server_frame, ClientFrame, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame,
+    SliceId, SliceSubscription, PROTOCOL_VERSION,
+};
+use warpsync_sqlite::{
+    LocalWriteResult, ReactiveSqliteClient, SchemaDef, SchemaDiffReport, SqlValue,
+    SqliteClientStore, SubscriptionId, TableChangeEvent, TableSubscriptionId,
+};
+
+const MAX_TIMER_CHUNK_MS: u64 = 86_400_000; // 24h chunk to avoid Instant overflow
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+const TABLE_CHANGE_CHANNEL_CAPACITY: usize = 64;
+
+fn ensure_rustls_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+fn normalize_ws_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Configuration for [`WarpSyncClient`].
+#[derive(Debug, Clone)]
+pub struct WarpSyncClientConfig {
+    pub ws_url: String,
+    pub client_id: String,
+    /// `None` uses an in-memory SQLite database; `Some(path)` opens a WAL file-backed SQLite database.
+    pub db_path: Option<PathBuf>,
+    /// Optional slice-to-table ownership map used for sliced resync on breaking table rebuilds.
+    ///
+    /// Keys may be exact slice IDs or slice prefixes (the segment before `:`), mapping to the
+    /// local synced table names owned by those slices.
+    pub slice_tables: Option<BTreeMap<String, Vec<String>>>,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub refresh_before_expiry: Duration,
+    pub ping_interval: Duration,
+    pub pong_timeout: Duration,
+    pub connect_timeout: Duration,
+}
+
+impl Default for WarpSyncClientConfig {
+    fn default() -> Self {
+        Self {
+            ws_url: String::new(),
+            client_id: String::new(),
+            db_path: None,
+            slice_tables: None,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(15),
+            refresh_before_expiry: Duration::from_secs(30),
+            ping_interval: Duration::from_secs(25),
+            pong_timeout: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl WarpSyncClientConfig {
+    pub fn new(ws_url: impl Into<String>, client_id: impl Into<String>) -> Self {
+        Self {
+            ws_url: ws_url.into(),
+            client_id: client_id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Configures slice-to-table ownership so breaking table rebuilds only resync affected slices.
+    pub fn with_slice_tables(mut self, slice_tables: BTreeMap<String, Vec<String>>) -> Self {
+        self.slice_tables = Some(slice_tables);
+        self
+    }
+}
+
+/// Options controlling sync priority and post-unsubscribe TTL retention for a [`SliceHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SliceOptions {
+    /// Lower number = synced first (0 = highest/default priority).
+    pub priority: u8,
+    /// Optional grace period to keep a slice subscribed before unsubscribing and evicting local rows
+    /// after its last handle releases.
+    pub ttl: Option<Duration>,
+}
+
+impl SliceOptions {
+    /// Sets the sync priority (lower = synced first).
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Sets the post-unsubscribe TTL grace duration before unsubscribing and evicting local rows.
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+}
+
+/// Ref-counted subscription handle for a single [`SliceId`].
+///
+/// Calling [`SliceHandle::unsubscribe`] or dropping this handle decrements the slice's
+/// reference count idempotently. When the refcount drops to zero (and the slice is not pinned):
+/// - If no TTL was configured (`ttl: None`), the client sends `ClientFrame::Unsubscribe` to stop
+///   live updates while **keeping local SQLite rows and cursor warm** so a later
+///   [`WarpSyncClient::subscribe_slice`] resumes incrementally without a cold snapshot.
+/// - If a `ttl` was configured, the slice remains subscribed for the effective TTL grace period,
+///   after which it unsubscribes and evicts local SQLite rows and cursor automatically.
+///
+/// Calling [`SliceHandle::unsubscribe_and_evict`] decrements the refcount and, when it drops to
+/// zero (and the slice is not pinned), immediately unsubscribes and evicts local SQLite rows and
+/// cursor without waiting for any TTL grace timer.
+pub struct SliceHandle {
+    slice: SliceId,
+    handle_id: u64,
+    inner: Weak<ClientInner>,
+    released: bool,
+}
+
+impl SliceHandle {
+    /// Returns the [`SliceId`] managed by this handle.
+    pub fn slice(&self) -> &SliceId {
+        &self.slice
+    }
+
+    /// Explicitly decrements the slice's refcount. When the refcount reaches zero (and the slice
+    /// is not pinned), stops live WS updates while keeping local SQLite rows and cursor warm
+    /// (or starts the configured TTL grace timer before unsubscribing and evicting).
+    /// Idempotent with [`Drop`].
+    pub async fn unsubscribe(mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            release_slice_handle_async(&inner, &self.slice, self.handle_id, false).await;
+        }
+    }
+
+    /// Explicitly decrements the slice's refcount. When the refcount reaches zero (and the slice
+    /// is not pinned), immediately unsubscribes from the server and evicts local SQLite rows and
+    /// cursor (bypassing any TTL grace period). Idempotent with [`Drop`].
+    pub async fn unsubscribe_and_evict(mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            release_slice_handle_async(&inner, &self.slice, self.handle_id, true).await;
+        }
+    }
+}
+
+impl Drop for SliceHandle {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            release_slice_handle_sync(&inner, &self.slice, self.handle_id);
+        }
+    }
+}
+
+/// Async stream of table-level change notifications from the local SQLite store.
+///
+/// Fires on snapshots, live server deltas, optimistic mutations, rejections, slice
+/// revocations/evictions, and local SQL writes (`execute_local` / `execute_local_batch`).
+/// Dropping this handle automatically unsubscribes from the dedicated SQLite actor.
+pub struct TableChangeSubscription {
+    id: TableSubscriptionId,
+    rx: mpsc::Receiver<TableChangeEvent>,
+    overflow: Arc<StdMutex<BTreeSet<String>>>,
+    has_overflow: Arc<AtomicBool>,
+    actor_tx: mpsc::WeakUnboundedSender<ActorCmd>,
+    unsubscribed: bool,
+}
+
+impl TableChangeSubscription {
+    /// Returns the unique [`TableSubscriptionId`] assigned by `ReactiveSqliteClient`.
+    pub fn id(&self) -> TableSubscriptionId {
+        self.id
+    }
+
+    /// Awaits the next [`TableChangeEvent`], returning `None` once the client shuts down.
+    pub async fn next(&mut self) -> Option<TableChangeEvent> {
+        match self.rx.recv().await {
+            Some(mut event) => {
+                self.drain_overflow(&mut event.tables);
+                Some(event)
+            }
+            None => {
+                let mut tables = BTreeSet::new();
+                self.drain_overflow(&mut tables);
+                if !tables.is_empty() {
+                    Some(TableChangeEvent { tables })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Attempts to receive the next queued [`TableChangeEvent`] without awaiting.
+    pub fn try_next(&mut self) -> Result<TableChangeEvent, mpsc::error::TryRecvError> {
+        match self.rx.try_recv() {
+            Ok(mut event) => {
+                self.drain_overflow(&mut event.tables);
+                Ok(event)
+            }
+            Err(err) => {
+                let mut tables = BTreeSet::new();
+                self.drain_overflow(&mut tables);
+                if !tables.is_empty() {
+                    Ok(TableChangeEvent { tables })
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Explicitly unsubscribes and releases resources.
+    pub fn unsubscribe(mut self) {
+        self.send_unsubscribe();
+    }
+
+    fn drain_overflow(&self, target: &mut BTreeSet<String>) {
+        if self.has_overflow.load(Ordering::Acquire) {
+            let mut guard = self.overflow.lock().unwrap_or_else(|p| p.into_inner());
+            target.extend(std::mem::take(&mut *guard));
+            self.has_overflow.store(false, Ordering::Release);
+        }
+    }
+
+    fn send_unsubscribe(&mut self) {
+        if !self.unsubscribed {
+            self.unsubscribed = true;
+            if let Some(tx) = self.actor_tx.upgrade() {
+                let _ = tx.send(ActorCmd::UnsubscribeTables(self.id));
+            }
+        }
+    }
+}
+
+impl Drop for TableChangeSubscription {
+    fn drop(&mut self) {
+        self.send_unsubscribe();
+    }
+}
+
+/// Async stream of reactive SQLite query results for a registered SQL query.
+///
+/// Dropping this handle automatically unsubscribes from the dedicated SQLite actor
+/// with zero background threads per subscription.
+pub struct QuerySubscription {
+    id: SubscriptionId,
+    rx: mpsc::UnboundedReceiver<Vec<RowMap>>,
+    actor_tx: mpsc::WeakUnboundedSender<ActorCmd>,
+    unsubscribed: bool,
+}
+
+impl QuerySubscription {
+    /// Returns the unique [`SubscriptionId`] assigned by `ReactiveSqliteClient`.
+    pub fn id(&self) -> SubscriptionId {
+        self.id
+    }
+
+    /// Awaits the next emitted result set (the initial query result is queued immediately).
+    pub async fn recv(&mut self) -> Option<Vec<RowMap>> {
+        self.rx.recv().await
+    }
+
+    /// Attempts to receive the next queued result set without awaiting.
+    pub fn try_recv(&mut self) -> Result<Vec<RowMap>, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    /// Explicitly unsubscribes and releases resources.
+    pub fn unsubscribe(mut self) {
+        self.send_unsubscribe();
+    }
+
+    fn send_unsubscribe(&mut self) {
+        if !self.unsubscribed {
+            self.unsubscribed = true;
+            if let Some(tx) = self.actor_tx.upgrade() {
+                let _ = tx.send(ActorCmd::Unsubscribe(self.id));
+            }
+        }
+    }
+}
+
+impl Drop for QuerySubscription {
+    fn drop(&mut self) {
+        self.send_unsubscribe();
+    }
+}
+
+struct ApplyFrameSummary {
+    pending_mutations: usize,
+}
+
+type QuerySubReply =
+    oneshot::Sender<Result<(SubscriptionId, mpsc::UnboundedReceiver<Vec<RowMap>>), ClientError>>;
+type TableSubResult = (
+    TableSubscriptionId,
+    mpsc::Receiver<TableChangeEvent>,
+    Arc<StdMutex<BTreeSet<String>>>,
+    Arc<AtomicBool>,
+);
+type TableSubReply = oneshot::Sender<Result<TableSubResult, ClientError>>;
+
+enum ActorCmd {
+    Query {
+        sql: String,
+        params: Vec<SqlValue>,
+        reply: oneshot::Sender<Result<Vec<RowMap>, ClientError>>,
+    },
+    SubscribeQuery {
+        sql: String,
+        params: Vec<SqlValue>,
+        watched_tables: Option<Vec<String>>,
+        reply: QuerySubReply,
+    },
+    Unsubscribe(SubscriptionId),
+    SubscribeTables {
+        tables: Option<BTreeSet<String>>,
+        reply: TableSubReply,
+    },
+    UnsubscribeTables(TableSubscriptionId),
+    ExecuteLocal {
+        sql: String,
+        params: Vec<serde_json::Value>,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    ExecuteLocalBatch {
+        sql: String,
+        reply: oneshot::Sender<Result<LocalWriteResult, ClientError>>,
+    },
+    MutateOptimistic {
+        request_id: RequestId,
+        slice: SliceId,
+        ops: Vec<RowOp>,
+        reply: oneshot::Sender<Result<usize, ClientError>>,
+    },
+    RejectMutation {
+        request_id: RequestId,
+        reply: oneshot::Sender<Result<usize, ClientError>>,
+    },
+    ApplyFrame {
+        frame: ServerFrame,
+        reply: oneshot::Sender<Result<ApplyFrameSummary, ClientError>>,
+    },
+    ApplyFramesBatch {
+        frames: Vec<ServerFrame>,
+        reply: oneshot::Sender<Result<ApplyFrameSummary, ClientError>>,
+    },
+    EvictSlice {
+        slice: SliceId,
+        reply: oneshot::Sender<Result<ApplyFrameSummary, ClientError>>,
+    },
+    ApplySchema {
+        schema: SchemaDef,
+        reply: oneshot::Sender<Result<SchemaDiffReport, ClientError>>,
+    },
+    BuildSubscriptions {
+        desired_slices: Vec<SliceId>,
+        reply: oneshot::Sender<Result<Vec<SliceSubscription>, ClientError>>,
+    },
+    Cursor {
+        slice: SliceId,
+        reply: oneshot::Sender<Result<Option<Cursor>, ClientError>>,
+    },
+    PendingCount {
+        reply: oneshot::Sender<Result<usize, ClientError>>,
+    },
+    ActiveSlices {
+        reply: oneshot::Sender<Result<Vec<SliceId>, ClientError>>,
+    },
+    ReadAllRows {
+        reply: oneshot::Sender<Result<BTreeMap<RowKey, RowMap>, ClientError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+enum SupervisorControl {
+    SlicesChanged(Option<oneshot::Sender<()>>),
+    ForceResubscribe(Option<oneshot::Sender<()>>),
+}
+
+struct SqliteActor {
+    reactive: ReactiveSqliteClient,
+}
+
+impl SqliteActor {
+    fn new(reactive: ReactiveSqliteClient) -> Self {
+        Self { reactive }
+    }
+
+    fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                ActorCmd::Query { sql, params, reply } => {
+                    let res = self
+                        .reactive
+                        .query_rows(&sql, &params)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::SubscribeQuery {
+                    sql,
+                    params,
+                    watched_tables,
+                    reply,
+                } => {
+                    let (async_tx, async_rx) = mpsc::unbounded_channel();
+                    let res = self
+                        .reactive
+                        .subscribe_with_callback(sql, params, watched_tables, move |rows| {
+                            async_tx.send(rows).is_ok()
+                        })
+                        .map_err(ClientError::from)
+                        .map(|id| (id, async_rx));
+                    let _ = reply.send(res);
+                }
+                ActorCmd::Unsubscribe(id) => {
+                    self.reactive.unsubscribe(id);
+                }
+                ActorCmd::SubscribeTables { tables, reply } => {
+                    let (tx, sub_rx) =
+                        mpsc::channel::<TableChangeEvent>(TABLE_CHANGE_CHANNEL_CAPACITY);
+                    let overflow = Arc::new(StdMutex::new(BTreeSet::new()));
+                    let has_overflow = Arc::new(AtomicBool::new(false));
+
+                    let cb_overflow = Arc::clone(&overflow);
+                    let cb_has_overflow = Arc::clone(&has_overflow);
+
+                    let id = self.reactive.subscribe_tables(tables, move |event| {
+                        match tx.try_send(event.clone()) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                            Err(mpsc::error::TrySendError::Full(ev)) => {
+                                let mut guard =
+                                    cb_overflow.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.extend(ev.tables);
+                                cb_has_overflow.store(true, Ordering::Release);
+                            }
+                        }
+                    });
+                    let _ = reply.send(Ok((id, sub_rx, overflow, has_overflow)));
+                }
+                ActorCmd::UnsubscribeTables(id) => {
+                    self.reactive.unsubscribe_tables(id);
+                }
+                ActorCmd::ExecuteLocal { sql, params, reply } => {
+                    let res = self
+                        .reactive
+                        .execute_local(&sql, &params)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ExecuteLocalBatch { sql, reply } => {
+                    let res = self
+                        .reactive
+                        .execute_local_batch(&sql)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::MutateOptimistic {
+                    request_id,
+                    slice,
+                    ops,
+                    reply,
+                } => {
+                    let res = self
+                        .reactive
+                        .mutate_optimistic(request_id, slice, ops)
+                        .and_then(|_| self.reactive.pending_count())
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::RejectMutation { request_id, reply } => {
+                    let res = self
+                        .reactive
+                        .reject_mutation(&request_id)
+                        .and_then(|_| self.reactive.pending_count())
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ApplyFrame { frame, reply } => {
+                    let res = self
+                        .reactive
+                        .apply_frame(frame)
+                        .and_then(|_| self.reactive.pending_count())
+                        .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ApplyFramesBatch { frames, reply } => {
+                    let res = self
+                        .reactive
+                        .apply_frames_batch(frames)
+                        .and_then(|_| self.reactive.pending_count())
+                        .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::EvictSlice { slice, reply } => {
+                    let res = self
+                        .reactive
+                        .evict_slice(&slice)
+                        .and_then(|_| self.reactive.pending_count())
+                        .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ApplySchema { schema, reply } => {
+                    let res = self.reactive.apply_schema(schema).map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::BuildSubscriptions {
+                    desired_slices,
+                    reply,
+                } => {
+                    let res = self
+                        .reactive
+                        .build_subscriptions(&desired_slices)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::Cursor { slice, reply } => {
+                    let res = self.reactive.cursor(&slice).map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::PendingCount { reply } => {
+                    let res = self.reactive.pending_count().map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ActiveSlices { reply } => {
+                    let res = self.reactive.active_slices().map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ReadAllRows { reply } => {
+                    let res = self.reactive.read_all_rows().map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::Shutdown { reply } => {
+                    self.reactive.clear_subscriptions();
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+        }
+        self.reactive.clear_subscriptions();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AuthMode {
+    #[default]
+    Capability,
+    Identity,
+}
+
+#[derive(Debug)]
+enum SlicePhase {
+    /// Subscribed on wire, awaiting server authorization (`Ready` / `SliceRevoked`).
+    PendingAuth { resumed_from_cursor: bool },
+    /// Authorized and awaiting/streaming initial snapshot frames.
+    Syncing {
+        snapshot_buf: Option<Vec<ServerFrame>>,
+    },
+    /// Authorized and caught up on live deltas.
+    Synced,
+}
+
+struct SessionState {
+    auth_mode: AuthMode,
+    granted: BTreeSet<SliceId>,
+    slices: BTreeMap<SliceId, SlicePhase>,
+    evicted: BTreeSet<SliceId>,
+}
+
+impl SessionState {
+    fn new(slices_granted: &[SliceId]) -> Self {
+        let auth_mode = if slices_granted.is_empty() {
+            AuthMode::Identity
+        } else {
+            AuthMode::Capability
+        };
+        Self {
+            auth_mode,
+            granted: slices_granted.iter().cloned().collect(),
+            slices: BTreeMap::new(),
+            evicted: BTreeSet::new(),
+        }
+    }
+
+    fn allows_subscribe(&self, slice: &SliceId) -> bool {
+        self.auth_mode == AuthMode::Identity || self.granted.contains(slice)
+    }
+
+    fn is_subscribed(&self, slice: &SliceId) -> bool {
+        self.slices.contains_key(slice)
+    }
+
+    fn active_slices(&self) -> Vec<SliceId> {
+        self.slices.keys().cloned().collect()
+    }
+
+    fn synced_slices(&self) -> Vec<SliceId> {
+        self.slices
+            .iter()
+            .filter(|(_, phase)| matches!(phase, SlicePhase::Synced))
+            .map(|(slice, _)| slice.clone())
+            .collect()
+    }
+
+    fn all_synced(&self) -> bool {
+        self.slices
+            .values()
+            .all(|phase| matches!(phase, SlicePhase::Synced))
+    }
+
+    fn mark_subscribed(&mut self, sub: &SliceSubscription) {
+        let phase = if self.granted.contains(&sub.slice) {
+            if sub.cursor.is_some() {
+                SlicePhase::Synced
+            } else {
+                SlicePhase::Syncing { snapshot_buf: None }
+            }
+        } else {
+            SlicePhase::PendingAuth {
+                resumed_from_cursor: sub.cursor.is_some(),
+            }
+        };
+        self.slices.insert(sub.slice.clone(), phase);
+    }
+
+    fn mark_unsubscribed(&mut self, slice: &SliceId) {
+        self.slices.remove(slice);
+    }
+
+    fn mark_evicted(&mut self, slice: SliceId) {
+        self.evicted.insert(slice);
+    }
+
+    fn clear_evicted_for(&mut self, slices: &[SliceId]) -> bool {
+        let mut removed_any = false;
+        for slice in slices {
+            if self.evicted.remove(slice) {
+                removed_any = true;
+            }
+        }
+        removed_any
+    }
+
+    fn active_granted_for_store(&self) -> Vec<SliceId> {
+        self.granted
+            .iter()
+            .filter(|s| !self.evicted.contains(*s))
+            .cloned()
+            .collect()
+    }
+
+    fn begin_snapshot(&mut self, frame: ServerFrame) -> Result<(), ServerFrame> {
+        let slice = match &frame {
+            ServerFrame::SnapshotBegin { slice, .. } => slice,
+            _ => return Err(frame),
+        };
+        if let Some(phase) = self.slices.get_mut(slice) {
+            *phase = SlicePhase::Syncing {
+                snapshot_buf: Some(vec![frame]),
+            };
+            Ok(())
+        } else {
+            Err(frame)
+        }
+    }
+
+    fn push_snapshot_chunk(&mut self, frame: ServerFrame) -> Result<(), ServerFrame> {
+        let slice = match &frame {
+            ServerFrame::SnapshotChunk { slice, .. } => slice,
+            _ => return Err(frame),
+        };
+        if let Some(SlicePhase::Syncing {
+            snapshot_buf: Some(buf),
+        }) = self.slices.get_mut(slice)
+        {
+            buf.push(frame);
+            Ok(())
+        } else {
+            Err(frame)
+        }
+    }
+
+    fn take_snapshot(&mut self, slice: &SliceId) -> Option<Vec<ServerFrame>> {
+        match self.slices.get_mut(slice) {
+            Some(SlicePhase::Syncing { snapshot_buf }) => snapshot_buf.take(),
+            _ => None,
+        }
+    }
+
+    fn on_snapshot_end(&mut self, slice: &SliceId) {
+        if let Some(phase) = self.slices.get_mut(slice) {
+            *phase = SlicePhase::Synced;
+        }
+    }
+
+    fn on_resync_required(&mut self, slice: &SliceId) {
+        if let Some(phase) = self.slices.get_mut(slice) {
+            *phase = if self.granted.contains(slice) {
+                SlicePhase::Syncing { snapshot_buf: None }
+            } else {
+                SlicePhase::PendingAuth {
+                    resumed_from_cursor: false,
+                }
+            };
+        }
+    }
+
+    fn on_ready(&mut self, slices_granted: Vec<SliceId>) {
+        self.granted = slices_granted.into_iter().collect();
+        self.evicted.clear();
+        self.slices.retain(|s, _| self.granted.contains(s));
+        for phase in self.slices.values_mut() {
+            if let SlicePhase::PendingAuth {
+                resumed_from_cursor,
+            } = *phase
+            {
+                *phase = if resumed_from_cursor {
+                    SlicePhase::Synced
+                } else {
+                    SlicePhase::Syncing { snapshot_buf: None }
+                };
+            }
+        }
+    }
+
+    fn on_slice_revoked(&mut self, slice: &SliceId) {
+        self.granted.remove(slice);
+        self.slices.remove(slice);
+        self.evicted.remove(slice);
+    }
+
+    fn on_error(
+        &mut self,
+        code: &str,
+        message: &str,
+        extra_candidates: impl IntoIterator<Item = SliceId>,
+    ) -> Vec<SliceId> {
+        if !matches!(code, "forbidden_slice" | "auth_error") {
+            return Vec::new();
+        }
+        let mut matched: Vec<SliceId> = self
+            .slices
+            .keys()
+            .filter(|s| {
+                !self.granted.contains(*s)
+                    && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
+            })
+            .cloned()
+            .collect();
+        for s in extra_candidates {
+            if !self.granted.contains(&s)
+                && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
+                && !matched.contains(&s)
+            {
+                matched.push(s);
+            }
+        }
+        for s in &matched {
+            self.slices.remove(s);
+        }
+        matched
+    }
+}
+
+struct GraceExpiry {
+    generation: u64,
+    priority: u8,
+    abort_handle: AbortHandle,
+}
+
+enum SliceRetention {
+    /// One or more live [`SliceHandle`]s hold this slice (invariant: `!handles.is_empty()`).
+    Active {
+        handles: BTreeMap<u64, SliceOptions>,
+        /// Maximum TTL seen across active/released handles in the current refcount>0 cycle.
+        cycle_max_ttl: Option<Duration>,
+    },
+    /// Refcount reached zero with a non-zero TTL; slice stays subscribed until expiry fires.
+    GraceTtl(GraceExpiry),
+}
+
+impl SliceRetention {
+    fn effective_priority(&self) -> u8 {
+        match self {
+            SliceRetention::Active { handles, .. } => {
+                handles.values().map(|o| o.priority).min().unwrap_or(0)
+            }
+            SliceRetention::GraceTtl(grace) => grace.priority,
+        }
+    }
+
+    fn abort_timer_if_grace(&self) {
+        if let SliceRetention::GraceTtl(grace) = self {
+            grace.abort_handle.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SliceManager {
+    pinned_slices: Option<Vec<SliceId>>,
+    session_default_slices: Vec<SliceId>,
+    session_granted_slices: BTreeSet<SliceId>,
+    auth_mode: AuthMode,
+    rejected_slices: BTreeSet<SliceId>,
+    entries: BTreeMap<SliceId, SliceRetention>,
+    pending_evictions: BTreeSet<SliceId>,
+    next_handle_id: u64,
+    next_grace_gen: u64,
+}
+
+impl SliceManager {
+    fn is_pinned(&self, slice: &SliceId) -> bool {
+        match self.pinned_slices.as_ref() {
+            Some(slices) => slices.iter().any(|s| s == slice),
+            None => self.session_default_slices.iter().any(|s| s == slice),
+        }
+    }
+
+    fn is_desired(&self, slice: &SliceId) -> bool {
+        self.is_pinned(slice) || self.entries.contains_key(slice)
+    }
+
+    fn acquire_handle(&mut self, slice: SliceId, options: SliceOptions) -> (u64, bool) {
+        let was_desired = self.is_desired(&slice);
+        self.pending_evictions.remove(&slice);
+        self.rejected_slices.remove(&slice);
+
+        let handle_id = self.next_handle_id;
+        self.next_handle_id = self.next_handle_id.wrapping_add(1);
+
+        match self.entries.entry(slice) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => match occ.get_mut() {
+                SliceRetention::Active {
+                    handles,
+                    cycle_max_ttl,
+                } => {
+                    *cycle_max_ttl = max_opt_duration(*cycle_max_ttl, options.ttl);
+                    handles.insert(handle_id, options);
+                }
+                SliceRetention::GraceTtl(grace) => {
+                    grace.abort_handle.abort();
+                    let mut handles = BTreeMap::new();
+                    handles.insert(handle_id, options);
+                    occ.insert(SliceRetention::Active {
+                        handles,
+                        cycle_max_ttl: options.ttl,
+                    });
+                }
+            },
+            std::collections::btree_map::Entry::Vacant(vac) => {
+                let mut handles = BTreeMap::new();
+                handles.insert(handle_id, options);
+                vac.insert(SliceRetention::Active {
+                    handles,
+                    cycle_max_ttl: options.ttl,
+                });
+            }
+        }
+        (handle_id, !was_desired)
+    }
+
+    /// Computes `pinned_slices (priority 0) ∪ active_handle_slices (min priority) ∪ ttl_grace_slices`.
+    fn resolve_desired_with_priority(&self) -> BTreeMap<SliceId, u8> {
+        let mut out = BTreeMap::new();
+        let pinned = self
+            .pinned_slices
+            .as_deref()
+            .unwrap_or(&self.session_default_slices);
+        for slice in pinned {
+            out.insert(slice.clone(), 0);
+        }
+        for (slice, retention) in &self.entries {
+            let prio = retention.effective_priority();
+            out.entry(slice.clone())
+                .and_modify(|existing| *existing = (*existing).min(prio))
+                .or_insert(prio);
+        }
+        out
+    }
+
+    /// Returns all currently desired slices granted by the server whose effective priority is `<= max_priority`.
+    fn required_granted_slices_for_priority(&self, max_priority: u8) -> Vec<SliceId> {
+        let desired = self.resolve_desired_with_priority();
+        desired
+            .into_iter()
+            .filter(|(slice, prio)| {
+                *prio <= max_priority
+                    && (self.session_granted_slices.contains(slice)
+                        || (self.auth_mode == AuthMode::Identity
+                            && !self.rejected_slices.contains(slice)))
+            })
+            .map(|(slice, _)| slice)
+            .collect()
+    }
+
+    fn reset_session(&mut self) {
+        self.session_granted_slices.clear();
+        self.auth_mode = AuthMode::Capability;
+        self.rejected_slices.clear();
+    }
+
+    fn abort_all_timers(&mut self) {
+        for retention in self.entries.values() {
+            retention.abort_timer_if_grace();
+        }
+        self.entries.clear();
+        self.pending_evictions.clear();
+    }
+}
+
+fn max_opt_duration(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn apply_priorities_and_sort(
+    subs: &mut [SliceSubscription],
+    desired_map: &BTreeMap<SliceId, u8>,
+) {
+    for sub in subs.iter_mut() {
+        sub.priority = desired_map.get(&sub.slice).copied().unwrap_or(0);
+    }
+    subs.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.slice.cmp(&b.slice)));
+}
+
+struct ClientInner {
+    actor_tx: mpsc::UnboundedSender<ActorCmd>,
+    control_tx: mpsc::UnboundedSender<SupervisorControl>,
+    slice_manager: Arc<StdMutex<SliceManager>>,
+    runtime_handle: tokio::runtime::Handle,
+    status_tx: watch::Sender<SyncStatus>,
+    shutdown_tx: watch::Sender<bool>,
+    supervisor_handle: AsyncMutex<Option<JoinHandle<()>>>,
+    actor_handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
+    is_shutdown: AtomicBool,
+}
+
+impl Drop for ClientInner {
+    fn drop(&mut self) {
+        self.is_shutdown.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        self.slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abort_all_timers();
+    }
+}
+
+/// Async reconnecting WarpSync client backed by a dedicated SQLite actor thread
+/// and an automatic WebSocket supervisor task.
+#[derive(Clone)]
+pub struct WarpSyncClient {
+    inner: Arc<ClientInner>,
+}
+
+impl WarpSyncClient {
+    /// Opens the local SQLite store on a dedicated OS thread and spawns the background
+    /// reconnecting WebSocket supervisor task.
+    pub async fn connect(
+        config: WarpSyncClientConfig,
+        schema: SchemaDef,
+        token_provider: Arc<dyn TokenProvider>,
+    ) -> Result<Self, ClientError> {
+        let (actor_tx, actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
+        let (init_tx, init_rx) = oneshot::channel::<Result<usize, ClientError>>();
+
+        let db_path = config.db_path.clone();
+        let slice_tables = config.slice_tables.clone();
+        let thread_name = if config.client_id.is_empty() {
+            "warpsync-sqlite".to_string()
+        } else {
+            format!("warpsync-sqlite-{}", config.client_id)
+        };
+
+        let actor_join = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let store_res = match (db_path, slice_tables) {
+                    (Some(path), Some(st)) => {
+                        SqliteClientStore::open_with_slice_tables(path, schema, st)
+                    }
+                    (Some(path), None) => SqliteClientStore::open(path, schema),
+                    (None, Some(st)) => {
+                        SqliteClientStore::open_in_memory_with_slice_tables(schema, st)
+                    }
+                    (None, None) => SqliteClientStore::open_in_memory(schema),
+                };
+                let store = match store_res {
+                    Ok(store) => store,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(ClientError::Sqlite(err)));
+                        return;
+                    }
+                };
+                let initial_pending = match store.pending_count() {
+                    Ok(count) => count,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(ClientError::Sqlite(err)));
+                        return;
+                    }
+                };
+                let reactive = ReactiveSqliteClient::new(store);
+                let _ = init_tx.send(Ok(initial_pending));
+                SqliteActor::new(reactive).run(actor_rx);
+            })
+            .map_err(|err| {
+                ClientError::Transport(format!("failed to spawn sqlite actor thread: {err}"))
+            })?;
+
+        let initial_pending = match init_rx.await {
+            Ok(Ok(count)) => count,
+            Ok(Err(err)) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = actor_join.join();
+                })
+                .await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = actor_join.join();
+                })
+                .await;
+                return Err(ClientError::Closed);
+            }
+        };
+
+        let initial_status = SyncStatus {
+            state: ConnectionState::Connecting,
+            connected: false,
+            active_slices: Vec::new(),
+            synced_slices: Vec::new(),
+            pending_mutations: initial_pending,
+            reconnect_attempts: 0,
+            last_error: None,
+        };
+
+        let (status_tx, _status_rx) = watch::channel(initial_status);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
+        let runtime_handle = tokio::runtime::Handle::current();
+
+        let supervisor_ctx = SupervisorContext {
+            config,
+            token_provider,
+            actor_tx: actor_tx.clone(),
+            slice_manager: Arc::clone(&slice_manager),
+            status_tx: status_tx.clone(),
+            shutdown_rx,
+            control_rx,
+        };
+
+        let supervisor_handle = tokio::spawn(run_supervisor(supervisor_ctx));
+
+        Ok(Self {
+            inner: Arc::new(ClientInner {
+                actor_tx,
+                control_tx,
+                slice_manager,
+                runtime_handle,
+                status_tx,
+                shutdown_tx,
+                supervisor_handle: AsyncMutex::new(Some(supervisor_handle)),
+                actor_handle: StdMutex::new(Some(actor_join)),
+                is_shutdown: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Executes a typed SQL query against the local SQLite database.
+    pub async fn query(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<SqlValue>,
+    ) -> Result<Vec<RowMap>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::Query {
+            sql: sql.into(),
+            params,
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Registers a reactive SQL query subscription and returns an async [`QuerySubscription`].
+    pub async fn subscribe_query(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<SqlValue>,
+        watched_tables: Option<Vec<String>>,
+    ) -> Result<QuerySubscription, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::SubscribeQuery {
+            sql: sql.into(),
+            params,
+            watched_tables,
+            reply,
+        })?;
+        let (id, sub_rx) = rx.await.map_err(|_| ClientError::Closed)??;
+        Ok(QuerySubscription {
+            id,
+            rx: sub_rx,
+            actor_tx: self.inner.actor_tx.downgrade(),
+            unsubscribed: false,
+        })
+    }
+
+    /// Registers an async table-level change listener on the dedicated SQLite actor thread.
+    ///
+    /// - If `tables` is `None`, emits every table touched by snapshots, live deltas, optimistic
+    ///   mutations, rejections, slice revocations/evictions, and local SQL writes.
+    /// - If `tables` is `Some(set)`, emits only when at least one table in `set` changes,
+    ///   containing the non-empty intersection.
+    pub async fn subscribe_tables(
+        &self,
+        tables: Option<BTreeSet<String>>,
+    ) -> Result<TableChangeSubscription, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::SubscribeTables { tables, reply })?;
+        let (id, sub_rx, overflow, has_overflow) = rx.await.map_err(|_| ClientError::Closed)??;
+        Ok(TableChangeSubscription {
+            id,
+            rx: sub_rx,
+            overflow,
+            has_overflow,
+            actor_tx: self.inner.actor_tx.downgrade(),
+            unsubscribed: false,
+        })
+    }
+
+    /// Executes a parameterized SQL statement against co-located local (non-synced) tables on the
+    /// dedicated SQLite actor thread with authorizer protection against writes to synced or
+    /// `_sync_*` tables.
+    pub async fn execute_local(
+        &self,
+        sql: impl Into<String>,
+        params: Vec<serde_json::Value>,
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ExecuteLocal {
+            sql: sql.into(),
+            params,
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Executes a SQL batch against co-located local (non-synced) tables on the dedicated SQLite
+    /// actor thread with authorizer protection against writes to synced or `_sync_*` tables.
+    pub async fn execute_local_batch(
+        &self,
+        sql: impl Into<String>,
+    ) -> Result<LocalWriteResult, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ExecuteLocalBatch {
+            sql: sql.into(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Enqueues a Zero-style optimistic mutation locally in SQLite and updates reactive queries immediately.
+    pub async fn mutate_optimistic(
+        &self,
+        request_id: RequestId,
+        slice: SliceId,
+        ops: Vec<RowOp>,
+    ) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::MutateOptimistic {
+            request_id,
+            slice,
+            ops,
+            reply,
+        })?;
+        let pending = rx.await.map_err(|_| ClientError::Closed)??;
+        self.inner.status_tx.send_if_modified(|s| {
+            if s.pending_mutations != pending {
+                s.pending_mutations = pending;
+                true
+            } else {
+                false
+            }
+        });
+        Ok(())
+    }
+
+    /// Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
+    pub async fn reject_mutation(&self, request_id: &RequestId) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::RejectMutation {
+            request_id: request_id.clone(),
+            reply,
+        })?;
+        let pending = rx.await.map_err(|_| ClientError::Closed)??;
+        self.inner.status_tx.send_if_modified(|s| {
+            if s.pending_mutations != pending {
+                s.pending_mutations = pending;
+                true
+            } else {
+                false
+            }
+        });
+        Ok(())
+    }
+
+    /// Updates the client's pinned desired slices (priority 0) and notifies the active WebSocket
+    /// supervisor to subscribe newly added slices and unsubscribe removed slices immediately
+    /// without reconnecting.
+    ///
+    /// Removed slices stop receiving live server updates while keeping local SQLite rows and
+    /// cursors warm for fast incremental resume; call [`Self::evict_slice`] to wipe local rows.
+    ///
+    /// Works alongside [`Self::subscribe_slice`]: the effective desired slice set is
+    /// `pinned_slices ∪ active_handle_slices ∪ ttl_grace_slices`.
+    pub async fn set_slices(&self, slices: Vec<SliceId>) -> Result<(), ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        {
+            let mut mgr = self
+                .inner
+                .slice_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for s in &slices {
+                mgr.pending_evictions.remove(s);
+                mgr.rejected_slices.remove(s);
+            }
+            mgr.pinned_slices = Some(slices);
+        }
+        self.notify_supervisor_and_wait(SupervisorControl::SlicesChanged)
+            .await
+    }
+
+    /// Acquires a ref-counted, priority-aware subscription handle for `slice`.
+    ///
+    /// Multiple callers may subscribe to the same `slice`. Its effective priority is the minimum
+    /// (highest urgency) priority among active handles, and its effective TTL is the maximum TTL
+    /// among active/released handles in the current subscription cycle.
+    ///
+    /// If `slice` is currently in a post-unsubscribe TTL grace period, its expiry timer is
+    /// cancelled immediately, keeping local SQLite rows and cursor hot with zero round-trip.
+    pub async fn subscribe_slice(
+        &self,
+        slice: SliceId,
+        options: SliceOptions,
+    ) -> Result<SliceHandle, ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+
+        let (handle_id, needs_notify) = {
+            let mut mgr = self
+                .inner
+                .slice_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            mgr.acquire_handle(slice.clone(), options)
+        };
+
+        if needs_notify {
+            self.notify_supervisor_and_wait(SupervisorControl::SlicesChanged)
+                .await?;
+        }
+
+        Ok(SliceHandle {
+            slice,
+            handle_id,
+            inner: Arc::downgrade(&self.inner),
+            released: false,
+        })
+    }
+
+    /// Explicitly unsubscribes and evicts `slice` from local SQLite state.
+    ///
+    /// Cancels any active TTL grace timer, drops `slice` from pinned/active subscriptions
+    /// (rendering any remaining [`SliceHandle`]s for `slice` inert no-ops on release), sends
+    /// `ClientFrame::Unsubscribe` if currently subscribed on the WebSocket, and deletes local
+    /// SQLite rows, cursor, and pending mutations for `slice` via `ReactiveSqliteClient::evict_slice`
+    /// so reactive queries and table change listeners fire immediately.
+    pub async fn evict_slice(&self, slice: &SliceId) -> Result<(), ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+
+        {
+            let mut mgr = self
+                .inner
+                .slice_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(retention) = mgr.entries.remove(slice) {
+                retention.abort_timer_if_grace();
+            }
+            if let Some(pinned) = mgr.pinned_slices.as_mut() {
+                pinned.retain(|s| s != slice);
+            }
+            mgr.session_default_slices.retain(|s| s != slice);
+            mgr.rejected_slices.remove(slice);
+            mgr.pending_evictions.insert(slice.clone());
+        }
+
+        self.notify_supervisor_and_wait(SupervisorControl::SlicesChanged)
+            .await?;
+
+        // If disconnected/offline when called, ensure local SQLite eviction completes immediately
+        // before returning.
+        let still_pending = {
+            let mut mgr = self
+                .inner
+                .slice_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !mgr.is_desired(slice) {
+                mgr.pending_evictions.remove(slice)
+            } else {
+                false
+            }
+        };
+        if still_pending {
+            let summary = actor_evict_slice(&self.inner.actor_tx, slice.clone()).await?;
+            update_status(&self.inner.status_tx, |s| {
+                s.pending_mutations = summary.pending_mutations;
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Applies an updated declarative SQLite schema. If breaking table changes trigger a resync,
+    /// instructs the active WebSocket supervisor to re-subscribe active slices cleanly with `cursor: None`.
+    pub async fn apply_schema(&self, schema: SchemaDef) -> Result<SchemaDiffReport, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ApplySchema { schema, reply })?;
+        let report = rx.await.map_err(|_| ClientError::Closed)??;
+        if report.resync_triggered {
+            let _ = self
+                .notify_supervisor_and_wait(SupervisorControl::ForceResubscribe)
+                .await;
+        }
+        Ok(report)
+    }
+
+    /// Returns the stored cursor for `slice`, if any.
+    pub async fn cursor(&self, slice: &SliceId) -> Result<Option<Cursor>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::Cursor {
+            slice: slice.clone(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Returns the number of currently pending optimistic mutations in SQLite.
+    pub async fn pending_count(&self) -> Result<usize, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::PendingCount { reply })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Returns the active slices currently recorded in SQLite.
+    pub async fn active_slices(&self) -> Result<Vec<SliceId>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ActiveSlices { reply })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Reads all visible rows across every table in the local SQLite schema.
+    pub async fn read_all_rows(&self) -> Result<BTreeMap<RowKey, RowMap>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ReadAllRows { reply })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Returns a snapshot of the current [`SyncStatus`].
+    pub fn status(&self) -> SyncStatus {
+        self.inner.status_tx.borrow().clone()
+    }
+
+    /// Returns a [`watch::Receiver`] notified whenever [`SyncStatus`] changes.
+    pub fn subscribe_status(&self) -> watch::Receiver<SyncStatus> {
+        self.inner.status_tx.subscribe()
+    }
+
+    /// Waits until the client is connected and every subscribed slice is synced, or until `timeout` elapses.
+    pub async fn wait_synced(&self, timeout: Duration) -> Result<(), ClientError> {
+        let mut rx = self.subscribe_status();
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let fut = async {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return Err(ClientError::Closed);
+                }
+                {
+                    let st = rx.borrow_and_update();
+                    if st.state == ConnectionState::Synced && st.connected {
+                        return Ok(());
+                    }
+                }
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                }
+            }
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(ClientError::Timeout),
+        }
+    }
+
+    /// Waits until `slice` has completed its initial snapshot / sync on the current connection
+    /// (or is already present in `status().synced_slices`), returning `Err(ClientError::Timeout)`
+    /// on deadline or `Err(ClientError::Closed)` if the client shuts down.
+    pub async fn wait_for_slice(
+        &self,
+        slice: &SliceId,
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        let mut rx = self.subscribe_status();
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let fut = async {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return Err(ClientError::Closed);
+                }
+                {
+                    let st = rx.borrow_and_update();
+                    if st.connected && st.synced_slices.iter().any(|s| s == slice) {
+                        return Ok(());
+                    }
+                }
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                }
+            }
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(ClientError::Timeout),
+        }
+    }
+
+    /// Waits until every currently desired slice with `priority <= max_priority` is present in
+    /// `status().synced_slices` on the current connection.
+    ///
+    /// For example, `wait_for_priority(1, ...)` resolves as soon as priority 0 and priority 1
+    /// slices finish syncing, without waiting for lower-priority background/history slices.
+    pub async fn wait_for_priority(
+        &self,
+        max_priority: u8,
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        let mut rx = self.subscribe_status();
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let fut = async {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return Err(ClientError::Closed);
+                }
+                {
+                    let st = rx.borrow_and_update();
+                    if st.connected {
+                        let required = self
+                            .inner
+                            .slice_manager
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .required_granted_slices_for_priority(max_priority);
+                        if required
+                            .iter()
+                            .all(|s| st.synced_slices.iter().any(|synced| synced == s))
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                }
+            }
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(ClientError::Timeout),
+        }
+    }
+
+    /// Gracefully closes the WebSocket connection, stops the supervisor task, and joins the SQLite actor thread.
+    pub async fn shutdown(&self) -> Result<(), ClientError> {
+        self.inner.is_shutdown.store(true, Ordering::Release);
+        let _ = self.inner.shutdown_tx.send(true);
+        self.inner
+            .slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abort_all_timers();
+
+        if let Some(handle) = self.inner.supervisor_handle.lock().await.take() {
+            let _ = handle.await;
+        }
+
+        let (reply, rx) = oneshot::channel();
+        if self.inner.actor_tx.send(ActorCmd::Shutdown { reply }).is_ok() {
+            let _ = rx.await;
+        }
+
+        let maybe_thread = self
+            .inner
+            .actor_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(join_handle) = maybe_thread {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join_handle.join();
+            })
+            .await;
+        }
+
+        Ok(())
+    }
+
+    fn send_actor(&self, cmd: ActorCmd) -> Result<(), ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        self.inner
+            .actor_tx
+            .send(cmd)
+            .map_err(|_| ClientError::Closed)
+    }
+
+    async fn notify_supervisor_and_wait(
+        &self,
+        make_msg: impl FnOnce(Option<oneshot::Sender<()>>) -> SupervisorControl,
+    ) -> Result<(), ClientError> {
+        notify_supervisor_and_wait_inner(&self.inner, make_msg).await
+    }
+}
+
+async fn notify_supervisor_and_wait_inner(
+    inner: &ClientInner,
+    make_msg: impl FnOnce(Option<oneshot::Sender<()>>) -> SupervisorControl,
+) -> Result<(), ClientError> {
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        return Err(ClientError::Closed);
+    }
+    let was_connected = inner.status_tx.borrow().connected;
+    if was_connected {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        inner
+            .control_tx
+            .send(make_msg(Some(ack_tx)))
+            .map_err(|_| ClientError::Closed)?;
+        let mut status_rx = inner.status_tx.subscribe();
+        let mut shutdown_rx = inner.shutdown_tx.subscribe();
+        tokio::select! {
+            _ = ack_rx => {}
+            _ = status_rx.wait_for(|s| !s.connected) => {}
+            _ = shutdown_rx.wait_for(|&shut| shut) => {}
+        }
+    } else {
+        inner
+            .control_tx
+            .send(make_msg(None))
+            .map_err(|_| ClientError::Closed)?;
+    }
+    Ok(())
+}
+
+/// Decrements a slice handle's refcount. When the refcount reaches zero:
+/// - If `force_evict` is `true`, queues immediate unsubscription + local SQLite eviction (bypassing
+///   any configured TTL grace timer).
+/// - Else if a non-zero TTL was configured in this cycle, schedules a TTL grace timer that
+///   unsubscribes and evicts local SQLite rows on expiry.
+/// - Else (`ttl: None`), triggers immediate WS unsubscription while keeping local SQLite rows and
+///   cursor warm for fast incremental resume.
+///
+/// Returns `true` if the supervisor should be notified immediately.
+fn release_slice_handle_locked(
+    inner: &Arc<ClientInner>,
+    slice: &SliceId,
+    handle_id: u64,
+    force_evict: bool,
+) -> bool {
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        return false;
+    }
+
+    let mut mgr = inner
+        .slice_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (released_opts, effective_ttl) = {
+        let Some(SliceRetention::Active {
+            handles,
+            cycle_max_ttl,
+        }) = mgr.entries.get_mut(slice)
+        else {
+            return false;
+        };
+        let Some(released_opts) = handles.remove(&handle_id) else {
+            return false;
+        };
+        if !handles.is_empty() {
+            return false;
+        }
+        let effective_ttl = if force_evict {
+            None
+        } else {
+            cycle_max_ttl.filter(|d| !d.is_zero())
+        };
+        (released_opts, effective_ttl)
+    };
+
+    match effective_ttl {
+        None => {
+            mgr.entries.remove(slice);
+            if !mgr.is_pinned(slice) {
+                if force_evict {
+                    mgr.pending_evictions.insert(slice.clone());
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Some(ttl_duration) => {
+            let generation = mgr.next_grace_gen;
+            mgr.next_grace_gen = mgr.next_grace_gen.wrapping_add(1);
+
+            let weak_inner = Arc::downgrade(inner);
+            let slice_clone = slice.clone();
+            let mut shutdown_rx = inner.shutdown_tx.subscribe();
+            let join = inner.runtime_handle.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut shutdown_rx) => return,
+                    _ = tokio::time::sleep(ttl_duration) => {}
+                }
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                if inner.is_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let should_notify = {
+                    let mut mgr = inner
+                        .slice_manager
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let matches_gen = matches!(
+                        mgr.entries.get(&slice_clone),
+                        Some(SliceRetention::GraceTtl(g)) if g.generation == generation
+                    );
+                    if !matches_gen {
+                        false
+                    } else {
+                        mgr.entries.remove(&slice_clone);
+                        if !mgr.is_pinned(&slice_clone) {
+                            mgr.pending_evictions.insert(slice_clone.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if should_notify {
+                    let _ = inner.control_tx.send(SupervisorControl::SlicesChanged(None));
+                }
+            });
+
+            mgr.entries.insert(
+                slice.clone(),
+                SliceRetention::GraceTtl(GraceExpiry {
+                    generation,
+                    priority: released_opts.priority,
+                    abort_handle: join.abort_handle(),
+                }),
+            );
+            false
+        }
+    }
+}
+
+fn release_slice_handle_sync(inner: &Arc<ClientInner>, slice: &SliceId, handle_id: u64) {
+    if release_slice_handle_locked(inner, slice, handle_id, false) {
+        let _ = inner.control_tx.send(SupervisorControl::SlicesChanged(None));
+    }
+}
+
+async fn release_slice_handle_async(
+    inner: &Arc<ClientInner>,
+    slice: &SliceId,
+    handle_id: u64,
+    force_evict: bool,
+) {
+    if release_slice_handle_locked(inner, slice, handle_id, force_evict) {
+        let _ = notify_supervisor_and_wait_inner(inner, |ack| {
+            SupervisorControl::SlicesChanged(ack)
+        })
+        .await;
+
+        if force_evict {
+            let still_pending = {
+                let mut mgr = inner
+                    .slice_manager
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !mgr.is_desired(slice) {
+                    mgr.pending_evictions.remove(slice)
+                } else {
+                    false
+                }
+            };
+            if still_pending {
+                if let Ok(summary) = actor_evict_slice(&inner.actor_tx, slice.clone()).await {
+                    update_status(&inner.status_tx, |s| {
+                        s.pending_mutations = summary.pending_mutations;
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct SupervisorContext {
+    config: WarpSyncClientConfig,
+    token_provider: Arc<dyn TokenProvider>,
+    actor_tx: mpsc::UnboundedSender<ActorCmd>,
+    slice_manager: Arc<StdMutex<SliceManager>>,
+    status_tx: watch::Sender<SyncStatus>,
+    shutdown_rx: watch::Receiver<bool>,
+    control_rx: mpsc::UnboundedReceiver<SupervisorControl>,
+}
+
+enum SessionOutcome {
+    Shutdown,
+    RefreshToken,
+    Reconnect(ClientError),
+}
+
+async fn run_supervisor(mut ctx: SupervisorContext) {
+    let mut reconnect_attempts: u32 = 0;
+
+    loop {
+        if *ctx.shutdown_rx.borrow() {
+            break;
+        }
+
+        drain_pending_controls(&mut ctx.control_rx);
+        ctx.slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset_session();
+
+        update_status(&ctx.status_tx, |s| {
+            s.state = if reconnect_attempts == 0 {
+                ConnectionState::Connecting
+            } else {
+                ConnectionState::Reconnecting
+            };
+            s.connected = false;
+            s.synced_slices.clear();
+            s.reconnect_attempts = reconnect_attempts;
+        });
+
+        match run_session(&mut ctx, &mut reconnect_attempts).await {
+            SessionOutcome::Shutdown => break,
+            SessionOutcome::RefreshToken => {
+                // Proactive token refresh: reconnect immediately with zero backoff.
+                continue;
+            }
+            SessionOutcome::Reconnect(err) => {
+                ctx.slice_manager
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reset_session();
+
+                let err_msg = err.to_string();
+                let is_auth = matches!(err, ClientError::Auth(_));
+                let delay = compute_backoff(
+                    ctx.config.initial_backoff,
+                    ctx.config.max_backoff,
+                    reconnect_attempts,
+                    &ctx.config.client_id,
+                );
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+
+                tracing::warn!(
+                    client_id = %ctx.config.client_id,
+                    attempt = reconnect_attempts,
+                    backoff_ms = delay.as_millis() as u64,
+                    error = %err_msg,
+                    "warpsync session ended; scheduling reconnect"
+                );
+
+                update_status(&ctx.status_tx, |s| {
+                    s.state = if is_auth {
+                        ConnectionState::Error
+                    } else {
+                        ConnectionState::Reconnecting
+                    };
+                    s.connected = false;
+                    s.synced_slices.clear();
+                    s.reconnect_attempts = reconnect_attempts;
+                    s.last_error = Some(err_msg);
+                });
+
+                if sleep_with_shutdown(
+                    delay,
+                    &mut ctx.shutdown_rx,
+                    &mut ctx.control_rx,
+                    &ctx.actor_tx,
+                    &ctx.slice_manager,
+                    &ctx.status_tx,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    drain_pending_controls(&mut ctx.control_rx);
+    ctx.slice_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .reset_session();
+    update_status(&ctx.status_tx, |s| {
+        s.state = ConnectionState::Disconnected;
+        s.connected = false;
+        s.synced_slices.clear();
+    });
+}
+
+async fn run_session(
+    ctx: &mut SupervisorContext,
+    reconnect_attempts: &mut u32,
+) -> SessionOutcome {
+    // 1. Fetch fresh token from TokenProvider.
+    let session = tokio::select! {
+        biased;
+        _ = wait_shutdown(&mut ctx.shutdown_rx) => return SessionOutcome::Shutdown,
+        res = ctx.token_provider.fetch_token() => match res {
+            Ok(session) => session,
+            Err(err) => return SessionOutcome::Reconnect(err),
+        }
+    };
+
+    {
+        let mut mgr = ctx
+            .slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        mgr.session_default_slices = session.slices;
+    }
+
+    // Flush any pending local evictions queued while disconnected before connecting.
+    if let Err(outcome) = flush_offline_evictions(&ctx.actor_tx, &ctx.slice_manager, &ctx.status_tx).await {
+        return outcome;
+    }
+
+    // 2. Establish WebSocket connection with timeout.
+    ensure_rustls_provider();
+    let ws_url = normalize_ws_url(&ctx.config.ws_url);
+    let connect_fut = tokio_tungstenite::connect_async(&ws_url);
+    let ws_stream = tokio::select! {
+        biased;
+        _ = wait_shutdown(&mut ctx.shutdown_rx) => return SessionOutcome::Shutdown,
+        res = tokio::time::timeout(ctx.config.connect_timeout, connect_fut) => match res {
+            Ok(Ok((stream, _resp))) => stream,
+            Ok(Err(err)) => return SessionOutcome::Reconnect(ClientError::Transport(err.to_string())),
+            Err(_) => return SessionOutcome::Reconnect(ClientError::Timeout),
+        }
+    };
+
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+
+    // 3. Send ClientFrame::Hello.
+    let hello = ClientFrame::Hello {
+        token: session.token,
+        client_id: ctx.config.client_id.clone(),
+        protocol_version: PROTOCOL_VERSION,
+    };
+    if let Err(err) = send_client_frame(&mut ws_tx, &hello, ctx.config.connect_timeout).await {
+        return SessionOutcome::Reconnect(err);
+    }
+
+    // 4. Wait for ServerFrame::Ready.
+    let (slices_granted, expires_at_ms) = tokio::select! {
+        biased;
+        _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+            close_ws_cleanly(&mut ws_tx).await;
+            return SessionOutcome::Shutdown;
+        }
+        res = read_ready(&mut ws_rx, &mut ws_tx, ctx.config.connect_timeout) => match res {
+            Ok(ready) => ready,
+            Err(err) => {
+                close_ws_cleanly(&mut ws_tx).await;
+                return SessionOutcome::Reconnect(err);
+            }
+        }
+    };
+
+    // Successful handshake resets reconnect backoff counter.
+    *reconnect_attempts = 0;
+
+    // 5. Inspect desired slices before applying Ready to SQLite.
+    //    In identity-only JWT mode (`slices_granted.is_empty()`), skip applying an empty Ready
+    //    when desired slices exist so cached offline SQLite rows/cursors survive until the server's
+    //    `Subscribe` authorization responds with `Ready` (allowed) and `SliceRevoked` (denied).
+    let mut state = SessionState::new(&slices_granted);
+    let desired_map = {
+        let mut mgr = ctx
+            .slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        mgr.session_granted_slices = state.granted.clone();
+        mgr.auth_mode = state.auth_mode;
+        mgr.rejected_slices.clear();
+        mgr.resolve_desired_with_priority()
+    };
+
+    let ready_pending_mutations =
+        if state.auth_mode == AuthMode::Identity && !desired_map.is_empty() {
+            None
+        } else {
+            match actor_apply_frame(
+                &ctx.actor_tx,
+                ServerFrame::Ready {
+                    slices_granted,
+                    expires_at_ms,
+                },
+            )
+            .await
+            {
+                Ok(summary) => Some(summary.pending_mutations),
+                Err(ClientError::Closed) => {
+                    close_ws_cleanly(&mut ws_tx).await;
+                    return SessionOutcome::Shutdown;
+                }
+                Err(err) => {
+                    close_ws_cleanly(&mut ws_tx).await;
+                    return SessionOutcome::Reconnect(err);
+                }
+            }
+        };
+
+    let to_subscribe: Vec<SliceId> = desired_map
+        .keys()
+        .filter(|s| state.allows_subscribe(s))
+        .cloned()
+        .collect();
+
+    let mut initial_subs = match actor_build_subscriptions(&ctx.actor_tx, to_subscribe).await {
+        Ok(subs) => subs,
+        Err(ClientError::Closed) => {
+            close_ws_cleanly(&mut ws_tx).await;
+            return SessionOutcome::Shutdown;
+        }
+        Err(err) => {
+            close_ws_cleanly(&mut ws_tx).await;
+            return SessionOutcome::Reconnect(err);
+        }
+    };
+    apply_priorities_and_sort(&mut initial_subs, &desired_map);
+
+    if !initial_subs.is_empty() {
+        let sub_frame = ClientFrame::Subscribe {
+            slices: initial_subs.clone(),
+        };
+        if let Err(err) = send_client_frame(&mut ws_tx, &sub_frame, ctx.config.connect_timeout).await
+        {
+            close_ws_cleanly(&mut ws_tx).await;
+            return SessionOutcome::Reconnect(err);
+        }
+    }
+
+    for sub in &initial_subs {
+        state.mark_subscribed(sub);
+    }
+
+    publish_connected_status(
+        &ctx.status_tx,
+        &state,
+        ready_pending_mutations,
+        None,
+        true,
+    );
+
+    // 6. Set up proactive token refresh timer and WebSocket ping/pong keepalive.
+    let refresh_at_ms =
+        compute_refresh_at_ms(expires_at_ms, now_epoch_ms(), ctx.config.refresh_before_expiry);
+    let refresh_sleep = tokio::time::sleep(next_sleep_until(refresh_at_ms));
+    tokio::pin!(refresh_sleep);
+
+    let mut ping_ticker =
+        tokio::time::interval(ctx.config.ping_interval.max(Duration::from_millis(1)));
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so pings start after `ping_interval`.
+    ping_ticker.tick().await;
+
+    let mut pong_deadline: Option<Instant> = None;
+
+    // 7. Main connected event loop.
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut ctx.shutdown_rx) => {
+                close_ws_cleanly(&mut ws_tx).await;
+                return SessionOutcome::Shutdown;
+            }
+            _ = &mut refresh_sleep => {
+                if now_epoch_ms() >= refresh_at_ms {
+                    tracing::debug!(
+                        client_id = %ctx.config.client_id,
+                        "proactively refreshing authentication token before expiry"
+                    );
+                    close_ws_cleanly(&mut ws_tx).await;
+                    return SessionOutcome::RefreshToken;
+                }
+                refresh_sleep
+                    .as_mut()
+                    .reset(Instant::now() + next_sleep_until(refresh_at_ms));
+            }
+            _ = wait_pong_deadline(pong_deadline) => {
+                tracing::warn!(
+                    client_id = %ctx.config.client_id,
+                    "websocket pong timeout elapsed; reconnecting"
+                );
+                close_ws_cleanly(&mut ws_tx).await;
+                return SessionOutcome::Reconnect(ClientError::Timeout);
+            }
+            _ = ping_ticker.tick() => {
+                if pong_deadline.is_none() {
+                    if let Err(err) = send_ws_message(
+                        &mut ws_tx,
+                        Message::Ping(Default::default()),
+                        ctx.config.connect_timeout,
+                    ).await {
+                        close_ws_cleanly(&mut ws_tx).await;
+                        return SessionOutcome::Reconnect(err);
+                    }
+                    pong_deadline = Some(Instant::now() + ctx.config.pong_timeout);
+                }
+            }
+            maybe_ctrl = ctx.control_rx.recv() => {
+                match maybe_ctrl {
+                    Some(SupervisorControl::SlicesChanged(ack)) => {
+                        let (desired_map, evictions) = {
+                            let mut mgr = ctx
+                                .slice_manager
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let desired = mgr.resolve_desired_with_priority();
+                            let evictions: Vec<SliceId> = mgr
+                                .pending_evictions
+                                .iter()
+                                .filter(|s| !desired.contains_key(*s))
+                                .cloned()
+                                .collect();
+                            mgr.pending_evictions.clear();
+                            (desired, evictions)
+                        };
+
+                        let target: BTreeSet<SliceId> = desired_map
+                            .keys()
+                            .filter(|s| state.allows_subscribe(s))
+                            .cloned()
+                            .collect();
+                        let to_remove: Vec<SliceId> = state
+                            .active_slices()
+                            .into_iter()
+                            .filter(|s| !target.contains(s))
+                            .collect();
+                        let to_add: Vec<SliceId> = target
+                            .iter()
+                            .filter(|s| !state.is_subscribed(s))
+                            .cloned()
+                            .collect();
+
+                        if !to_remove.is_empty() {
+                            let frame = ClientFrame::Unsubscribe {
+                                slices: to_remove.clone(),
+                            };
+                            if let Err(err) =
+                                send_client_frame(&mut ws_tx, &frame, ctx.config.connect_timeout).await
+                            {
+                                ack_control(ack);
+                                close_ws_cleanly(&mut ws_tx).await;
+                                return SessionOutcome::Reconnect(err);
+                            }
+                            for s in &to_remove {
+                                state.mark_unsubscribed(s);
+                            }
+                        }
+
+                        let mut latest_pending: Option<usize> = None;
+                        for s in evictions {
+                            if !target.contains(&s) {
+                                match actor_evict_slice(&ctx.actor_tx, s.clone()).await {
+                                    Ok(summary) => {
+                                        latest_pending = Some(summary.pending_mutations);
+                                        state.mark_evicted(s);
+                                    }
+                                    Err(ClientError::Closed) => {
+                                        ack_control(ack);
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Shutdown;
+                                    }
+                                    Err(err) => {
+                                        ack_control(ack);
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Reconnect(err);
+                                    }
+                                }
+                            }
+                        }
+
+                        if !to_add.is_empty() {
+                            if state.clear_evicted_for(&to_add) {
+                                let active_for_store = state.active_granted_for_store();
+                                match actor_apply_frame(
+                                    &ctx.actor_tx,
+                                    ServerFrame::Ready {
+                                        slices_granted: active_for_store,
+                                        expires_at_ms,
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(summary) => {
+                                        latest_pending = Some(summary.pending_mutations);
+                                    }
+                                    Err(ClientError::Closed) => {
+                                        ack_control(ack);
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Shutdown;
+                                    }
+                                    Err(err) => {
+                                        ack_control(ack);
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Reconnect(err);
+                                    }
+                                }
+                            }
+
+                            let mut subs = match actor_build_subscriptions(&ctx.actor_tx, to_add).await {
+                                Ok(subs) => subs,
+                                Err(ClientError::Closed) => {
+                                    ack_control(ack);
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Shutdown;
+                                }
+                                Err(err) => {
+                                    ack_control(ack);
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
+                            };
+                            apply_priorities_and_sort(&mut subs, &desired_map);
+                            let frame = ClientFrame::Subscribe {
+                                slices: subs.clone(),
+                            };
+                            if let Err(err) =
+                                send_client_frame(&mut ws_tx, &frame, ctx.config.connect_timeout).await
+                            {
+                                ack_control(ack);
+                                close_ws_cleanly(&mut ws_tx).await;
+                                return SessionOutcome::Reconnect(err);
+                            }
+                            for sub in &subs {
+                                state.mark_subscribed(sub);
+                            }
+                        }
+
+                        publish_connected_status(
+                            &ctx.status_tx,
+                            &state,
+                            latest_pending,
+                            None,
+                            false,
+                        );
+                        ack_control(ack);
+                    }
+                    Some(SupervisorControl::ForceResubscribe(ack)) => {
+                        let desired_map = {
+                            let mgr = ctx
+                                .slice_manager
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            mgr.resolve_desired_with_priority()
+                        };
+                        let current = state.active_slices();
+                        if !current.is_empty() {
+                            let mut built = match actor_build_subscriptions(&ctx.actor_tx, current).await {
+                                Ok(subs) => subs,
+                                Err(ClientError::Closed) => {
+                                    ack_control(ack);
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Shutdown;
+                                }
+                                Err(err) => {
+                                    ack_control(ack);
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
+                            };
+                            // Only re-subscribe slices whose cursors were cleared (all slices when
+                            // `slice_tables` is `None`, or only affected slices when sliced rebuild
+                            // is enabled).
+                            built.retain(|sub| sub.cursor.is_none());
+                            if !built.is_empty() {
+                                apply_priorities_and_sort(&mut built, &desired_map);
+                                let slices_to_resync: Vec<SliceId> =
+                                    built.iter().map(|s| s.slice.clone()).collect();
+                                let unsub = ClientFrame::Unsubscribe {
+                                    slices: slices_to_resync.clone(),
+                                };
+                                if let Err(err) =
+                                    send_client_frame(&mut ws_tx, &unsub, ctx.config.connect_timeout).await
+                                {
+                                    ack_control(ack);
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
+                                let resub = ClientFrame::Subscribe { slices: built };
+                                if let Err(err) =
+                                    send_client_frame(&mut ws_tx, &resub, ctx.config.connect_timeout).await
+                                {
+                                    ack_control(ack);
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
+                                for s in &slices_to_resync {
+                                    state.on_resync_required(s);
+                                }
+                                publish_connected_status(
+                                    &ctx.status_tx,
+                                    &state,
+                                    None,
+                                    None,
+                                    false,
+                                );
+                            }
+                        }
+                        ack_control(ack);
+                    }
+                    None => {
+                        close_ws_cleanly(&mut ws_tx).await;
+                        return SessionOutcome::Shutdown;
+                    }
+                }
+            }
+            maybe_msg = ws_rx.next() => {
+                match maybe_msg {
+                    Some(Ok(Message::Text(text))) => {
+                        let frame: ServerFrame = match deserialize_server_frame(text.as_str()) {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                close_ws_cleanly(&mut ws_tx).await;
+                                return SessionOutcome::Reconnect(ClientError::Protocol(format!(
+                                    "failed to decode server frame: {err}"
+                                )));
+                            }
+                        };
+
+                        let outcome = handle_server_frame(
+                            frame,
+                            &ctx.actor_tx,
+                            &ctx.status_tx,
+                            Some(&ctx.slice_manager),
+                            &mut state,
+                        )
+                        .await;
+
+                        if let Some(session_outcome) = outcome {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return session_outcome;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if let Err(err) = send_ws_message(
+                            &mut ws_tx,
+                            Message::Pong(payload),
+                            ctx.config.connect_timeout,
+                        ).await {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        pong_deadline = None;
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        close_ws_cleanly(&mut ws_tx).await;
+                        return SessionOutcome::Reconnect(ClientError::Protocol(
+                            "received unexpected binary frame".into(),
+                        ));
+                    }
+                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => {
+                        return SessionOutcome::Reconnect(ClientError::Transport(
+                            "websocket connection closed by peer".into(),
+                        ));
+                    }
+                    Some(Err(err)) => {
+                        return SessionOutcome::Reconnect(ClientError::Transport(err.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_server_frame(
+    frame: ServerFrame,
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    status_tx: &watch::Sender<SyncStatus>,
+    slice_manager: Option<&StdMutex<SliceManager>>,
+    state: &mut SessionState,
+) -> Option<SessionOutcome> {
+    // Buffer `SnapshotBegin` and `SnapshotChunk` locally per slice so the WebSocket reader
+    // drains chunks back-to-back without stalling on the SQLite actor thread, then flush the
+    // entire snapshot in one `ApplyFramesBatch` round-trip when `SnapshotEnd` arrives.
+    match frame {
+        ServerFrame::SnapshotBegin { slice, cursor } => {
+            match state.begin_snapshot(ServerFrame::SnapshotBegin { slice, cursor }) {
+                Ok(()) => None,
+                Err(stray) => {
+                    let summary = match actor_apply_frame(actor_tx, stray).await {
+                        Ok(summary) => summary,
+                        Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                        Err(err) => return Some(SessionOutcome::Reconnect(err)),
+                    };
+                    publish_connected_status(
+                        status_tx,
+                        state,
+                        Some(summary.pending_mutations),
+                        None,
+                        false,
+                    );
+                    None
+                }
+            }
+        }
+        ServerFrame::SnapshotChunk { slice, table, rows } => {
+            match state.push_snapshot_chunk(ServerFrame::SnapshotChunk { slice, table, rows }) {
+                Ok(()) => None,
+                Err(stray) => {
+                    // Stray chunk without a buffered SnapshotBegin: fall through to actor.
+                    let summary = match actor_apply_frame(actor_tx, stray).await {
+                        Ok(summary) => summary,
+                        Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                        Err(err) => return Some(SessionOutcome::Reconnect(err)),
+                    };
+                    publish_connected_status(
+                        status_tx,
+                        state,
+                        Some(summary.pending_mutations),
+                        None,
+                        false,
+                    );
+                    None
+                }
+            }
+        }
+        ServerFrame::SnapshotEnd {
+            slice,
+            cursor,
+            settled_request_ids,
+        } => {
+            let slice_for_status = slice.clone();
+            let end_frame = ServerFrame::SnapshotEnd {
+                slice,
+                cursor,
+                settled_request_ids,
+            };
+            let summary_res = match state.take_snapshot(&slice_for_status) {
+                Some(mut frames) => {
+                    frames.push(end_frame);
+                    actor_apply_frames_batch(actor_tx, frames).await
+                }
+                None => actor_apply_frame(actor_tx, end_frame).await,
+            };
+            let summary = match summary_res {
+                Ok(summary) => summary,
+                Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                Err(err) => return Some(SessionOutcome::Reconnect(err)),
+            };
+            state.on_snapshot_end(&slice_for_status);
+            publish_connected_status(
+                status_tx,
+                state,
+                Some(summary.pending_mutations),
+                None,
+                false,
+            );
+            None
+        }
+        other => {
+            enum PostAction {
+                None,
+                Ready(Vec<SliceId>),
+                SliceRevoked(SliceId),
+                ResyncRequired(SliceId),
+                ServerError { code: String, message: String },
+            }
+
+            let action = match &other {
+                ServerFrame::Ready { slices_granted, .. } => {
+                    PostAction::Ready(slices_granted.clone())
+                }
+                ServerFrame::SliceRevoked { slice } => PostAction::SliceRevoked(slice.clone()),
+                ServerFrame::ResyncRequired { slice } => PostAction::ResyncRequired(slice.clone()),
+                ServerFrame::Error { code, message } => PostAction::ServerError {
+                    code: code.clone(),
+                    message: message.clone(),
+                },
+                _ => PostAction::None,
+            };
+
+            let summary = match actor_apply_frame(actor_tx, other).await {
+                Ok(summary) => summary,
+                Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                Err(err) => return Some(SessionOutcome::Reconnect(err)),
+            };
+
+            let mut error_note: Option<String> = None;
+
+            match action {
+                PostAction::None => {}
+                PostAction::Ready(slices_granted) => {
+                    state.on_ready(slices_granted);
+                    if let Some(sm) = slice_manager {
+                        let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
+                        mgr.session_granted_slices = state.granted.clone();
+                        for s in &state.granted {
+                            mgr.rejected_slices.remove(s);
+                        }
+                    }
+                }
+                PostAction::SliceRevoked(slice) => {
+                    state.on_slice_revoked(&slice);
+                    if let Some(sm) = slice_manager {
+                        let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
+                        mgr.session_granted_slices = state.granted.clone();
+                        if mgr.auth_mode == AuthMode::Identity {
+                            mgr.rejected_slices.insert(slice);
+                        }
+                    }
+                }
+                PostAction::ResyncRequired(slice) => {
+                    state.on_resync_required(&slice);
+                }
+                PostAction::ServerError { code, message } => {
+                    let formatted = format!("{code}: {message}");
+                    if code == "token_expired" || code == "unauthorized" {
+                        return Some(SessionOutcome::Reconnect(ClientError::Auth(formatted)));
+                    }
+                    if matches!(code.as_str(), "forbidden_slice" | "auth_error") {
+                        let extra_candidates: Vec<SliceId> = if let Some(sm) = slice_manager {
+                            let mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
+                            mgr.resolve_desired_with_priority().into_keys().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let rejected = state.on_error(&code, &message, extra_candidates);
+                        if !rejected.is_empty() {
+                            if let Some(sm) = slice_manager {
+                                let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
+                                mgr.rejected_slices.extend(rejected);
+                            }
+                        }
+                    }
+                    tracing::warn!(code = %code, message = %message, "received server error frame");
+                    error_note = Some(formatted);
+                }
+            }
+
+            publish_connected_status(
+                status_tx,
+                state,
+                Some(summary.pending_mutations),
+                error_note,
+                false,
+            );
+
+            None
+        }
+    }
+}
+
+async fn read_ready<S, T>(
+    ws_rx: &mut S,
+    ws_tx: &mut T,
+    timeout: Duration,
+) -> Result<(Vec<SliceId>, u64), ClientError>
+where
+    S: futures_util::Stream<
+            Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+    T: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        let next = tokio::time::timeout_at(deadline, ws_rx.next())
+            .await
+            .map_err(|_| ClientError::Timeout)?;
+
+        match next {
+            Some(Ok(Message::Ping(payload))) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                send_ws_message(ws_tx, Message::Pong(payload), remaining).await?;
+            }
+            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+            Some(Ok(Message::Text(text))) => {
+                let frame: ServerFrame =
+                    deserialize_server_frame(text.as_str()).map_err(|err| {
+                        ClientError::Protocol(format!("invalid handshake frame: {err}"))
+                    })?;
+                match frame {
+                    ServerFrame::Ready {
+                        slices_granted,
+                        expires_at_ms,
+                    } => return Ok((slices_granted, expires_at_ms)),
+                    ServerFrame::Error { code, message } => {
+                        let formatted = format!("{code}: {message}");
+                        if code == "unauthorized" || code == "token_expired" {
+                            return Err(ClientError::Auth(formatted));
+                        }
+                        return Err(ClientError::Protocol(formatted));
+                    }
+                    other => {
+                        return Err(ClientError::Protocol(format!(
+                            "expected ready frame during handshake, got {other:?}"
+                        )));
+                    }
+                }
+            }
+            Some(Ok(Message::Binary(_))) => {
+                return Err(ClientError::Protocol(
+                    "expected JSON text frame during handshake".into(),
+                ));
+            }
+            Some(Ok(Message::Close(_))) | None => {
+                return Err(ClientError::Transport(
+                    "connection closed during handshake".into(),
+                ));
+            }
+            Some(Err(err)) => return Err(ClientError::Transport(err.to_string())),
+        }
+    }
+}
+
+async fn send_client_frame<T>(
+    ws_tx: &mut T,
+    frame: &ClientFrame,
+    timeout: Duration,
+) -> Result<(), ClientError>
+where
+    T: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let text = serde_json::to_string(frame)
+        .map_err(|err| ClientError::Protocol(format!("failed to encode client frame: {err}")))?;
+    send_ws_message(ws_tx, Message::Text(text.into()), timeout).await
+}
+
+async fn send_ws_message<T>(
+    ws_tx: &mut T,
+    msg: Message,
+    timeout: Duration,
+) -> Result<(), ClientError>
+where
+    T: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    tokio::time::timeout(timeout, ws_tx.send(msg))
+        .await
+        .map_err(|_| ClientError::Timeout)?
+        .map_err(|err| ClientError::Transport(err.to_string()))
+}
+
+async fn close_ws_cleanly<T>(ws_tx: &mut T)
+where
+    T: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws_tx.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, ws_tx.close()).await;
+}
+
+async fn actor_apply_frame(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    frame: ServerFrame,
+) -> Result<ApplyFrameSummary, ClientError> {
+    let (reply, rx) = oneshot::channel();
+    actor_tx
+        .send(ActorCmd::ApplyFrame { frame, reply })
+        .map_err(|_| ClientError::Closed)?;
+    rx.await.map_err(|_| ClientError::Closed)?
+}
+
+async fn actor_apply_frames_batch(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    frames: Vec<ServerFrame>,
+) -> Result<ApplyFrameSummary, ClientError> {
+    let (reply, rx) = oneshot::channel();
+    actor_tx
+        .send(ActorCmd::ApplyFramesBatch { frames, reply })
+        .map_err(|_| ClientError::Closed)?;
+    rx.await.map_err(|_| ClientError::Closed)?
+}
+
+async fn actor_evict_slice(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    slice: SliceId,
+) -> Result<ApplyFrameSummary, ClientError> {
+    let (reply, rx) = oneshot::channel();
+    actor_tx
+        .send(ActorCmd::EvictSlice { slice, reply })
+        .map_err(|_| ClientError::Closed)?;
+    rx.await.map_err(|_| ClientError::Closed)?
+}
+
+async fn actor_build_subscriptions(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    desired_slices: Vec<SliceId>,
+) -> Result<Vec<SliceSubscription>, ClientError> {
+    let (reply, rx) = oneshot::channel();
+    actor_tx
+        .send(ActorCmd::BuildSubscriptions {
+            desired_slices,
+            reply,
+        })
+        .map_err(|_| ClientError::Closed)?;
+    rx.await.map_err(|_| ClientError::Closed)?
+}
+
+async fn flush_offline_evictions(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    slice_manager: &StdMutex<SliceManager>,
+    status_tx: &watch::Sender<SyncStatus>,
+) -> Result<(), SessionOutcome> {
+    let evictions = {
+        let mut mgr = slice_manager.lock().unwrap_or_else(|p| p.into_inner());
+        let desired = mgr.resolve_desired_with_priority();
+        let evictions: Vec<SliceId> = mgr
+            .pending_evictions
+            .iter()
+            .filter(|s| !desired.contains_key(*s))
+            .cloned()
+            .collect();
+        mgr.pending_evictions.clear();
+        evictions
+    };
+    for slice in evictions {
+        match actor_evict_slice(actor_tx, slice).await {
+            Ok(summary) => {
+                update_status(status_tx, |s| {
+                    s.pending_mutations = summary.pending_mutations;
+                });
+            }
+            Err(ClientError::Closed) => return Err(SessionOutcome::Shutdown),
+            Err(err) => return Err(SessionOutcome::Reconnect(err)),
+        }
+    }
+    Ok(())
+}
+
+fn publish_connected_status(
+    status_tx: &watch::Sender<SyncStatus>,
+    state: &SessionState,
+    pending_mutations: Option<usize>,
+    last_error: Option<String>,
+    clear_error: bool,
+) {
+    let is_synced = state.all_synced();
+    let active_vec = state.active_slices();
+    let synced_vec = state.synced_slices();
+    let next_state = if is_synced {
+        ConnectionState::Synced
+    } else {
+        ConnectionState::Connected
+    };
+
+    update_status(status_tx, |s| {
+        s.state = next_state;
+        s.connected = true;
+        s.active_slices = active_vec;
+        s.synced_slices = synced_vec;
+        s.reconnect_attempts = 0;
+        if let Some(pending) = pending_mutations {
+            s.pending_mutations = pending;
+        }
+        if clear_error {
+            s.last_error = None;
+        } else if last_error.is_some() {
+            s.last_error = last_error;
+        }
+    });
+}
+
+fn update_status(status_tx: &watch::Sender<SyncStatus>, f: impl FnOnce(&mut SyncStatus)) {
+    status_tx.send_if_modified(|current| {
+        let mut next = current.clone();
+        f(&mut next);
+        if next != *current {
+            *current = next;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn ack_control(ack: Option<oneshot::Sender<()>>) {
+    if let Some(tx) = ack {
+        let _ = tx.send(());
+    }
+}
+
+fn drain_pending_controls(control_rx: &mut mpsc::UnboundedReceiver<SupervisorControl>) {
+    while let Ok(ctrl) = control_rx.try_recv() {
+        match ctrl {
+            SupervisorControl::SlicesChanged(ack) | SupervisorControl::ForceResubscribe(ack) => {
+                ack_control(ack);
+            }
+        }
+    }
+}
+
+async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    loop {
+        if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn sleep_with_shutdown(
+    delay: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    control_rx: &mut mpsc::UnboundedReceiver<SupervisorControl>,
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    slice_manager: &StdMutex<SliceManager>,
+    status_tx: &watch::Sender<SyncStatus>,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        if *shutdown_rx.borrow() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return true;
+                }
+            }
+            _ = &mut sleep => return false,
+            maybe_ctrl = control_rx.recv() => {
+                match maybe_ctrl {
+                    Some(SupervisorControl::SlicesChanged(ack)) => {
+                        if let Err(SessionOutcome::Shutdown) =
+                            flush_offline_evictions(actor_tx, slice_manager, status_tx).await
+                        {
+                            ack_control(ack);
+                            return true;
+                        }
+                        ack_control(ack);
+                    }
+                    Some(SupervisorControl::ForceResubscribe(ack)) => {
+                        ack_control(ack);
+                    }
+                    None => return true,
+                }
+            }
+        }
+    }
+}
+
+async fn wait_pong_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn compute_refresh_at_ms(
+    expires_at_ms: u64,
+    now_ms: u64,
+    refresh_before_expiry: Duration,
+) -> u64 {
+    let remaining_ms = expires_at_ms.saturating_sub(now_ms);
+    let rbe_ms = u64::try_from(refresh_before_expiry.as_millis()).unwrap_or(u64::MAX);
+    let margin_ms = rbe_ms.min(remaining_ms / 4);
+    let delay_ms = remaining_ms.saturating_sub(margin_ms);
+    now_ms.saturating_add(delay_ms)
+}
+
+fn next_sleep_until(target_ms: u64) -> Duration {
+    let remaining = target_ms.saturating_sub(now_epoch_ms());
+    Duration::from_millis(remaining.min(MAX_TIMER_CHUNK_MS))
+}
+
+fn compute_backoff(initial: Duration, max: Duration, attempt: u32, client_id: &str) -> Duration {
+    let base_ms = u64::try_from(initial.as_millis()).unwrap_or(u64::MAX).max(1);
+    let max_ms = u64::try_from(max.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(base_ms);
+    let shift = attempt.min(30);
+    let exp_ms = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+
+    // Deterministic FNV-1a hash of (client_id, attempt) for ±20% jitter (0.80x..1.20x), clamped to max_ms.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in client_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for byte in attempt.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let permille = 800 + (hash % 401);
+    let jittered_ms = exp_ms.saturating_mul(permille) / 1000;
+    Duration::from_millis(jittered_ms.min(max_ms).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_scales_exponentially_with_deterministic_jitter_and_cap() {
+        let initial = Duration::from_millis(100);
+        let max = Duration::from_secs(1);
+
+        let d0 = compute_backoff(initial, max, 0, "client-a");
+        let d0_repeat = compute_backoff(initial, max, 0, "client-a");
+        assert_eq!(d0, d0_repeat);
+        assert!(d0 >= Duration::from_millis(80) && d0 <= Duration::from_millis(120));
+
+        let d1 = compute_backoff(initial, max, 1, "client-a");
+        assert!(d1 >= Duration::from_millis(160) && d1 <= Duration::from_millis(240));
+
+        let d10 = compute_backoff(initial, max, 10, "client-a");
+        assert!(d10 >= Duration::from_millis(800) && d10 <= max);
+    }
+
+    #[test]
+    fn refresh_schedule_respects_margin_and_short_ttl() {
+        // Long TTL (60s) with 10s refresh_before_expiry -> margin = min(10s, 15s) = 10s -> delay = 50s.
+        let now = 1_000_000;
+        let target = compute_refresh_at_ms(now + 60_000, now, Duration::from_secs(10));
+        assert_eq!(target, now + 50_000);
+
+        // Short TTL (2s) with 1s refresh_before_expiry -> margin = min(1s, 0.5s) = 0.5s -> delay = 1.5s.
+        let target_short = compute_refresh_at_ms(now + 2_000, now, Duration::from_secs(1));
+        assert_eq!(target_short, now + 1_500);
+
+        // Already expired -> immediate.
+        let target_expired = compute_refresh_at_ms(now, now, Duration::from_secs(30));
+        assert_eq!(target_expired, now);
+
+        // Far future u64::MAX -> does not overflow.
+        let target_far = compute_refresh_at_ms(u64::MAX, now, Duration::from_secs(30));
+        assert!(target_far > now);
+    }
+
+    #[tokio::test]
+    async fn snapshot_frames_batch_into_single_actor_handoff_and_clear_on_resync_or_revoke() {
+        let (actor_tx, mut actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
+        let (status_tx, _status_rx) = watch::channel(SyncStatus {
+            state: ConnectionState::Connected,
+            connected: true,
+            active_slices: vec![],
+            synced_slices: vec![],
+            pending_mutations: 0,
+            reconnect_attempts: 0,
+            last_error: None,
+        });
+
+        let slice_a = SliceId::new("workspace:a");
+        let slice_b = SliceId::new("workspace:b");
+        let mut state = SessionState::new(&[slice_a.clone(), slice_b.clone()]);
+        state.mark_subscribed(&SliceSubscription::new(slice_a.clone(), None));
+        state.mark_subscribed(&SliceSubscription::new(slice_b.clone(), None));
+
+        // SnapshotBegin + 3 SnapshotChunks for slice_a must buffer locally with ZERO actor cmds.
+        assert!(handle_server_frame(
+            ServerFrame::SnapshotBegin {
+                slice: slice_a.clone(),
+                cursor: 10,
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+
+        for i in 0..3 {
+            assert!(handle_server_frame(
+                ServerFrame::SnapshotChunk {
+                    slice: slice_a.clone(),
+                    table: "tasks".into(),
+                    rows: vec![(format!("t{i}"), RowMap::new())],
+                },
+                &actor_tx,
+                &status_tx,
+                None,
+                &mut state,
+            )
+            .await
+            .is_none());
+        }
+        assert!(
+            actor_rx.try_recv().is_err(),
+            "SnapshotBegin and SnapshotChunk must not wake the actor thread"
+        );
+        assert!(matches!(
+            state.slices.get(&slice_a),
+            Some(SlicePhase::Syncing {
+                snapshot_buf: Some(buf)
+            }) if buf.len() == 4
+        ));
+
+        // Spawn a mock actor task that counts commands and validates batch sizes.
+        let mock_actor = tokio::spawn(async move {
+            let mut batch_sizes = Vec::new();
+            let mut single_frames = Vec::new();
+            while let Some(cmd) = actor_rx.recv().await {
+                match cmd {
+                    ActorCmd::ApplyFramesBatch { frames, reply } => {
+                        batch_sizes.push(frames.len());
+                        let _ = reply.send(Ok(ApplyFrameSummary {
+                            pending_mutations: 0,
+                        }));
+                    }
+                    ActorCmd::ApplyFrame { frame, reply } => {
+                        single_frames.push(frame);
+                        let _ = reply.send(Ok(ApplyFrameSummary {
+                            pending_mutations: 0,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            (batch_sizes, single_frames)
+        });
+
+        // SnapshotEnd flushes all 5 frames (Begin + 3 Chunks + End) in ONE ApplyFramesBatch.
+        assert!(handle_server_frame(
+            ServerFrame::SnapshotEnd {
+                slice: slice_a.clone(),
+                cursor: 10,
+                settled_request_ids: vec![],
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+        assert!(matches!(state.slices.get(&slice_a), Some(SlicePhase::Synced)));
+        assert!(state.synced_slices().contains(&slice_a));
+
+        // Partial snapshot for slice_b cleared cleanly on ResyncRequired.
+        assert!(handle_server_frame(
+            ServerFrame::SnapshotBegin {
+                slice: slice_b.clone(),
+                cursor: 20,
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+        assert!(handle_server_frame(
+            ServerFrame::SnapshotChunk {
+                slice: slice_b.clone(),
+                table: "tasks".into(),
+                rows: vec![("b1".into(), RowMap::new())],
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+        assert!(matches!(
+            state.slices.get(&slice_b),
+            Some(SlicePhase::Syncing {
+                snapshot_buf: Some(buf)
+            }) if buf.len() == 2
+        ));
+
+        assert!(handle_server_frame(
+            ServerFrame::ResyncRequired {
+                slice: slice_b.clone(),
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+        assert!(matches!(
+            state.slices.get(&slice_b),
+            Some(SlicePhase::Syncing { snapshot_buf: None })
+        ));
+
+        // Partial snapshot for slice_b also cleared cleanly on SliceRevoked.
+        assert!(handle_server_frame(
+            ServerFrame::SnapshotBegin {
+                slice: slice_b.clone(),
+                cursor: 21,
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+        assert!(handle_server_frame(
+            ServerFrame::SliceRevoked {
+                slice: slice_b.clone(),
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
+        assert!(!state.is_subscribed(&slice_b));
+        assert!(!state.granted.contains(&slice_b));
+
+        drop(actor_tx);
+        let (batch_sizes, single_frames) = mock_actor.await.unwrap();
+        assert_eq!(batch_sizes, vec![5]);
+        assert_eq!(single_frames.len(), 2);
+        assert!(matches!(
+            single_frames[0],
+            ServerFrame::ResyncRequired { .. }
+        ));
+        assert!(matches!(
+            single_frames[1],
+            ServerFrame::SliceRevoked { .. }
+        ));
+    }
+
+    #[test]
+    fn slice_manager_merges_pinned_and_handles_with_min_priority_and_sorts() {
+        let mut mgr = SliceManager::default();
+        let s_pin = SliceId::new("slice:z_pinned");
+        let s_high = SliceId::new("slice:m_high");
+        let s_low = SliceId::new("slice:a_low");
+
+        mgr.pinned_slices = Some(vec![s_pin.clone()]);
+        mgr.acquire_handle(
+            s_low.clone(),
+            SliceOptions::default()
+                .with_priority(3)
+                .with_ttl(Duration::from_millis(100)),
+        );
+        mgr.acquire_handle(
+            s_high.clone(),
+            SliceOptions::default()
+                .with_priority(2)
+                .with_ttl(Duration::from_millis(50)),
+        );
+        mgr.acquire_handle(
+            s_high.clone(),
+            SliceOptions::default()
+                .with_priority(1)
+                .with_ttl(Duration::from_millis(200)),
+        );
+        // Handle on an already-pinned slice must keep priority 0 (min(0, 4) == 0).
+        mgr.acquire_handle(s_pin.clone(), SliceOptions::default().with_priority(4));
+
+        let desired = mgr.resolve_desired_with_priority();
+        assert_eq!(desired.get(&s_pin), Some(&0));
+        assert_eq!(desired.get(&s_high), Some(&1));
+        assert_eq!(desired.get(&s_low), Some(&3));
+
+        let mut subs = vec![
+            SliceSubscription::new(s_low.clone(), None),
+            SliceSubscription::new(s_high.clone(), Some(5)),
+            SliceSubscription::new(s_pin.clone(), None),
+        ];
+        apply_priorities_and_sort(&mut subs, &desired);
+        assert_eq!(subs[0].slice, s_pin);
+        assert_eq!(subs[0].priority, 0);
+        assert_eq!(subs[1].slice, s_high);
+        assert_eq!(subs[1].priority, 1);
+        assert_eq!(subs[1].cursor, Some(5));
+        assert_eq!(subs[2].slice, s_low);
+        assert_eq!(subs[2].priority, 3);
+    }
+
+    #[test]
+    fn session_state_identity_auth_promotes_pending_auth_and_tracks_evictions() {
+        let s_resumed = SliceId::new("workspace:resumed");
+        let s_cold = SliceId::new("workspace:cold");
+        let s_denied = SliceId::new("workspace:denied");
+
+        // Identity mode starts with empty granted set.
+        let mut state = SessionState::new(&[]);
+        assert_eq!(state.auth_mode, AuthMode::Identity);
+        assert!(state.allows_subscribe(&s_resumed));
+
+        state.mark_subscribed(&SliceSubscription::new(s_resumed.clone(), Some(42)));
+        state.mark_subscribed(&SliceSubscription::new(s_cold.clone(), None));
+        state.mark_subscribed(&SliceSubscription::new(s_denied.clone(), Some(7)));
+
+        // None are synced yet because all three await server Ready authorization.
+        assert!(!state.all_synced());
+        assert!(state.synced_slices().is_empty());
+        assert_eq!(state.active_slices().len(), 3);
+
+        // Server grants `s_resumed` and `s_cold`, omitting `s_denied`.
+        state.on_ready(vec![s_resumed.clone(), s_cold.clone()]);
+        assert!(!state.is_subscribed(&s_denied));
+        assert!(matches!(
+            state.slices.get(&s_resumed),
+            Some(SlicePhase::Synced)
+        ));
+        assert!(matches!(
+            state.slices.get(&s_cold),
+            Some(SlicePhase::Syncing { snapshot_buf: None })
+        ));
+        assert!(!state.all_synced());
+        assert_eq!(state.synced_slices(), vec![s_resumed.clone()]);
+
+        // Snapshot completion transitions `s_cold` -> Synced, making the whole session Synced.
+        state.on_snapshot_end(&s_cold);
+        assert!(state.all_synced());
+
+        // Eviction + re-subscribe detection works cleanly.
+        state.mark_unsubscribed(&s_cold);
+        state.mark_evicted(s_cold.clone());
+        assert_eq!(state.active_granted_for_store(), vec![s_resumed.clone()]);
+        assert!(state.clear_evicted_for(std::slice::from_ref(&s_cold)));
+        assert!(!state.clear_evicted_for(std::slice::from_ref(&s_cold)));
+    }
+}
