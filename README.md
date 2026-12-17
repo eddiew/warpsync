@@ -21,6 +21,7 @@ A seeded deterministic simulator (`crates/warpsync-sim`) fuzzes out-of-order com
 - **Identity JWT + `slice_auth_sql`:** Clients authenticate with an identity-only JWT (`{ sub, exp }`). On `Subscribe`, `warpsync-server` runs your configured SQL authorization check against Postgres with a bounded TTL cache invalidated immediately by `POST /internal/revoke`. Stateless capability JWTs (`{ sub, slices, exp }`) are also supported.
 - **Managed Postgres capture triggers + `LISTEN/NOTIFY`:** `warpsync-server` installs and verifies hash-tracked statement-level triggers that record row changes into `sync_outbox` and `sync_settled_requests` inside your normal Postgres transactions, waking the server via `LISTEN warpsync_wakeup` (or `POST /internal/wakeup`). No logical replication slots or secondary bucket-storage database are required.
 - **Typed SQLite + optimistic overlay:** Synced rows live in real typed SQLite tables (`TEXT`, `INTEGER`, `REAL`, `BOOLEAN`, `JSON_TEXT`, `BLOB`) with secondary indexes and optional `source_name` column aliasing. Co-located local tables and FTS5 indexes share the same database behind a SQLite authorizer (`execute_local`). Optimistic writes overlay the tables directly and reconcile atomically by `request_id`.
+- **Modular binary channels & Yjs rooms (`warpsync-channels`, `warpsync-yjs`):** Optional config-enabled modules compiled into `warpsync-server` (or composed via `ServerBuilder` as a Rust library) multiplex zero-copy binary pub/sub channels (`EphemeralModule`) and `yrs`-backed Yjs rooms (`YjsModule`) over the same authenticated WebSocket, `slice_auth_sql`, and `/internal/revoke` lifecycle—with append-only Postgres deltas, background snapshot compaction, and a lightweight client provider in [packages/warpsync-yjs](packages/warpsync-yjs).
 
 ## Benchmarks
 
@@ -120,6 +121,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 (cd lean && lake build)
 (cd packages/warpsync-server-sdk && npm test)
+(cd packages/warpsync-yjs && npm test)
 ```
 
 ## Documentation

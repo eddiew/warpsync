@@ -654,6 +654,21 @@ internal open class UniffiForeignFutureStructVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceChannelObserverMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`channelId`: Int,`metaJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceChannelObserverMethod1 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`channelId`: Int,`kind`: Byte,`payload`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceChannelObserverMethod2 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`channelId`: Int,`reason`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceChannelObserverMethod3 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`metaJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+internal interface UniffiCallbackInterfaceChannelObserverMethod4 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceQueryObserverMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`rowsJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -662,6 +677,34 @@ internal interface UniffiCallbackInterfaceStatusObserverMethod0 : com.sun.jna.Ca
 }
 internal interface UniffiCallbackInterfaceTableChangeObserverMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`tables`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("onJoined", "onBinary", "onRevoked", "onError", "onDisconnected", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceChannelObserver(
+    @JvmField internal var `onJoined`: UniffiCallbackInterfaceChannelObserverMethod0? = null,
+    @JvmField internal var `onBinary`: UniffiCallbackInterfaceChannelObserverMethod1? = null,
+    @JvmField internal var `onRevoked`: UniffiCallbackInterfaceChannelObserverMethod2? = null,
+    @JvmField internal var `onError`: UniffiCallbackInterfaceChannelObserverMethod3? = null,
+    @JvmField internal var `onDisconnected`: UniffiCallbackInterfaceChannelObserverMethod4? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `onJoined`: UniffiCallbackInterfaceChannelObserverMethod0? = null,
+        `onBinary`: UniffiCallbackInterfaceChannelObserverMethod1? = null,
+        `onRevoked`: UniffiCallbackInterfaceChannelObserverMethod2? = null,
+        `onError`: UniffiCallbackInterfaceChannelObserverMethod3? = null,
+        `onDisconnected`: UniffiCallbackInterfaceChannelObserverMethod4? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceChannelObserver(`onJoined`,`onBinary`,`onRevoked`,`onError`,`onDisconnected`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceChannelObserver) {
+        `onJoined` = other.`onJoined`
+        `onBinary` = other.`onBinary`
+        `onRevoked` = other.`onRevoked`
+        `onError` = other.`onError`
+        `onDisconnected` = other.`onDisconnected`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
 }
 @Structure.FieldOrder("onRows", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceQueryObserver(
@@ -887,6 +930,26 @@ internal open class UniffiVTableCallbackInterfaceTableChangeObserver(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -897,6 +960,7 @@ internal interface UniffiLib : Library {
             .also { lib: UniffiLib ->
                 uniffiCheckContractApiVersion(lib)
                 uniffiCheckApiChecksums(lib)
+                uniffiCallbackInterfaceChannelObserver.register(lib)
                 uniffiCallbackInterfaceQueryObserver.register(lib)
                 uniffiCallbackInterfaceStatusObserver.register(lib)
                 uniffiCallbackInterfaceTableChangeObserver.register(lib)
@@ -909,6 +973,18 @@ internal interface UniffiLib : Library {
         }
     }
 
+    fun uniffi_warpsync_uniffi_fn_clone_mobilechannelhandle(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
+    fun uniffi_warpsync_uniffi_fn_free_mobilechannelhandle(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel_id(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_leave(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_send_binary(`ptr`: Pointer,`kind`: Byte,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_clone_mobilereadtx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_free_mobilereadtx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -997,6 +1073,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramRowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_join_channel(`ptr`: Pointer,`channel`: RustBuffer.ByValue,`metaJson`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate_optimistic(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`slice`: RustBuffer.ByValue,`opsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1008,6 +1086,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_sql_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_send_channel_binary(`ptr`: Pointer,`channel`: RustBuffer.ByValue,`kind`: Byte,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_set_slices(`ptr`: Pointer,`slices`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1032,6 +1112,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_synced(`ptr`: Pointer,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_init_callback_vtable_channelobserver(`vtable`: UniffiVTableCallbackInterfaceChannelObserver,
     ): Unit
     fun uniffi_warpsync_uniffi_fn_init_callback_vtable_queryobserver(`vtable`: UniffiVTableCallbackInterfaceQueryObserver,
     ): Unit
@@ -1151,6 +1233,14 @@ internal interface UniffiLib : Library {
     ): Unit
     fun ffi_warpsync_uniffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel_id(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_leave(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_send_binary(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_mobilereadtx_query_json(
@@ -1211,6 +1301,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count(
@@ -1222,6 +1314,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_set_slices(
     ): Short
@@ -1251,6 +1345,16 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_channelobserver_on_joined(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_channelobserver_on_binary(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_channelobserver_on_revoked(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_channelobserver_on_error(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_channelobserver_on_disconnected(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_queryobserver_on_rows(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_statusobserver_on_status_changed(
@@ -1274,6 +1378,18 @@ private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
 
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: UniffiLib) {
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel() != 20607.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel_id() != 46354.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_leave() != 58818.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_send_binary() != 50908.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish() != 34396.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1364,6 +1480,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many() != 33440.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel() != 41191.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 16168.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1380,6 +1499,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation() != 22470.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary() != 6130.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_set_slices() != 25565.toShort()) {
@@ -1422,6 +1544,21 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local() != 38858.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_channelobserver_on_joined() != 11380.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_channelobserver_on_binary() != 24189.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_channelobserver_on_revoked() != 26775.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_channelobserver_on_error() != 46136.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_channelobserver_on_disconnected() != 40837.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_queryobserver_on_rows() != 62987.toShort()) {
@@ -1629,6 +1766,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 
 // This template implements a class for working with a Rust struct via a Pointer/Arc<T>
 // to the live Rust struct on the other side of the FFI.
@@ -1791,6 +1947,314 @@ private class JavaLangRefCleanable(
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
 }
+/**
+ * Ref-counted handle for a joined multiplexed binary channel acquired via
+ * [`WarpSyncMobileClient::join_channel`].
+ */
+public interface MobileChannelHandleInterface {
+    
+    /**
+     * Returns the channel name managed by this handle.
+     */
+    fun `channel`(): kotlin.String
+    
+    /**
+     * Returns the server-assigned canonical `channel_id` when joined, or `None` while offline.
+     */
+    fun `channelId`(): kotlin.UInt?
+    
+    /**
+     * Leaves this channel and stops forwarding events. Idempotent.
+     */
+    fun `leave`()
+    
+    /**
+     * Sends a binary payload (`kind`, `payload`) on this channel.
+     */
+    fun `sendBinary`(`kind`: kotlin.UByte, `payload`: kotlin.ByteArray)
+    
+    companion object
+}
+
+/**
+ * Ref-counted handle for a joined multiplexed binary channel acquired via
+ * [`WarpSyncMobileClient::join_channel`].
+ */
+open class MobileChannelHandle: Disposable, AutoCloseable, MobileChannelHandleInterface {
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_free_mobilechannelhandle(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_clone_mobilechannelhandle(pointer!!, status)
+        }
+    }
+
+    
+    /**
+     * Returns the channel name managed by this handle.
+     */override fun `channel`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns the server-assigned canonical `channel_id` when joined, or `None` while offline.
+     */override fun `channelId`(): kotlin.UInt? {
+            return FfiConverterOptionalUInt.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel_id(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Leaves this channel and stops forwarding events. Idempotent.
+     */override fun `leave`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_leave(
+        it, _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Sends a binary payload (`kind`, `payload`) on this channel.
+     */
+    @Throws(MobileSyncException::class)override fun `sendBinary`(`kind`: kotlin.UByte, `payload`: kotlin.ByteArray)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_send_binary(
+        it, FfiConverterUByte.lower(`kind`),FfiConverterByteArray.lower(`payload`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+    
+    companion object
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileChannelHandle: FfiConverter<MobileChannelHandle, Pointer> {
+
+    override fun lower(value: MobileChannelHandle): Pointer {
+        return value.uniffiClonePointer()
+    }
+
+    override fun lift(value: Pointer): MobileChannelHandle {
+        return MobileChannelHandle(value)
+    }
+
+    override fun read(buf: ByteBuffer): MobileChannelHandle {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: MobileChannelHandle) = 8UL
+
+    override fun write(value: MobileChannelHandle, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
 /**
  * Interactive `BEGIN DEFERRED` read transaction handle returned by
  * [`WarpSyncMobileClient::begin_read_tx`].
@@ -3400,6 +3864,12 @@ public interface WarpSyncMobileClientInterface {
     fun `executeUncheckedMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult
     
     /**
+     * Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
+     * to `observer`.
+     */
+    fun `joinChannel`(`channel`: kotlin.String, `metaJson`: kotlin.String?, `observer`: ChannelObserver): MobileChannelHandle
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
     fun `mutateOptimistic`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String)
@@ -3431,6 +3901,11 @@ public interface WarpSyncMobileClientInterface {
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
      */
     fun `rejectMutation`(`requestId`: kotlin.String)
+    
+    /**
+     * Sends a binary payload on a joined channel by name.
+     */
+    fun `sendChannelBinary`(`channel`: kotlin.String, `kind`: kotlin.UByte, `payload`: kotlin.ByteArray)
     
     /**
      * Dynamically updates desired slices on the live WebSocket session without reconnecting.
@@ -3800,6 +4275,23 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
+     * to `observer`.
+     */
+    @Throws(MobileSyncException::class)override fun `joinChannel`(`channel`: kotlin.String, `metaJson`: kotlin.String?, `observer`: ChannelObserver): MobileChannelHandle {
+            return FfiConverterTypeMobileChannelHandle.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_join_channel(
+        it, FfiConverterString.lower(`channel`),FfiConverterOptionalString.lower(`metaJson`),FfiConverterTypeChannelObserver.lower(`observer`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
     @Throws(MobileSyncException::class)override fun `mutateOptimistic`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String)
@@ -3890,6 +4382,21 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(
         it, FfiConverterString.lower(`requestId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Sends a binary payload on a joined channel by name.
+     */
+    @Throws(MobileSyncException::class)override fun `sendChannelBinary`(`channel`: kotlin.String, `kind`: kotlin.UByte, `payload`: kotlin.ByteArray)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_send_channel_binary(
+        it, FfiConverterString.lower(`channel`),FfiConverterUByte.lower(`kind`),FfiConverterByteArray.lower(`payload`),_status)
 }
     }
     
@@ -4523,11 +5030,19 @@ public object FfiConverterTypeMobileSyncError : FfiConverterRustBuffer<MobileSyn
 
 
 /**
- * Callback interface implemented by Swift/Kotlin code to observe reactive SQLite queries.
+ * Callback interface implemented by Swift/Kotlin code to observe multiplexed binary channels.
  */
-public interface QueryObserver {
+public interface ChannelObserver {
     
-    fun `onRows`(`rowsJson`: kotlin.String)
+    fun `onJoined`(`channel`: kotlin.String, `channelId`: kotlin.UInt, `metaJson`: kotlin.String?)
+    
+    fun `onBinary`(`channel`: kotlin.String, `channelId`: kotlin.UInt, `kind`: kotlin.UByte, `payload`: kotlin.ByteArray)
+    
+    fun `onRevoked`(`channel`: kotlin.String, `channelId`: kotlin.UInt, `reason`: kotlin.String?)
+    
+    fun `onError`(`channel`: kotlin.String, `code`: kotlin.String, `message`: kotlin.String, `metaJson`: kotlin.String?)
+    
+    fun `onDisconnected`(`channel`: kotlin.String)
     
     companion object
 }
@@ -4564,6 +5079,124 @@ public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: Ffi
         buf.putLong(lower(value))
     }
 }
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceChannelObserver {
+    internal object `onJoined`: UniffiCallbackInterfaceChannelObserverMethod0 {
+        override fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`channelId`: Int,`metaJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeChannelObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onJoined`(
+                    FfiConverterString.lift(`channel`),
+                    FfiConverterUInt.lift(`channelId`),
+                    FfiConverterOptionalString.lift(`metaJson`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onBinary`: UniffiCallbackInterfaceChannelObserverMethod1 {
+        override fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`channelId`: Int,`kind`: Byte,`payload`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeChannelObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onBinary`(
+                    FfiConverterString.lift(`channel`),
+                    FfiConverterUInt.lift(`channelId`),
+                    FfiConverterUByte.lift(`kind`),
+                    FfiConverterByteArray.lift(`payload`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onRevoked`: UniffiCallbackInterfaceChannelObserverMethod2 {
+        override fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`channelId`: Int,`reason`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeChannelObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onRevoked`(
+                    FfiConverterString.lift(`channel`),
+                    FfiConverterUInt.lift(`channelId`),
+                    FfiConverterOptionalString.lift(`reason`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onError`: UniffiCallbackInterfaceChannelObserverMethod3 {
+        override fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`message`: RustBuffer.ByValue,`metaJson`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeChannelObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onError`(
+                    FfiConverterString.lift(`channel`),
+                    FfiConverterString.lift(`code`),
+                    FfiConverterString.lift(`message`),
+                    FfiConverterOptionalString.lift(`metaJson`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+    internal object `onDisconnected`: UniffiCallbackInterfaceChannelObserverMethod4 {
+        override fun callback(`uniffiHandle`: Long,`channel`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeChannelObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onDisconnected`(
+                    FfiConverterString.lift(`channel`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeChannelObserver.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceChannelObserver.UniffiByValue(
+        `onJoined`,
+        `onBinary`,
+        `onRevoked`,
+        `onError`,
+        `onDisconnected`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_warpsync_uniffi_fn_init_callback_vtable_channelobserver(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeChannelObserver: FfiConverterCallbackInterface<ChannelObserver>()
+
+
+
+
+
+/**
+ * Callback interface implemented by Swift/Kotlin code to observe reactive SQLite queries.
+ */
+public interface QueryObserver {
+    
+    fun `onRows`(`rowsJson`: kotlin.String)
+    
+    companion object
+}
+
+
 
 // Put the implementation in an object so we don't pollute the top-level namespace
 internal object uniffiCallbackInterfaceQueryObserver {

@@ -1,3 +1,4 @@
+use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -167,6 +168,90 @@ impl SliceSubscription {
     }
 }
 
+/// Server-assigned numeric identifier for an active multiplexed binary channel.
+///
+/// IDs are assigned canonically per active channel/room on the server so a single encoded
+/// [`BinaryChannelFrame`] (`Bytes`) can be broadcast zero-copy across all peers in the room.
+/// `0` is reserved and never assigned.
+pub type ChannelId = u32;
+
+/// Fixed 5-byte binary channel header: `[channel_id: u32 LE][kind: u8]`.
+pub const CHANNEL_FRAME_HEADER_LEN: usize = 5;
+
+/// Standard binary channel frame kind tags.
+///
+/// Values `0x00..=0x7F` are reserved for WarpSync and first-party modules;
+/// values `0x80..=0xFF` are available for custom application payloads.
+pub mod channel_frame_kind {
+    /// Ephemeral broadcast payload relayed to all other peers in the channel.
+    pub const EPHEMERAL_BROADCAST: u8 = 0x00;
+    /// Ephemeral directed payload: `[target_len: u16 LE][target_client_id UTF-8][body]`.
+    pub const EPHEMERAL_DIRECT: u8 = 0x01;
+    /// Yjs SyncStep1 (state vector).
+    pub const YJS_SYNC_STEP1: u8 = 0x10;
+    /// Yjs SyncStep2 (diff update in response to SyncStep1).
+    pub const YJS_SYNC_STEP2: u8 = 0x11;
+    /// Yjs incremental document update.
+    pub const YJS_UPDATE: u8 = 0x12;
+    /// Yjs awareness state update (ephemeral, never persisted).
+    pub const YJS_AWARENESS: u8 = 0x13;
+    /// Yjs stateless message on a document channel (UTF-8 JSON or binary).
+    pub const YJS_STATELESS: u8 = 0x14;
+}
+
+/// Errors decoding a [`BinaryChannelFrame`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum BinaryFrameError {
+    #[error("binary channel frame too short: got {len} bytes, need at least {CHANNEL_FRAME_HEADER_LEN}")]
+    TooShort { len: usize },
+    #[error("reserved channel_id 0 in binary frame")]
+    InvalidChannelId,
+}
+
+/// Zero-copy multiplexed binary frame carried inside WebSocket `Message::Binary`.
+///
+/// Wire layout: `[channel_id: u32 LE][kind: u8][payload: Bytes]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryChannelFrame {
+    pub channel_id: ChannelId,
+    pub kind: u8,
+    pub payload: Bytes,
+}
+
+impl BinaryChannelFrame {
+    /// Decodes a binary WebSocket message without copying the payload bytes.
+    pub fn decode(buf: Bytes) -> Result<Self, BinaryFrameError> {
+        if buf.len() < CHANNEL_FRAME_HEADER_LEN {
+            return Err(BinaryFrameError::TooShort { len: buf.len() });
+        }
+        let channel_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if channel_id == 0 {
+            return Err(BinaryFrameError::InvalidChannelId);
+        }
+        let kind = buf[4];
+        let payload = buf.slice(CHANNEL_FRAME_HEADER_LEN..);
+        Ok(Self {
+            channel_id,
+            kind,
+            payload,
+        })
+    }
+
+    /// Encodes this frame into a single contiguous `Bytes` buffer ready for zero-copy broadcast.
+    pub fn encode(&self) -> Bytes {
+        encode_channel_frame(self.channel_id, self.kind, &self.payload)
+    }
+}
+
+/// Encodes `[channel_id: u32 LE][kind: u8][payload]` into a single `Bytes` allocation.
+pub fn encode_channel_frame(channel_id: ChannelId, kind: u8, payload: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(CHANNEL_FRAME_HEADER_LEN + payload.len());
+    out.put_u32_le(channel_id);
+    out.put_u8(kind);
+    out.put_slice(payload);
+    out.freeze()
+}
+
 /// Frames sent from client to sync server over WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -181,6 +266,14 @@ pub enum ClientFrame {
     },
     Unsubscribe {
         slices: Vec<SliceId>,
+    },
+    ChannelJoin {
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
+    },
+    ChannelLeave {
+        channel_id: ChannelId,
     },
 }
 
@@ -213,6 +306,28 @@ pub enum ServerFrame {
     },
     ResyncRequired {
         slice: SliceId,
+    },
+    ChannelJoined {
+        channel: String,
+        channel_id: ChannelId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
+    },
+    ChannelRevoked {
+        channel: String,
+        channel_id: ChannelId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ChannelError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_id: Option<ChannelId>,
+        code: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
     },
     Error {
         code: String,
@@ -261,6 +376,34 @@ struct ResyncRequiredWire {
 struct ErrorWire {
     code: String,
     message: String,
+}
+
+#[derive(Deserialize)]
+struct ChannelJoinedWire {
+    channel: String,
+    channel_id: ChannelId,
+    #[serde(default)]
+    meta: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ChannelRevokedWire {
+    channel: String,
+    channel_id: ChannelId,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChannelErrorWire {
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    channel_id: Option<ChannelId>,
+    code: String,
+    message: String,
+    #[serde(default)]
+    meta: Option<serde_json::Value>,
 }
 
 /// Scans the leading JSON object key when `"type"` is first, returning its plain ASCII
@@ -365,6 +508,32 @@ pub fn deserialize_server_frame(text: &str) -> Result<ServerFrame, serde_json::E
         Some("resync_required") => {
             let w: ResyncRequiredWire = serde_json::from_str(text)?;
             Ok(ServerFrame::ResyncRequired { slice: w.slice })
+        }
+        Some("channel_joined") => {
+            let w: ChannelJoinedWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::ChannelJoined {
+                channel: w.channel,
+                channel_id: w.channel_id,
+                meta: w.meta,
+            })
+        }
+        Some("channel_revoked") => {
+            let w: ChannelRevokedWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::ChannelRevoked {
+                channel: w.channel,
+                channel_id: w.channel_id,
+                reason: w.reason,
+            })
+        }
+        Some("channel_error") => {
+            let w: ChannelErrorWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::ChannelError {
+                channel: w.channel,
+                channel_id: w.channel_id,
+                code: w.code,
+                message: w.message,
+                meta: w.meta,
+            })
         }
         Some("error") => {
             let w: ErrorWire = serde_json::from_str(text)?;
@@ -549,11 +718,50 @@ mod tests {
             ServerFrame::ResyncRequired {
                 slice: SliceId::new("workspace:w1"),
             },
+            ServerFrame::ChannelJoined {
+                channel: "doc:123".into(),
+                channel_id: 7,
+                meta: Some(json!({"generation": "gen-1"})),
+            },
+            ServerFrame::ChannelRevoked {
+                channel: "doc:123".into(),
+                channel_id: 7,
+                reason: Some("revoked".into()),
+            },
+            ServerFrame::ChannelError {
+                channel: Some("doc:123".into()),
+                channel_id: None,
+                code: "stale_generation".into(),
+                message: "cache generation mismatch".into(),
+                meta: Some(json!({"generation": "gen-2"})),
+            },
             ServerFrame::Error {
                 code: "forbidden_slice".into(),
                 message: "slice not granted".into(),
             },
         ]
+    }
+
+    #[test]
+    fn binary_channel_frame_roundtrip_and_zero_copy_slice() {
+        let payload = b"hello yjs update";
+        let raw = encode_channel_frame(42, channel_frame_kind::YJS_UPDATE, payload);
+        assert_eq!(raw.len(), CHANNEL_FRAME_HEADER_LEN + payload.len());
+        let decoded = BinaryChannelFrame::decode(raw.clone()).unwrap();
+        assert_eq!(decoded.channel_id, 42);
+        assert_eq!(decoded.kind, channel_frame_kind::YJS_UPDATE);
+        assert_eq!(decoded.payload.as_ref(), payload);
+        assert_eq!(decoded.encode(), raw);
+
+        assert_eq!(
+            BinaryChannelFrame::decode(Bytes::from_static(&[1, 2, 3, 4])),
+            Err(BinaryFrameError::TooShort { len: 4 })
+        );
+        let zero_id = encode_channel_frame(0, channel_frame_kind::EPHEMERAL_BROADCAST, b"x");
+        assert_eq!(
+            BinaryChannelFrame::decode(zero_id),
+            Err(BinaryFrameError::InvalidChannelId)
+        );
     }
 
     #[test]

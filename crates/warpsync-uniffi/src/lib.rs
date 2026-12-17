@@ -10,9 +10,9 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    ClientError, LocalClientConfig, LocalWriteResult, ReadTxHandle, SliceHandle, SliceOptions,
-    StaticTokenProvider, SyncSessionConfig, WarpSyncClient, WarpSyncClientConfig, WriteTxHandle,
-    DEFAULT_READ_POOL_SIZE,
+    ChannelEvent, ChannelHandle, ClientError, LocalClientConfig, LocalWriteResult, ReadTxHandle,
+    SliceHandle, SliceOptions, StaticTokenProvider, SyncSessionConfig, WarpSyncClient,
+    WarpSyncClientConfig, WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
 use warpsync_protocol::{RequestId, RowOp, SliceId};
 use warpsync_sqlite::{SchemaDef, SchemaDiffReport, SqlValue};
@@ -125,6 +125,16 @@ pub trait StatusObserver: Send + Sync {
     fn on_status_changed(&self, status_json: String);
 }
 
+/// Callback interface implemented by Swift/Kotlin code to observe multiplexed binary channels.
+#[uniffi::export(callback_interface)]
+pub trait ChannelObserver: Send + Sync {
+    fn on_joined(&self, channel: String, channel_id: u32, meta_json: Option<String>);
+    fn on_binary(&self, channel: String, channel_id: u32, kind: u8, payload: Vec<u8>);
+    fn on_revoked(&self, channel: String, channel_id: u32, reason: Option<String>);
+    fn on_error(&self, channel: String, code: String, message: String, meta_json: Option<String>);
+    fn on_disconnected(&self, channel: String);
+}
+
 #[derive(Serialize)]
 struct SchemaDiffReportJson {
     created_tables: Vec<String>,
@@ -161,7 +171,9 @@ struct SubscriptionRegistry {
     tasks: HashMap<u64, JoinHandle<()>>,
     table_tasks: HashMap<u64, CancellableTaskEntry>,
     status_tasks: HashMap<u64, CancellableTaskEntry>,
+    channel_tasks: HashMap<u64, CancellableTaskEntry>,
     next_status_id: u64,
+    next_channel_id: u64,
 }
 
 fn block_on_runtime<F: Future>(runtime: &Runtime, fut: F) -> F::Output {
@@ -179,6 +191,76 @@ fn try_block_on_runtime<F: Future>(runtime: &Runtime, fut: F) -> Option<F::Outpu
         }
         Ok(_) => None,
         Err(_) => Some(runtime.block_on(fut)),
+    }
+}
+
+/// Ref-counted handle for a joined multiplexed binary channel acquired via
+/// [`WarpSyncMobileClient::join_channel`].
+#[derive(uniffi::Object)]
+pub struct MobileChannelHandle {
+    channel: String,
+    sub_id: u64,
+    handle: StdMutex<Option<ChannelHandle>>,
+    subscriptions: Arc<StdMutex<SubscriptionRegistry>>,
+    runtime: Arc<Runtime>,
+}
+
+#[uniffi::export]
+impl MobileChannelHandle {
+    /// Returns the channel name managed by this handle.
+    pub fn channel(&self) -> String {
+        self.channel.clone()
+    }
+
+    /// Returns the server-assigned canonical `channel_id` when joined, or `None` while offline.
+    pub fn channel_id(&self) -> Option<u32> {
+        let guard = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().and_then(|h| h.channel_id())
+    }
+
+    /// Sends a binary payload (`kind`, `payload`) on this channel.
+    pub fn send_binary(&self, kind: u8, payload: Vec<u8>) -> Result<(), MobileSyncError> {
+        let guard = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handle = guard.as_ref().ok_or(MobileSyncError::Closed)?;
+        handle.send_binary(kind, &payload).map_err(client_err)
+    }
+
+    /// Leaves this channel and stops forwarding events. Idempotent.
+    pub fn leave(&self) {
+        let maybe_handle = {
+            let mut guard = self
+                .handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(handle) = maybe_handle {
+            handle.leave();
+        }
+        let maybe_entry = {
+            let mut guard = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.channel_tasks.remove(&self.sub_id)
+        };
+        if let Some(entry) = maybe_entry {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+            let _ = try_block_on_runtime(&self.runtime, entry.handle);
+        }
+    }
+}
+
+impl Drop for MobileChannelHandle {
+    fn drop(&mut self) {
+        self.leave();
     }
 }
 
@@ -564,6 +646,10 @@ impl Drop for WarpSyncMobileClient {
             entry.cancelled.store(true, Ordering::Release);
             entry.handle.abort();
         }
+        for (_, entry) in guard.channel_tasks.drain() {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+        }
     }
 }
 
@@ -726,6 +812,127 @@ impl WarpSyncMobileClient {
     /// local SQLite reads, writes, transactions, and reactive subscriptions alive.
     pub fn disconnect_sync(&self) -> Result<(), MobileSyncError> {
         self.block_on(self.client.disconnect_sync())
+            .map_err(client_err)
+    }
+
+    /// Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
+    /// to `observer`.
+    pub fn join_channel(
+        &self,
+        channel: String,
+        meta_json: Option<String>,
+        observer: Box<dyn ChannelObserver>,
+    ) -> Result<Arc<MobileChannelHandle>, MobileSyncError> {
+        let meta = match meta_json {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                Some(serde_json::from_str::<serde_json::Value>(raw).map_err(|err| {
+                    MobileSyncError::InvalidInput {
+                        msg: format!("invalid channel meta_json: {err}"),
+                    }
+                })?)
+            }
+            _ => None,
+        };
+
+        {
+            let guard = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.closed {
+                return Err(MobileSyncError::Closed);
+            }
+        }
+
+        let (handle, mut rx) = self
+            .client
+            .join_channel(channel.clone(), meta)
+            .map_err(client_err)?;
+        let observer: Arc<dyn ChannelObserver> = Arc::from(observer);
+
+        let mut guard = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            handle.leave();
+            return Err(MobileSyncError::Closed);
+        }
+        let sub_id = guard.next_channel_id;
+        guard.next_channel_id = guard.next_channel_id.wrapping_add(1);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task_cancelled = Arc::clone(&cancelled);
+        let task = self.runtime.spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if task_cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                match ev {
+                    ChannelEvent::Joined {
+                        channel,
+                        channel_id,
+                        meta,
+                    } => {
+                        let meta_str = meta.and_then(|v| serde_json::to_string(&v).ok());
+                        observer.on_joined(channel, channel_id, meta_str);
+                    }
+                    ChannelEvent::Binary {
+                        channel,
+                        channel_id,
+                        kind,
+                        payload,
+                    } => {
+                        observer.on_binary(channel, channel_id, kind, payload.to_vec());
+                    }
+                    ChannelEvent::Revoked {
+                        channel,
+                        channel_id,
+                        reason,
+                    } => {
+                        observer.on_revoked(channel, channel_id, reason);
+                    }
+                    ChannelEvent::Error {
+                        channel,
+                        code,
+                        message,
+                        meta,
+                    } => {
+                        let meta_str = meta.and_then(|v| serde_json::to_string(&v).ok());
+                        observer.on_error(channel, code, message, meta_str);
+                    }
+                    ChannelEvent::Disconnected { channel } => {
+                        observer.on_disconnected(channel);
+                    }
+                }
+            }
+        });
+        guard.channel_tasks.insert(
+            sub_id,
+            CancellableTaskEntry {
+                cancelled,
+                handle: task,
+            },
+        );
+
+        Ok(Arc::new(MobileChannelHandle {
+            channel,
+            sub_id,
+            handle: StdMutex::new(Some(handle)),
+            subscriptions: Arc::clone(&self.subscriptions),
+            runtime: Arc::clone(&self.runtime),
+        }))
+    }
+
+    /// Sends a binary payload on a joined channel by name.
+    pub fn send_channel_binary(
+        &self,
+        channel: String,
+        kind: u8,
+        payload: Vec<u8>,
+    ) -> Result<(), MobileSyncError> {
+        self.client
+            .send_channel_binary(&channel, kind, &payload)
             .map_err(client_err)
     }
 
@@ -1254,8 +1461,9 @@ impl WarpSyncMobileClient {
 
     /// Aborts all active query, table, and status subscriptions and gracefully shuts down the client.
     pub fn shutdown(&self) -> Result<(), MobileSyncError> {
-        let (handles, table_entries, status_entries): (
+        let (handles, table_entries, status_entries, channel_entries): (
             Vec<JoinHandle<()>>,
+            Vec<CancellableTaskEntry>,
             Vec<CancellableTaskEntry>,
             Vec<CancellableTaskEntry>,
         ) = {
@@ -1267,7 +1475,8 @@ impl WarpSyncMobileClient {
             let query_handles = guard.tasks.drain().map(|(_, h)| h).collect();
             let table_entries = guard.table_tasks.drain().map(|(_, e)| e).collect();
             let status_entries = guard.status_tasks.drain().map(|(_, e)| e).collect();
-            (query_handles, table_entries, status_entries)
+            let channel_entries = guard.channel_tasks.drain().map(|(_, e)| e).collect();
+            (query_handles, table_entries, status_entries, channel_entries)
         };
 
         for handle in &handles {
@@ -1281,6 +1490,10 @@ impl WarpSyncMobileClient {
             entry.cancelled.store(true, Ordering::Release);
             entry.handle.abort();
         }
+        for entry in &channel_entries {
+            entry.cancelled.store(true, Ordering::Release);
+            entry.handle.abort();
+        }
         self.block_on(async {
             for handle in handles {
                 let _ = handle.await;
@@ -1289,6 +1502,9 @@ impl WarpSyncMobileClient {
                 let _ = entry.handle.await;
             }
             for entry in status_entries {
+                let _ = entry.handle.await;
+            }
+            for entry in channel_entries {
                 let _ = entry.handle.await;
             }
         });

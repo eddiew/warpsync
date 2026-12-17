@@ -1,5 +1,6 @@
 //! Node.js / Electron N-API native bindings for WarpSync.
 
+use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::{
     ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -17,9 +18,9 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    LocalClientConfig, LocalWriteResult, ReadTxHandle, SliceHandle, SliceOptions,
-    StaticTokenProvider, SyncSessionConfig, WarpSyncClient, WarpSyncClientConfig, WriteTxHandle,
-    DEFAULT_READ_POOL_SIZE,
+    ChannelEvent, ChannelHandle, LocalClientConfig, LocalWriteResult, ReadTxHandle, SliceHandle,
+    SliceOptions, StaticTokenProvider, SyncSessionConfig, WarpSyncClient, WarpSyncClientConfig,
+    WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
 use warpsync_protocol::{RequestId, RowMap, RowOp, SliceId};
 use warpsync_sqlite::codec::base64_encode;
@@ -548,13 +549,92 @@ impl ToSql for DirectSqlParam {
     }
 }
 
+/// Ref-counted handle for a joined multiplexed binary channel returned by
+/// [`NativeWarpSyncClient::join_channel`].
+#[napi]
+pub struct NativeChannelHandle {
+    channel: String,
+    sub_id: u32,
+    handle: Arc<StdMutex<Option<ChannelHandle>>>,
+    subscriptions: Arc<StdMutex<SubscriptionRegistry>>,
+}
+
+#[napi]
+impl NativeChannelHandle {
+    /// Returns the channel name managed by this handle.
+    #[napi(getter)]
+    pub fn channel(&self) -> String {
+        self.channel.clone()
+    }
+
+    /// Returns the server-assigned canonical `channel_id` when joined, or `null` while offline.
+    #[napi]
+    pub fn channel_id(&self) -> Option<u32> {
+        let guard = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().and_then(|h| h.channel_id())
+    }
+
+    /// Sends a zero-copy binary payload (`kind` in `0..=255`, `payload: Buffer`) on this channel.
+    #[napi]
+    pub fn send_binary(&self, kind: u32, payload: Buffer) -> napi::Result<()> {
+        let kind_u8 = u8::try_from(kind)
+            .map_err(|_| napi::Error::from_reason(format!("channel kind {kind} exceeds u8")))?;
+        let guard = self
+            .handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| napi::Error::from_reason("channel handle already left"))?;
+        handle
+            .send_binary(kind_u8, payload.as_ref())
+            .map_err(client_err)
+    }
+
+    /// Leaves this channel and stops event delivery. Idempotent.
+    #[napi]
+    pub fn leave(&self) {
+        let maybe_handle = {
+            let mut guard = self
+                .handle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(handle) = maybe_handle {
+            handle.leave();
+        }
+        let maybe_task = {
+            let mut guard = self
+                .subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.channel_tasks.remove(&self.sub_id)
+        };
+        if let Some(task) = maybe_task {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for NativeChannelHandle {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
 #[derive(Default)]
 struct SubscriptionRegistry {
     closed: bool,
     next_status_id: u32,
+    next_channel_id: u32,
     tasks: HashMap<u32, JoinHandle<()>>,
     table_tasks: HashMap<u32, JoinHandle<()>>,
     status_tasks: HashMap<u32, JoinHandle<()>>,
+    channel_tasks: HashMap<u32, JoinHandle<()>>,
 }
 
 /// Native N-API wrapper around [`warpsync_client::WarpSyncClient`].
@@ -587,6 +667,9 @@ impl Drop for NativeWarpSyncClient {
             handle.abort();
         }
         for (_, handle) in guard.status_tasks.drain() {
+            handle.abort();
+        }
+        for (_, handle) in guard.channel_tasks.drain() {
             handle.abort();
         }
     }
@@ -1252,6 +1335,131 @@ impl NativeWarpSyncClient {
         }
     }
 
+    /// Joins a multiplexed binary channel on the existing WarpSync WebSocket and delivers
+    /// structured events (`joined`, `binary`, `revoked`, `error`, `disconnected`) to `callback`.
+    #[napi(
+        ts_args_type = "channel: string, meta: Record<string, unknown> | null | undefined, callback: (event: ChannelEvent) => void"
+    )]
+    pub fn join_channel(
+        &self,
+        env: Env,
+        channel: String,
+        meta: Option<serde_json::Value>,
+        callback: JsFunction,
+    ) -> napi::Result<NativeChannelHandle> {
+        let mut tsfn: ThreadsafeFunction<ChannelEvent, ErrorStrategy::Fatal> = callback
+            .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<ChannelEvent>| {
+                let mut obj = ctx.env.create_object()?;
+                match ctx.value {
+                    ChannelEvent::Joined {
+                        channel,
+                        channel_id,
+                        meta,
+                    } => {
+                        obj.set_named_property("type", "joined")?;
+                        obj.set_named_property("channel", channel)?;
+                        obj.set_named_property("channelId", channel_id)?;
+                        if let Some(meta_val) = meta {
+                            obj.set_named_property("meta", ctx.env.to_js_value(&meta_val)?)?;
+                        }
+                    }
+                    ChannelEvent::Binary {
+                        channel,
+                        channel_id,
+                        kind,
+                        payload,
+                    } => {
+                        obj.set_named_property("type", "binary")?;
+                        obj.set_named_property("channel", channel)?;
+                        obj.set_named_property("channelId", channel_id)?;
+                        obj.set_named_property("kind", u32::from(kind))?;
+                        let buf = ctx.env.create_buffer_with_data(payload.to_vec())?;
+                        obj.set_named_property("payload", buf.into_raw())?;
+                    }
+                    ChannelEvent::Revoked {
+                        channel,
+                        channel_id,
+                        reason,
+                    } => {
+                        obj.set_named_property("type", "revoked")?;
+                        obj.set_named_property("channel", channel)?;
+                        obj.set_named_property("channelId", channel_id)?;
+                        if let Some(reason_str) = reason {
+                            obj.set_named_property("reason", reason_str)?;
+                        }
+                    }
+                    ChannelEvent::Error {
+                        channel,
+                        code,
+                        message,
+                        meta,
+                    } => {
+                        obj.set_named_property("type", "error")?;
+                        obj.set_named_property("channel", channel)?;
+                        obj.set_named_property("code", code)?;
+                        obj.set_named_property("message", message)?;
+                        if let Some(meta_val) = meta {
+                            obj.set_named_property("meta", ctx.env.to_js_value(&meta_val)?)?;
+                        }
+                    }
+                    ChannelEvent::Disconnected { channel } => {
+                        obj.set_named_property("type", "disconnected")?;
+                        obj.set_named_property("channel", channel)?;
+                    }
+                }
+                Ok(vec![obj.into_unknown()])
+            })?;
+        let _ = tsfn.unref(&env);
+
+        let (handle, mut rx) = self
+            .client
+            .join_channel(channel.clone(), meta)
+            .map_err(client_err)?;
+
+        let mut guard = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.closed {
+            drop(tsfn);
+            handle.leave();
+            return Err(napi::Error::from_reason("client is shut down"));
+        }
+        guard.next_channel_id = guard.next_channel_id.wrapping_add(1).max(1);
+        let sub_id = guard.next_channel_id;
+
+        let task = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking) != napi::Status::Ok {
+                    break;
+                }
+            }
+        });
+        guard.channel_tasks.insert(sub_id, task);
+
+        Ok(NativeChannelHandle {
+            channel,
+            sub_id,
+            handle: Arc::new(StdMutex::new(Some(handle))),
+            subscriptions: Arc::clone(&self.subscriptions),
+        })
+    }
+
+    /// Sends a zero-copy binary payload on a joined channel by name.
+    #[napi]
+    pub fn send_channel_binary(
+        &self,
+        channel: String,
+        kind: u32,
+        payload: Buffer,
+    ) -> napi::Result<()> {
+        let kind_u8 = u8::try_from(kind)
+            .map_err(|_| napi::Error::from_reason(format!("channel kind {kind} exceeds u8")))?;
+        self.client
+            .send_channel_binary(&channel, kind_u8, payload.as_ref())
+            .map_err(client_err)
+    }
+
     /// Executes a parameterized SQL statement against co-located local (non-synced) tables
     /// with authorizer protection against writes to synced or `_sync_*` tables.
     #[napi(
@@ -1505,6 +1713,7 @@ impl NativeWarpSyncClient {
             let mut all: Vec<JoinHandle<()>> = guard.tasks.drain().map(|(_, h)| h).collect();
             all.extend(guard.table_tasks.drain().map(|(_, h)| h));
             all.extend(guard.status_tasks.drain().map(|(_, h)| h));
+            all.extend(guard.channel_tasks.drain().map(|(_, h)| h));
             all
         };
 

@@ -49,6 +49,11 @@ fn print_usage() {
            WARPSYNC_JWT_PUBLIC_KEY_PEM   RS256 RSA public key PEM\n  \
            WARPSYNC_INTERNAL_SECRET      Bearer secret for /internal/* endpoints\n  \
            WARPSYNC_AUTO_MIGRATE         Run outbox schema migrations on startup (true/false)\n  \
+           WARPSYNC_CHANNELS_ENABLED     Enable multiplexed binary channels (true/false)\n  \
+           WARPSYNC_YJS_ENABLED          Enable modular yrs Yjs rooms (true/false)\n  \
+           WARPSYNC_YJS_SCHEMA           Postgres schema for Yjs tables\n  \
+           WARPSYNC_YJS_SEED_URL         Webhook URL for cold-miss Yjs document seeding\n  \
+           WARPSYNC_YJS_MIRROR_URL       Webhook URL for debounced Yjs mirroring\n  \
            RUST_LOG                      Tracing log filter (default info)"
     );
 }

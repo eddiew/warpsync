@@ -13,12 +13,21 @@ pub use auth::{
     VerifiedClaims,
 };
 pub use config::{AppConfig, ConfigError, TableConfig};
+#[cfg(feature = "channels")]
+pub use config::ChannelsAppConfig;
+#[cfg(feature = "yjs")]
+pub use config::YjsAppConfig;
 pub use http::{
     build_router, build_router_with_authorizer, build_router_with_readiness, ReadinessCheck,
-    ServerConfig,
+    ServerBuilder, ServerConfig,
 };
 pub use hub::{
     AsyncSyncHub, ClientConnection, HubConfig, HubMetricsSnapshot, OutboundFrame,
     RawClientConnection,
 };
 pub use runner::{run_server, run_server_on_listener, spawn_pg_notify_listener, ServerError};
+
+#[cfg(feature = "channels")]
+pub use warpsync_channels;
+#[cfg(feature = "yjs")]
+pub use warpsync_yjs;

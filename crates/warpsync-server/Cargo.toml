@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["channels", "yjs"]
+channels = ["dep:warpsync-channels"]
+yjs = ["channels", "dep:warpsync-yjs"]
+
 [[bin]]
 name = "warpsync-server"
 path = "src/main.rs"
@@ -12,6 +17,9 @@ path = "src/main.rs"
 warpsync-protocol = { path = "../warpsync-protocol" }
 warpsync-core = { path = "../warpsync-core" }
 warpsync-postgres = { path = "../warpsync-postgres" }
+warpsync-channels = { path = "../warpsync-channels", optional = true }
+warpsync-yjs = { path = "../warpsync-yjs", optional = true }
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -30,6 +38,7 @@ deadpool-postgres = "0.14"
 [dev-dependencies]
 warpsync-client = { path = "../warpsync-client" }
 warpsync-sqlite = { path = "../warpsync-sqlite" }
+yrs = "0.28"
 tempfile = "3"
 tokio-tungstenite.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

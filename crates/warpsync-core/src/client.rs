@@ -161,7 +161,10 @@ impl ClientEngine {
                 self.cursors.remove(&slice);
                 self.staging.remove(&slice);
             }
-            ServerFrame::Error { .. } => {}
+            ServerFrame::ChannelJoined { .. }
+            | ServerFrame::ChannelRevoked { .. }
+            | ServerFrame::ChannelError { .. }
+            | ServerFrame::Error { .. } => {}
         }
     }
 

@@ -1,0 +1,25 @@
+[package]
+name = "warpsync-yjs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-performance Rust Yjs (yrs) room module for WarpSync with append-only Postgres persistence and compaction"
+
+[dependencies]
+warpsync-protocol = { path = "../warpsync-protocol" }
+warpsync-channels = { path = "../warpsync-channels" }
+yrs = "0.28"
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+axum = { version = "0.8" }
+deadpool-postgres = "0.14"
+tokio-postgres = "0.7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

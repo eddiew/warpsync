@@ -7,9 +7,9 @@ pub mod token;
 
 pub use error::ClientError;
 pub use runtime::{
-    LocalClientConfig, QuerySubscription, ReadTxHandle, SliceHandle, SliceOptions,
-    SyncSessionConfig, TableChangeSubscription, WarpSyncClient, WarpSyncClientConfig,
-    WriteTxHandle, DEFAULT_READ_POOL_SIZE,
+    ChannelEvent, ChannelHandle, LocalClientConfig, QuerySubscription, ReadTxHandle, SliceHandle,
+    SliceOptions, SyncSessionConfig, TableChangeSubscription, WarpSyncClient,
+    WarpSyncClientConfig, WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
 pub use status::{ConnectionState, SyncStatus};
 pub use token::{AuthSession, FnTokenProvider, StaticTokenProvider, TokenProvider};

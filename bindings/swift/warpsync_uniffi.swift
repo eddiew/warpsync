@@ -509,6 +509,203 @@ fileprivate struct FfiConverterString: FfiConverter {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
+    }
+}
+
+
+
+
+/**
+ * Ref-counted handle for a joined multiplexed binary channel acquired via
+ * [`WarpSyncMobileClient::join_channel`].
+ */
+public protocol MobileChannelHandleProtocol : AnyObject {
+    
+    /**
+     * Returns the channel name managed by this handle.
+     */
+    func channel()  -> String
+    
+    /**
+     * Returns the server-assigned canonical `channel_id` when joined, or `None` while offline.
+     */
+    func channelId()  -> UInt32?
+    
+    /**
+     * Leaves this channel and stops forwarding events. Idempotent.
+     */
+    func leave() 
+    
+    /**
+     * Sends a binary payload (`kind`, `payload`) on this channel.
+     */
+    func sendBinary(kind: UInt8, payload: Data) throws 
+    
+}
+
+/**
+ * Ref-counted handle for a joined multiplexed binary channel acquired via
+ * [`WarpSyncMobileClient::join_channel`].
+ */
+open class MobileChannelHandle:
+    MobileChannelHandleProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_warpsync_uniffi_fn_clone_mobilechannelhandle(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_warpsync_uniffi_fn_free_mobilechannelhandle(pointer, $0) }
+    }
+
+    
+
+    
+    /**
+     * Returns the channel name managed by this handle.
+     */
+open func channel() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Returns the server-assigned canonical `channel_id` when joined, or `None` while offline.
+     */
+open func channelId() -> UInt32? {
+    return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel_id(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Leaves this channel and stops forwarding events. Idempotent.
+     */
+open func leave() {try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_leave(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+    /**
+     * Sends a binary payload (`kind`, `payload`) on this channel.
+     */
+open func sendBinary(kind: UInt8, payload: Data)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_send_binary(self.uniffiClonePointer(),
+        FfiConverterUInt8.lower(kind),
+        FfiConverterData.lower(payload),$0
+    )
+}
+}
+    
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileChannelHandle: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = MobileChannelHandle
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileChannelHandle {
+        return MobileChannelHandle(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: MobileChannelHandle) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileChannelHandle {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: MobileChannelHandle, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChannelHandle_lift(_ pointer: UnsafeMutableRawPointer) throws -> MobileChannelHandle {
+    return try FfiConverterTypeMobileChannelHandle.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChannelHandle_lower(_ value: MobileChannelHandle) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeMobileChannelHandle.lower(value)
+}
+
 
 
 
@@ -1492,6 +1689,12 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func executeUncheckedMany(sql: String, paramRowsJson: String) throws  -> MobileLocalWriteResult
     
     /**
+     * Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
+     * to `observer`.
+     */
+    func joinChannel(channel: String, metaJson: String?, observer: ChannelObserver) throws  -> MobileChannelHandle
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
     func mutateOptimistic(requestId: String, slice: String, opsJson: String) throws 
@@ -1523,6 +1726,11 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
      */
     func rejectMutation(requestId: String) throws 
+    
+    /**
+     * Sends a binary payload on a joined channel by name.
+     */
+    func sendChannelBinary(channel: String, kind: UInt8, payload: Data) throws 
     
     /**
      * Dynamically updates desired slices on the live WebSocket session without reconnecting.
@@ -1820,6 +2028,20 @@ open func executeUncheckedMany(sql: String, paramRowsJson: String)throws  -> Mob
 }
     
     /**
+     * Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
+     * to `observer`.
+     */
+open func joinChannel(channel: String, metaJson: String?, observer: ChannelObserver)throws  -> MobileChannelHandle {
+    return try  FfiConverterTypeMobileChannelHandle.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_join_channel(self.uniffiClonePointer(),
+        FfiConverterString.lower(channel),
+        FfiConverterOptionString.lower(metaJson),
+        FfiConverterCallbackInterfaceChannelObserver.lower(observer),$0
+    )
+})
+}
+    
+    /**
      * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
      */
 open func mutateOptimistic(requestId: String, slice: String, opsJson: String)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
@@ -1886,6 +2108,18 @@ open func querySqlJson(sql: String, paramsJson: String)throws  -> String {
 open func rejectMutation(requestId: String)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(self.uniffiClonePointer(),
         FfiConverterString.lower(requestId),$0
+    )
+}
+}
+    
+    /**
+     * Sends a binary payload on a joined channel by name.
+     */
+open func sendChannelBinary(channel: String, kind: UInt8, payload: Data)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_send_channel_binary(self.uniffiClonePointer(),
+        FfiConverterString.lower(channel),
+        FfiConverterUInt8.lower(kind),
+        FfiConverterData.lower(payload),$0
     )
 }
 }
@@ -2680,11 +2914,19 @@ extension MobileSyncError: Foundation.LocalizedError {
 
 
 /**
- * Callback interface implemented by Swift/Kotlin code to observe reactive SQLite queries.
+ * Callback interface implemented by Swift/Kotlin code to observe multiplexed binary channels.
  */
-public protocol QueryObserver : AnyObject {
+public protocol ChannelObserver : AnyObject {
     
-    func onRows(rowsJson: String) 
+    func onJoined(channel: String, channelId: UInt32, metaJson: String?) 
+    
+    func onBinary(channel: String, channelId: UInt32, kind: UInt8, payload: Data) 
+    
+    func onRevoked(channel: String, channelId: UInt32, reason: String?) 
+    
+    func onError(channel: String, code: String, message: String, metaJson: String?) 
+    
+    func onDisconnected(channel: String) 
     
 }
 
@@ -2695,6 +2937,224 @@ private let IDX_CALLBACK_FREE: Int32 = 0
 private let UNIFFI_CALLBACK_SUCCESS: Int32 = 0
 private let UNIFFI_CALLBACK_ERROR: Int32 = 1
 private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceChannelObserver {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    static var vtable: UniffiVTableCallbackInterfaceChannelObserver = UniffiVTableCallbackInterfaceChannelObserver(
+        onJoined: { (
+            uniffiHandle: UInt64,
+            channel: RustBuffer,
+            channelId: UInt32,
+            metaJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceChannelObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onJoined(
+                     channel: try FfiConverterString.lift(channel),
+                     channelId: try FfiConverterUInt32.lift(channelId),
+                     metaJson: try FfiConverterOptionString.lift(metaJson)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onBinary: { (
+            uniffiHandle: UInt64,
+            channel: RustBuffer,
+            channelId: UInt32,
+            kind: UInt8,
+            payload: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceChannelObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onBinary(
+                     channel: try FfiConverterString.lift(channel),
+                     channelId: try FfiConverterUInt32.lift(channelId),
+                     kind: try FfiConverterUInt8.lift(kind),
+                     payload: try FfiConverterData.lift(payload)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onRevoked: { (
+            uniffiHandle: UInt64,
+            channel: RustBuffer,
+            channelId: UInt32,
+            reason: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceChannelObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onRevoked(
+                     channel: try FfiConverterString.lift(channel),
+                     channelId: try FfiConverterUInt32.lift(channelId),
+                     reason: try FfiConverterOptionString.lift(reason)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onError: { (
+            uniffiHandle: UInt64,
+            channel: RustBuffer,
+            code: RustBuffer,
+            message: RustBuffer,
+            metaJson: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceChannelObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onError(
+                     channel: try FfiConverterString.lift(channel),
+                     code: try FfiConverterString.lift(code),
+                     message: try FfiConverterString.lift(message),
+                     metaJson: try FfiConverterOptionString.lift(metaJson)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onDisconnected: { (
+            uniffiHandle: UInt64,
+            channel: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterCallbackInterfaceChannelObserver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onDisconnected(
+                     channel: try FfiConverterString.lift(channel)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterCallbackInterfaceChannelObserver.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface ChannelObserver: handle missing in uniffiFree")
+            }
+        }
+    )
+}
+
+private func uniffiCallbackInitChannelObserver() {
+    uniffi_warpsync_uniffi_fn_init_callback_vtable_channelobserver(&UniffiCallbackInterfaceChannelObserver.vtable)
+}
+
+// FfiConverter protocol for callback interfaces
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterCallbackInterfaceChannelObserver {
+    fileprivate static var handleMap = UniffiHandleMap<ChannelObserver>()
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+extension FfiConverterCallbackInterfaceChannelObserver : FfiConverter {
+    typealias SwiftType = ChannelObserver
+    typealias FfiType = UInt64
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lift(_ handle: UInt64) throws -> SwiftType {
+        try handleMap.get(handle: handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func lower(_ v: SwiftType) -> UInt64 {
+        return handleMap.insert(obj: v)
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public static func write(_ v: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(v))
+    }
+}
+
+
+
+
+/**
+ * Callback interface implemented by Swift/Kotlin code to observe reactive SQLite queries.
+ */
+public protocol QueryObserver : AnyObject {
+    
+    func onRows(rowsJson: String) 
+    
+}
+
+
 
 // Put the implementation in a struct so we don't pollute the top-level namespace
 fileprivate struct UniffiCallbackInterfaceQueryObserver {
@@ -3174,6 +3634,18 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel() != 20607) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel_id() != 46354) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_leave() != 58818) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_send_binary() != 50908) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish() != 34396) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3264,6 +3736,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many() != 33440) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel() != 41191) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 16168) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3280,6 +3755,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation() != 22470) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary() != 6130) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_set_slices() != 25565) {
@@ -3324,6 +3802,21 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local() != 38858) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_channelobserver_on_joined() != 11380) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_channelobserver_on_binary() != 24189) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_channelobserver_on_revoked() != 26775) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_channelobserver_on_error() != 46136) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_channelobserver_on_disconnected() != 40837) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_queryobserver_on_rows() != 62987) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3334,6 +3827,7 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitChannelObserver()
     uniffiCallbackInitQueryObserver()
     uniffiCallbackInitStatusObserver()
     uniffiCallbackInitTableChangeObserver()

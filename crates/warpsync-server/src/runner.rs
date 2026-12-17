@@ -2,7 +2,7 @@ use crate::auth::{
     AuthError, CachedSliceAuthorizer, Hs256JwtAuth, Rs256JwtAuth, SliceAuthorizer, TokenVerifier,
 };
 use crate::config::{AppConfig, ConfigError};
-use crate::http::{build_router_with_authorizer, ReadinessCheck, ServerConfig};
+use crate::http::{ReadinessCheck, ServerBuilder, ServerConfig};
 use crate::hub::AsyncSyncHub;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use futures_util::future::poll_fn;
@@ -16,11 +16,15 @@ use tokio::sync::{oneshot, watch};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::AsyncMessage;
 use tokio_postgres_rustls::MakeRustlsConnect;
+#[cfg(feature = "channels")]
+use warpsync_channels::{ChannelHub, EphemeralModule};
 use warpsync_postgres::{
     apply_capture_triggers_with_options, migrate_pool, verify_capture_triggers_with_options,
     PgSyncError, PostgresChangeSource, PostgresSliceAuthorizer, TriggerOptions, WAKEUP_CHANNEL,
 };
 use warpsync_protocol::SliceId;
+#[cfg(feature = "yjs")]
+use warpsync_yjs::{PostgresYjsStore, YjsModule};
 
 struct PgSliceAuthorizerAdapter(PostgresSliceAuthorizer);
 
@@ -52,6 +56,8 @@ pub enum ServerError {
     PoolBuild(String),
     #[error("postgres error: {0}")]
     Postgres(#[from] PgSyncError),
+    #[error("module initialization error: {0}")]
+    Module(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -134,6 +140,66 @@ pub async fn run_server_on_listener(
         None
     };
 
+    #[cfg(feature = "channels")]
+    let channel_hub: Option<Arc<ChannelHub>> = {
+        let channels_enabled = config
+            .channels
+            .as_ref()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+        #[cfg(feature = "yjs")]
+        let yjs_enabled = config.yjs.as_ref().map(|y| y.enabled).unwrap_or(false);
+        #[cfg(not(feature = "yjs"))]
+        let yjs_enabled = false;
+
+        if channels_enabled || yjs_enabled {
+            let hub_cfg = config
+                .channels
+                .as_ref()
+                .map(|c| c.to_hub_config())
+                .unwrap_or_default();
+            let mut ch = ChannelHub::new(hub_cfg);
+
+            if let Some(ref ch_cfg) = config.channels {
+                if ch_cfg.enabled && !ch_cfg.ephemeral_prefixes.is_empty() {
+                    ch.register_module(Arc::new(EphemeralModule::new(
+                        ch_cfg.to_ephemeral_config(),
+                    )))
+                    .map_err(|e| ServerError::Module(e.to_string()))?;
+                }
+            }
+
+            #[cfg(feature = "yjs")]
+            if let Some(ref yjs_cfg) = config.yjs {
+                if yjs_cfg.enabled {
+                    let store = PostgresYjsStore::new(
+                        pool.clone(),
+                        yjs_cfg.config.table_schema.clone(),
+                        yjs_cfg.config.documents_table.clone(),
+                        yjs_cfg.config.updates_table.clone(),
+                    )
+                    .map_err(|e| ServerError::Module(e.to_string()))?;
+                    let yjs_module = Arc::new(YjsModule::new(
+                        yjs_cfg.config.clone(),
+                        Arc::new(store),
+                    ));
+                    if config.auto_migrate && yjs_cfg.config.auto_migrate {
+                        yjs_module
+                            .migrate_if_configured()
+                            .await
+                            .map_err(|e| ServerError::Module(e.to_string()))?;
+                    }
+                    ch.register_module(yjs_module)
+                        .map_err(|e| ServerError::Module(e.to_string()))?;
+                }
+            }
+
+            Some(Arc::new(ch))
+        } else {
+            None
+        }
+    };
+
     let pg_source = Arc::new(PostgresChangeSource::new(pool, schema));
     let hub = Arc::new(AsyncSyncHub::new(pg_source.clone(), config.to_hub_config()));
 
@@ -143,15 +209,20 @@ pub async fn run_server_on_listener(
         Box::pin(async move { src.ping().await.map_err(|e| e.to_string()) })
     });
 
-    let router = build_router_with_authorizer(
+    let builder = ServerBuilder::new(
         Arc::clone(&hub),
         auth,
         ServerConfig {
             internal_secret: config.internal_secret.clone(),
         },
-        Some(readiness),
-        slice_authorizer,
-    );
+    )
+    .with_readiness(Some(readiness))
+    .with_slice_authorizer(slice_authorizer);
+
+    #[cfg(feature = "channels")]
+    let builder = builder.with_channels(channel_hub.clone());
+
+    let router = builder.build();
 
     // Internal stop channel guarantees background tasks always exit cleanly even if `axum::serve`
     // terminates early due to an I/O error.
@@ -214,6 +285,10 @@ pub async fn run_server_on_listener(
     }
     if let Some(handle) = pruner_handle {
         let _ = handle.await;
+    }
+    #[cfg(feature = "channels")]
+    if let Some(ref ch) = channel_hub {
+        ch.shutdown().await;
     }
 
     serve_res.map_err(ServerError::Io)

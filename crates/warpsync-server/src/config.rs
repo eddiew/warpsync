@@ -4,10 +4,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
+#[cfg(feature = "channels")]
+use warpsync_channels::{ChannelHubConfig, EphemeralConfig};
 use warpsync_postgres::{
     PgSyncError, PostgresSliceAuthRules, SnapshotSchema, TableSnapshotSpec,
 };
 use warpsync_protocol::SliceId;
+#[cfg(feature = "yjs")]
+use warpsync_yjs::YjsConfig;
 
 /// Errors returned while loading or validating [`AppConfig`].
 #[derive(Debug, Error)]
@@ -36,6 +40,90 @@ pub enum ConfigError {
     InvalidRetention { field: &'static str, value: i64 },
     #[error("invalid snapshot schema configuration: {0}")]
     InvalidSchema(#[from] PgSyncError),
+    #[error("invalid module configuration: {0}")]
+    InvalidModuleConfig(String),
+}
+
+/// Optional multiplexed binary channel & ephemeral room settings in `warpsync.config.json`.
+#[cfg(feature = "channels")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelsAppConfig {
+    /// Master switch for binary channels and ephemeral rooms (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Maximum binary frame length in bytes (default 4 MiB).
+    #[serde(default = "default_channels_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+    /// Prefixes handled as stateless ephemeral pub/sub rooms (e.g. `["table", "thread-presence"]`).
+    #[serde(default)]
+    pub ephemeral_prefixes: Vec<String>,
+    /// Maps channel prefixes to `slice_auth_sql` rule prefixes (e.g. `"doc" -> "item"`).
+    #[serde(default)]
+    pub auth_aliases: BTreeMap<String, String>,
+    /// Optional webhook receiving inbound ephemeral messages from clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbound_webhook_url: Option<String>,
+    /// Optional bearer secret sent to `inbound_webhook_url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
+    /// Timeout for ephemeral webhooks in milliseconds (default 5000).
+    #[serde(default = "default_ephemeral_webhook_timeout_ms")]
+    pub webhook_timeout_ms: u64,
+}
+
+#[cfg(feature = "channels")]
+fn default_channels_max_frame_bytes() -> usize {
+    warpsync_channels::hub::DEFAULT_MAX_FRAME_BYTES
+}
+
+#[cfg(feature = "channels")]
+fn default_ephemeral_webhook_timeout_ms() -> u64 {
+    5000
+}
+
+#[cfg(feature = "channels")]
+impl Default for ChannelsAppConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_frame_bytes: default_channels_max_frame_bytes(),
+            ephemeral_prefixes: Vec::new(),
+            auth_aliases: BTreeMap::new(),
+            inbound_webhook_url: None,
+            webhook_secret: None,
+            webhook_timeout_ms: default_ephemeral_webhook_timeout_ms(),
+        }
+    }
+}
+
+#[cfg(feature = "channels")]
+impl ChannelsAppConfig {
+    pub fn to_hub_config(&self) -> ChannelHubConfig {
+        ChannelHubConfig {
+            max_frame_bytes: self.max_frame_bytes,
+            auth_aliases: self.auth_aliases.clone(),
+        }
+    }
+
+    pub fn to_ephemeral_config(&self) -> EphemeralConfig {
+        EphemeralConfig {
+            prefixes: self.ephemeral_prefixes.clone(),
+            inbound_webhook_url: self.inbound_webhook_url.clone(),
+            webhook_secret: self.webhook_secret.clone(),
+            webhook_timeout_ms: self.webhook_timeout_ms,
+        }
+    }
+}
+
+/// Optional Yjs (`yrs`) module settings in `warpsync.config.json`.
+#[cfg(feature = "yjs")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YjsAppConfig {
+    /// Master switch for the `warpsync-yjs` module (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(flatten)]
+    pub config: YjsConfig,
 }
 
 /// Declarative specification of one Postgres table included in a synced slice snapshot.
@@ -181,6 +269,12 @@ pub struct AppConfig {
     pub exact_slices: BTreeMap<String, Vec<TableConfig>>,
     #[serde(default)]
     pub slice_auth_sql: BTreeMap<String, String>,
+    #[cfg(feature = "channels")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<ChannelsAppConfig>,
+    #[cfg(feature = "yjs")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yjs: Option<YjsAppConfig>,
 }
 
 fn default_bind_addr() -> String {
@@ -257,6 +351,10 @@ impl Default for AppConfig {
             prefix_slices: BTreeMap::new(),
             exact_slices: BTreeMap::new(),
             slice_auth_sql: BTreeMap::new(),
+            #[cfg(feature = "channels")]
+            channels: None,
+            #[cfg(feature = "yjs")]
+            yjs: None,
         }
     }
 }
@@ -375,6 +473,63 @@ impl AppConfig {
                     reason: "expected non-negative integer",
                 })?;
         }
+        #[cfg(feature = "channels")]
+        {
+            if let Some(val) = get_env("WARPSYNC_CHANNELS_ENABLED") {
+                let enabled = parse_env_bool("WARPSYNC_CHANNELS_ENABLED", &val)?;
+                self.channels
+                    .get_or_insert_with(ChannelsAppConfig::default)
+                    .enabled = enabled;
+            }
+            if let Some(val) = get_env("WARPSYNC_CHANNELS_INBOUND_URL") {
+                if !val.is_empty() {
+                    self.channels
+                        .get_or_insert_with(ChannelsAppConfig::default)
+                        .inbound_webhook_url = Some(val);
+                }
+            }
+        }
+        #[cfg(feature = "yjs")]
+        {
+            if let Some(val) = get_env("WARPSYNC_YJS_ENABLED") {
+                let enabled = parse_env_bool("WARPSYNC_YJS_ENABLED", &val)?;
+                self.yjs
+                    .get_or_insert_with(YjsAppConfig::default)
+                    .enabled = enabled;
+            }
+            if let Some(val) = get_env("WARPSYNC_YJS_SCHEMA") {
+                if !val.is_empty() {
+                    self.yjs
+                        .get_or_insert_with(YjsAppConfig::default)
+                        .config
+                        .table_schema = val;
+                }
+            }
+            if let Some(val) = get_env("WARPSYNC_YJS_SEED_URL") {
+                if !val.is_empty() {
+                    self.yjs
+                        .get_or_insert_with(YjsAppConfig::default)
+                        .config
+                        .seed_webhook_url = Some(val);
+                }
+            }
+            if let Some(val) = get_env("WARPSYNC_YJS_MIRROR_URL") {
+                if !val.is_empty() {
+                    self.yjs
+                        .get_or_insert_with(YjsAppConfig::default)
+                        .config
+                        .mirror_webhook_url = Some(val);
+                }
+            }
+            if let Some(val) = get_env("WARPSYNC_YJS_WEBHOOK_SECRET") {
+                if !val.is_empty() {
+                    self.yjs
+                        .get_or_insert_with(YjsAppConfig::default)
+                        .config
+                        .webhook_secret = Some(val);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -414,6 +569,17 @@ impl AppConfig {
         }
         let _ = self.to_snapshot_schema()?;
         let _ = self.to_slice_auth_rules()?;
+        #[cfg(feature = "yjs")]
+        if let Some(ref yjs) = self.yjs {
+            if yjs.enabled {
+                warpsync_yjs::validate_sql_ident(&yjs.config.table_schema)
+                    .map_err(ConfigError::InvalidModuleConfig)?;
+                warpsync_yjs::validate_sql_ident(&yjs.config.documents_table)
+                    .map_err(ConfigError::InvalidModuleConfig)?;
+                warpsync_yjs::validate_sql_ident(&yjs.config.updates_table)
+                    .map_err(ConfigError::InvalidModuleConfig)?;
+            }
+        }
         Ok(())
     }
 
@@ -673,5 +839,61 @@ mod tests {
             specs[1].column_expressions.get("body").map(String::as_str),
             Some(r#"substring("body", 1, 500)"#)
         );
+    }
+
+    #[cfg(all(feature = "channels", feature = "yjs"))]
+    #[test]
+    fn json_and_env_overrides_for_channels_and_yjs_modules() {
+        let raw = r#"{
+            "database_url": "postgres://postgres@127.0.0.1:5432/postgres",
+            "jwt_secret": "dev-secret",
+            "channels": {
+                "enabled": true,
+                "ephemeral_prefixes": ["table", "thread-presence"],
+                "auth_aliases": { "doc": "item", "thread-presence": "thread" }
+            },
+            "yjs": {
+                "enabled": true,
+                "prefixes": ["doc", "canvas", "deck"],
+                "table_schema": "collab",
+                "flush_interval_ms": 250,
+                "compact_after_updates": 32
+            }
+        }"#;
+
+        let mut cfg = AppConfig::from_json_str(raw).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert!(cfg.channels.as_ref().unwrap().enabled);
+        assert_eq!(
+            cfg.channels.as_ref().unwrap().ephemeral_prefixes,
+            vec!["table", "thread-presence"]
+        );
+        assert!(cfg.yjs.as_ref().unwrap().enabled);
+        assert_eq!(cfg.yjs.as_ref().unwrap().config.table_schema, "collab");
+        assert_eq!(cfg.yjs.as_ref().unwrap().config.flush_interval_ms, 250);
+
+        // Env overrides apply cleanly on top of JSON config.
+        let mut env = HashMap::new();
+        env.insert("WARPSYNC_YJS_SCHEMA", "custom_collab".to_string());
+        env.insert("WARPSYNC_YJS_SEED_URL", "http://app:3001/seed".to_string());
+        env.insert("WARPSYNC_YJS_MIRROR_URL", "http://app:3001/mirror".to_string());
+        cfg.apply_env_overrides_with(|k| env.get(k).cloned())
+            .unwrap();
+        assert_eq!(cfg.yjs.as_ref().unwrap().config.table_schema, "custom_collab");
+        assert_eq!(
+            cfg.yjs.as_ref().unwrap().config.seed_webhook_url.as_deref(),
+            Some("http://app:3001/seed")
+        );
+        assert_eq!(
+            cfg.yjs.as_ref().unwrap().config.mirror_webhook_url.as_deref(),
+            Some("http://app:3001/mirror")
+        );
+
+        // Bad SQL identifier in yjs schema fails validation cleanly.
+        cfg.yjs.as_mut().unwrap().config.table_schema = "bad; DROP TABLE users".into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidModuleConfig(_))
+        ));
     }
 }

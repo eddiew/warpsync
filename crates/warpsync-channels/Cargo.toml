@@ -1,0 +1,17 @@
+[package]
+name = "warpsync-channels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy multiplexed binary channels and ephemeral pub/sub rooms for WarpSync"
+
+[dependencies]
+warpsync-protocol = { path = "../warpsync-protocol" }
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+axum = { version = "0.8" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

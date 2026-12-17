@@ -493,6 +493,36 @@ class WarpSyncClient {
   }
 
   /**
+   * Joins a multiplexed binary channel on the existing WarpSync WebSocket.
+   *
+   * @param {string} channel
+   * @param {Record<string, unknown> | null | undefined} meta
+   * @param {(event: import('./index.d.ts').ChannelEvent) => void} callback
+   * @returns {import('./index.d.ts').NativeChannelHandle}
+   */
+  joinChannel(channel, meta, callback) {
+    if (typeof meta === 'function' && callback === undefined) {
+      return this._native.joinChannel(channel, null, meta);
+    }
+    if (typeof callback !== 'function') {
+      throw new TypeError('joinChannel requires a callback function');
+    }
+    return this._native.joinChannel(channel, meta ?? null, callback);
+  }
+
+  /**
+   * Sends a binary payload on a currently joined channel by name.
+   *
+   * @param {string} channel
+   * @param {number} kind
+   * @param {Buffer | Uint8Array} payload
+   */
+  sendChannelBinary(channel, kind, payload) {
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+    this._native.sendChannelBinary(channel, kind, buf);
+  }
+
+  /**
    * Executes a parameterized SQL statement against co-located local (non-synced) tables
    * with authorizer protection against writes to synced or `_sync_*` tables.
    * @param {string} sql

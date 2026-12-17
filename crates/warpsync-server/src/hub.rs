@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,11 +67,13 @@ struct HubCounters {
 /// Outbound frame delivered to raw WebSocket connections.
 ///
 /// Broadcast frames (`ServerFrame::Tx`, `ServerFrame::SliceRevoked`) are serialized once into a
-/// shared `Arc<str>` and fanned out zero-copy across all subscribed clients.
+/// shared `Arc<str>` and fanned out zero-copy across all subscribed clients. Binary channel frames
+/// (`OutboundFrame::Binary`) are likewise shared zero-copy via `bytes::Bytes`.
 #[derive(Debug, Clone)]
 pub enum OutboundFrame {
     Frame(ServerFrame),
     RawJson(Arc<str>),
+    Binary(Bytes),
 }
 
 /// Handle returned by [`AsyncSyncHub::connect_client`] owning the client's outbound frame stream.
@@ -85,6 +88,7 @@ pub struct ClientConnection {
 pub struct RawClientConnection {
     pub client_id: String,
     pub connection_id: u64,
+    pub tx: mpsc::WeakSender<OutboundFrame>,
     pub rx: mpsc::Receiver<OutboundFrame>,
 }
 
@@ -488,12 +492,18 @@ impl AsyncSyncHub {
     ) -> RawClientConnection {
         let client_id = client_id.into();
         let (tx, rx) = mpsc::channel(self.config.client_queue_capacity);
-        let connection_id =
-            self.connect_client_inner(&client_id, granted, expires_at_ms, ClientSender::Raw(tx));
+        let weak_tx = tx.downgrade();
+        let connection_id = self.connect_client_inner(
+            &client_id,
+            granted,
+            expires_at_ms,
+            ClientSender::Raw(tx),
+        );
 
         RawClientConnection {
             client_id,
             connection_id,
+            tx: weak_tx,
             rx,
         }
     }

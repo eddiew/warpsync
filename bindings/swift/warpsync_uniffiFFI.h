@@ -251,6 +251,41 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureStr
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD0
+typedef void (*UniffiCallbackInterfaceChannelObserverMethod0)(uint64_t, RustBuffer, uint32_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD1
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD1
+typedef void (*UniffiCallbackInterfaceChannelObserverMethod1)(uint64_t, RustBuffer, uint32_t, uint8_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD2
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD2
+typedef void (*UniffiCallbackInterfaceChannelObserverMethod2)(uint64_t, RustBuffer, uint32_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD3
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD3
+typedef void (*UniffiCallbackInterfaceChannelObserverMethod3)(uint64_t, RustBuffer, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD4
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_CHANNEL_OBSERVER_METHOD4
+typedef void (*UniffiCallbackInterfaceChannelObserverMethod4)(uint64_t, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_QUERY_OBSERVER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_QUERY_OBSERVER_METHOD0
 typedef void (*UniffiCallbackInterfaceQueryObserverMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -270,6 +305,18 @@ typedef void (*UniffiCallbackInterfaceStatusObserverMethod0)(uint64_t, RustBuffe
 typedef void (*UniffiCallbackInterfaceTableChangeObserverMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
         RustCallStatus *_Nonnull uniffiCallStatus
     );
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_CHANNEL_OBSERVER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_CHANNEL_OBSERVER
+typedef struct UniffiVTableCallbackInterfaceChannelObserver {
+    UniffiCallbackInterfaceChannelObserverMethod0 _Nonnull onJoined;
+    UniffiCallbackInterfaceChannelObserverMethod1 _Nonnull onBinary;
+    UniffiCallbackInterfaceChannelObserverMethod2 _Nonnull onRevoked;
+    UniffiCallbackInterfaceChannelObserverMethod3 _Nonnull onError;
+    UniffiCallbackInterfaceChannelObserverMethod4 _Nonnull onDisconnected;
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+} UniffiVTableCallbackInterfaceChannelObserver;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_QUERY_OBSERVER
@@ -295,6 +342,36 @@ typedef struct UniffiVTableCallbackInterfaceTableChangeObserver {
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
 } UniffiVTableCallbackInterfaceTableChangeObserver;
 
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_CLONE_MOBILECHANNELHANDLE
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_CLONE_MOBILECHANNELHANDLE
+void*_Nonnull uniffi_warpsync_uniffi_fn_clone_mobilechannelhandle(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_FREE_MOBILECHANNELHANDLE
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_FREE_MOBILECHANNELHANDLE
+void uniffi_warpsync_uniffi_fn_free_mobilechannelhandle(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_CHANNEL
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_CHANNEL
+RustBuffer uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_CHANNEL_ID
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_CHANNEL_ID
+RustBuffer uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_channel_id(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_LEAVE
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_LEAVE
+void uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_leave(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_SEND_BINARY
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_MOBILECHANNELHANDLE_SEND_BINARY
+void uniffi_warpsync_uniffi_fn_method_mobilechannelhandle_send_binary(void*_Nonnull ptr, uint8_t kind, RustBuffer payload, RustCallStatus *_Nonnull out_status
+);
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_CLONE_MOBILEREADTX
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_CLONE_MOBILEREADTX
@@ -516,6 +593,11 @@ RustBuffer uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_uncheck
 RustBuffer uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(void*_Nonnull ptr, RustBuffer sql, RustBuffer param_rows_json, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_JOIN_CHANNEL
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_JOIN_CHANNEL
+void*_Nonnull uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_join_channel(void*_Nonnull ptr, RustBuffer channel, RustBuffer meta_json, uint64_t observer, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_MUTATE_OPTIMISTIC
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_MUTATE_OPTIMISTIC
 void uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate_optimistic(void*_Nonnull ptr, RustBuffer request_id, RustBuffer slice, RustBuffer ops_json, RustCallStatus *_Nonnull out_status
@@ -544,6 +626,11 @@ RustBuffer uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_sql_json(
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_REJECT_MUTATION
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_REJECT_MUTATION
 void uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(void*_Nonnull ptr, RustBuffer request_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_SEND_CHANNEL_BINARY
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_SEND_CHANNEL_BINARY
+void uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_send_channel_binary(void*_Nonnull ptr, RustBuffer channel, uint8_t kind, RustBuffer payload, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_SET_SLICES
@@ -604,6 +691,11 @@ void uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_slice(void*_
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_WAIT_SYNCED
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_METHOD_WARPSYNCMOBILECLIENT_WAIT_SYNCED
 void uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_synced(void*_Nonnull ptr, uint32_t timeout_ms, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_INIT_CALLBACK_VTABLE_CHANNELOBSERVER
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_INIT_CALLBACK_VTABLE_CHANNELOBSERVER
+void uniffi_warpsync_uniffi_fn_init_callback_vtable_channelobserver(UniffiVTableCallbackInterfaceChannelObserver* _Nonnull vtable
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_FN_INIT_CALLBACK_VTABLE_QUERYOBSERVER
@@ -901,6 +993,30 @@ void ffi_warpsync_uniffi_rust_future_free_void(uint64_t handle
 void ffi_warpsync_uniffi_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_CHANNEL
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_CHANNEL
+uint16_t uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_CHANNEL_ID
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_CHANNEL_ID
+uint16_t uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_channel_id(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_LEAVE
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_LEAVE
+uint16_t uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_leave(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_SEND_BINARY
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILECHANNELHANDLE_SEND_BINARY
+uint16_t uniffi_warpsync_uniffi_checksum_method_mobilechannelhandle_send_binary(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILEREADTX_FINISH
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_MOBILEREADTX_FINISH
 uint16_t uniffi_warpsync_uniffi_checksum_method_mobilereadtx_finish(void
@@ -1081,6 +1197,12 @@ uint16_t uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unc
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_JOIN_CHANNEL
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_JOIN_CHANNEL
+uint16_t uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_MUTATE_OPTIMISTIC
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_MUTATE_OPTIMISTIC
 uint16_t uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic(void
@@ -1114,6 +1236,12 @@ uint16_t uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_j
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_REJECT_MUTATION
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_REJECT_MUTATION
 uint16_t uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_SEND_CHANNEL_BINARY
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_WARPSYNCMOBILECLIENT_SEND_CHANNEL_BINARY
+uint16_t uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary(void
     
 );
 #endif
@@ -1198,6 +1326,36 @@ uint16_t uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connec
 #ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_CONSTRUCTOR_WARPSYNCMOBILECLIENT_OPEN_LOCAL
 #define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_CONSTRUCTOR_WARPSYNCMOBILECLIENT_OPEN_LOCAL
 uint16_t uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_open_local(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_JOINED
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_JOINED
+uint16_t uniffi_warpsync_uniffi_checksum_method_channelobserver_on_joined(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_BINARY
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_BINARY
+uint16_t uniffi_warpsync_uniffi_checksum_method_channelobserver_on_binary(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_REVOKED
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_REVOKED
+uint16_t uniffi_warpsync_uniffi_checksum_method_channelobserver_on_revoked(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_ERROR
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_ERROR
+uint16_t uniffi_warpsync_uniffi_checksum_method_channelobserver_on_error(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_DISCONNECTED
+#define UNIFFI_FFIDEF_UNIFFI_WARPSYNC_UNIFFI_CHECKSUM_METHOD_CHANNELOBSERVER_ON_DISCONNECTED
+uint16_t uniffi_warpsync_uniffi_checksum_method_channelobserver_on_disconnected(void
     
 );
 #endif

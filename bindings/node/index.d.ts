@@ -174,6 +174,45 @@ export declare class ReadTransactionHandle {
   finish(): Promise<void>;
 }
 
+export type ChannelEvent =
+  | {
+      type: 'joined';
+      channel: string;
+      channelId: number;
+      meta?: Record<string, unknown>;
+    }
+  | {
+      type: 'binary';
+      channel: string;
+      channelId: number;
+      kind: number;
+      payload: Buffer;
+    }
+  | {
+      type: 'revoked';
+      channel: string;
+      channelId: number;
+      reason?: string;
+    }
+  | {
+      type: 'error';
+      channel: string;
+      code: string;
+      message: string;
+      meta?: Record<string, unknown>;
+    }
+  | {
+      type: 'disconnected';
+      channel: string;
+    };
+
+export declare class NativeChannelHandle {
+  readonly channel: string;
+  channelId(): number | null;
+  sendBinary(kind: number, payload: Buffer): void;
+  leave(): void;
+}
+
 export declare class NativeWarpSyncClient {
   static connect(options: ConnectOptions): Promise<NativeWarpSyncClient>;
   static openLocal(options: LocalOpenOptions): Promise<NativeWarpSyncClient>;
@@ -207,6 +246,12 @@ export declare class NativeWarpSyncClient {
   unsubscribeTables(subscriptionId: number): boolean;
   subscribeStatus(callback: (status: SyncStatus) => void): number;
   unsubscribeStatus(subscriptionId: number): boolean;
+  joinChannel(
+    channel: string,
+    meta: Record<string, unknown> | null | undefined,
+    callback: (event: ChannelEvent) => void,
+  ): NativeChannelHandle;
+  sendChannelBinary(channel: string, kind: number, payload: Buffer): void;
   executeLocal(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
   executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
@@ -260,6 +305,16 @@ export declare class WarpSyncClient {
   ): Promise<TableUnsubscribeFn>;
   subscribeTables(callback: (tables: string[]) => void): Promise<TableUnsubscribeFn>;
   subscribeStatus(callback: (status: SyncStatus) => void): () => void;
+  joinChannel(
+    channel: string,
+    meta: Record<string, unknown> | null | undefined,
+    callback: (event: ChannelEvent) => void,
+  ): NativeChannelHandle;
+  joinChannel(
+    channel: string,
+    callback: (event: ChannelEvent) => void,
+  ): NativeChannelHandle;
+  sendChannelBinary(channel: string, kind: number, payload: Buffer | Uint8Array): void;
   executeLocal(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
   executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;

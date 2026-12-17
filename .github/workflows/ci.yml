@@ -66,3 +66,7 @@ jobs:
       - name: Run @warpsync/server-sdk tests
         working-directory: packages/warpsync-server-sdk
         run: npm test
+
+      - name: Run @warpsync/yjs tests
+        working-directory: packages/warpsync-yjs
+        run: npm test

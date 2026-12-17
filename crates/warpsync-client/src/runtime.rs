@@ -1,6 +1,7 @@
 use crate::error::ClientError;
 use crate::status::{ConnectionState, SyncStatus};
 use crate::token::TokenProvider;
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,8 +16,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use warpsync_protocol::{
-    deserialize_server_frame, ClientFrame, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame,
-    SliceId, SliceSubscription, PROTOCOL_VERSION,
+    deserialize_server_frame, encode_channel_frame, BinaryChannelFrame, ChannelId, ClientFrame,
+    Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
+    PROTOCOL_VERSION,
 };
 use warpsync_sqlite::rusqlite::Connection as SqliteConnection;
 use warpsync_sqlite::{
@@ -960,6 +962,333 @@ enum ActorCmd {
 enum SupervisorControl {
     SlicesChanged(Option<oneshot::Sender<()>>),
     ForceResubscribe(Option<oneshot::Sender<()>>),
+    ChannelJoin {
+        channel: String,
+        meta: Option<JsonValue>,
+    },
+    ChannelLeave {
+        channel_id: ChannelId,
+    },
+    ChannelBinary(Bytes),
+}
+
+/// Events emitted on a joined multiplexed binary channel.
+#[derive(Debug, Clone)]
+pub enum ChannelEvent {
+    /// Channel admitted by the server (initial join or automatic rejoin after WS reconnect).
+    Joined {
+        channel: String,
+        channel_id: ChannelId,
+        meta: Option<JsonValue>,
+    },
+    /// Zero-copy binary payload received from the server or another peer in the channel.
+    Binary {
+        channel: String,
+        channel_id: ChannelId,
+        kind: u8,
+        payload: Bytes,
+    },
+    /// Channel revoked by the server (permission removed or document deleted).
+    Revoked {
+        channel: String,
+        channel_id: ChannelId,
+        reason: Option<String>,
+    },
+    /// Channel join or frame error returned by the server (e.g. `stale_generation`, `forbidden`).
+    Error {
+        channel: String,
+        code: String,
+        message: String,
+        meta: Option<JsonValue>,
+    },
+    /// Underlying WebSocket disconnected; active channels automatically rejoin upon reconnect.
+    Disconnected {
+        channel: String,
+    },
+}
+
+struct ChannelEntry {
+    meta: Option<JsonValue>,
+    current_id: Option<ChannelId>,
+    subscribers: HashMap<u64, mpsc::UnboundedSender<ChannelEvent>>,
+}
+
+#[derive(Default)]
+struct ChannelManager {
+    next_handle_id: u64,
+    by_name: HashMap<String, ChannelEntry>,
+    by_id: HashMap<ChannelId, String>,
+}
+
+impl ChannelManager {
+    fn register(
+        &mut self,
+        channel: &str,
+        meta: Option<JsonValue>,
+        tx: mpsc::UnboundedSender<ChannelEvent>,
+    ) -> (u64, bool, Option<(ChannelId, Option<JsonValue>)>) {
+        self.next_handle_id = self.next_handle_id.wrapping_add(1).max(1);
+        let handle_id = self.next_handle_id;
+        if let Some(entry) = self.by_name.get_mut(channel) {
+            entry.subscribers.insert(handle_id, tx);
+            if meta.is_some() {
+                entry.meta = meta;
+            }
+            let already_joined = entry.current_id.map(|id| (id, entry.meta.clone()));
+            return (handle_id, false, already_joined);
+        }
+        let mut subscribers = HashMap::new();
+        subscribers.insert(handle_id, tx);
+        self.by_name.insert(
+            channel.to_string(),
+            ChannelEntry {
+                meta,
+                current_id: None,
+                subscribers,
+            },
+        );
+        (handle_id, true, None)
+    }
+
+    fn unregister(&mut self, channel: &str, handle_id: u64) -> Option<ChannelId> {
+        let should_remove = match self.by_name.get_mut(channel) {
+            Some(entry) => {
+                entry.subscribers.remove(&handle_id);
+                entry.subscribers.is_empty()
+            }
+            None => false,
+        };
+        if should_remove {
+            if let Some(entry) = self.by_name.remove(channel) {
+                if let Some(id) = entry.current_id {
+                    self.by_id.remove(&id);
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    fn current_id(&self, channel: &str) -> Option<ChannelId> {
+        self.by_name.get(channel).and_then(|e| e.current_id)
+    }
+
+    fn desired_joins(&self) -> Vec<(String, Option<JsonValue>)> {
+        self.by_name
+            .iter()
+            .map(|(name, e)| (name.clone(), e.meta.clone()))
+            .collect()
+    }
+
+    fn on_joined(&mut self, channel: String, channel_id: ChannelId, meta: Option<JsonValue>) {
+        if let Some(entry) = self.by_name.get_mut(&channel) {
+            if let Some(old_id) = entry.current_id.replace(channel_id) {
+                if old_id != channel_id {
+                    self.by_id.remove(&old_id);
+                }
+            }
+            self.by_id.insert(channel_id, channel.clone());
+            let ev = ChannelEvent::Joined {
+                channel,
+                channel_id,
+                meta,
+            };
+            entry.subscribers.retain(|_, tx| tx.send(ev.clone()).is_ok());
+        }
+    }
+
+    fn on_binary(&mut self, frame: BinaryChannelFrame) {
+        let Some(channel) = self.by_id.get(&frame.channel_id).cloned() else {
+            return;
+        };
+        if let Some(entry) = self.by_name.get_mut(&channel) {
+            let ev = ChannelEvent::Binary {
+                channel,
+                channel_id: frame.channel_id,
+                kind: frame.kind,
+                payload: frame.payload,
+            };
+            entry.subscribers.retain(|_, tx| tx.send(ev.clone()).is_ok());
+        }
+    }
+
+    fn on_revoked(&mut self, channel: String, channel_id: ChannelId, reason: Option<String>) {
+        self.by_id.remove(&channel_id);
+        if let Some(entry) = self.by_name.remove(&channel) {
+            let ev = ChannelEvent::Revoked {
+                channel,
+                channel_id,
+                reason,
+            };
+            for tx in entry.subscribers.values() {
+                let _ = tx.send(ev.clone());
+            }
+        }
+    }
+
+    fn on_error(
+        &mut self,
+        channel: Option<String>,
+        channel_id: Option<ChannelId>,
+        code: String,
+        message: String,
+        meta: Option<JsonValue>,
+    ) {
+        let resolved_name = channel.or_else(|| {
+            channel_id.and_then(|id| self.by_id.get(&id).cloned())
+        });
+        let Some(name) = resolved_name else {
+            return;
+        };
+        let is_terminal_join_error = matches!(
+            code.as_str(),
+            "stale_generation" | "forbidden" | "unknown_channel" | "channels_disabled"
+        );
+        if is_terminal_join_error {
+            if let Some(entry) = self.by_name.remove(&name) {
+                if let Some(id) = entry.current_id {
+                    self.by_id.remove(&id);
+                }
+                let ev = ChannelEvent::Error {
+                    channel: name,
+                    code,
+                    message,
+                    meta,
+                };
+                for tx in entry.subscribers.values() {
+                    let _ = tx.send(ev.clone());
+                }
+            }
+        } else if let Some(entry) = self.by_name.get_mut(&name) {
+            let ev = ChannelEvent::Error {
+                channel: name,
+                code,
+                message,
+                meta,
+            };
+            entry.subscribers.retain(|_, tx| tx.send(ev.clone()).is_ok());
+        }
+    }
+
+    fn on_disconnected(&mut self) {
+        self.by_id.clear();
+        for (channel, entry) in &mut self.by_name {
+            if entry.current_id.take().is_some() {
+                let ev = ChannelEvent::Disconnected {
+                    channel: channel.clone(),
+                };
+                entry.subscribers.retain(|_, tx| tx.send(ev.clone()).is_ok());
+            }
+        }
+    }
+}
+
+/// Ref-counted handle for a joined multiplexed binary channel.
+///
+/// Dropping this handle automatically leaves the channel when no other handles remain.
+pub struct ChannelHandle {
+    channel: String,
+    handle_id: u64,
+    inner: Weak<ClientInner>,
+    released: bool,
+}
+
+impl ChannelHandle {
+    /// Returns the channel name managed by this handle.
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    /// Returns the server-assigned canonical `channel_id` if currently joined, or `None` if
+    /// connecting/offline.
+    pub fn channel_id(&self) -> Option<ChannelId> {
+        let inner = self.inner.upgrade()?;
+        let id = inner
+            .channel_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_id(&self.channel);
+        id
+    }
+
+    /// Sends a zero-copy binary payload (`kind` + `payload`) on this channel.
+    ///
+    /// Returns `Err(ClientError::Transport(...))` if the channel is not currently joined.
+    pub fn send_binary(&self, kind: u8, payload: &[u8]) -> Result<(), ClientError> {
+        let inner = self.inner.upgrade().ok_or(ClientError::Closed)?;
+        send_channel_binary_inner(&inner, &self.channel, kind, payload)
+    }
+
+    /// Leaves the channel immediately (idempotent with [`Drop`]).
+    pub fn leave(mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            release_channel_handle(&inner, &self.channel, self.handle_id);
+        }
+    }
+}
+
+impl Drop for ChannelHandle {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(inner) = self.inner.upgrade() {
+            release_channel_handle(&inner, &self.channel, self.handle_id);
+        }
+    }
+}
+
+fn send_channel_binary_inner(
+    inner: &ClientInner,
+    channel: &str,
+    kind: u8,
+    payload: &[u8],
+) -> Result<(), ClientError> {
+    if inner.is_shutdown.load(Ordering::Acquire) {
+        return Err(ClientError::Closed);
+    }
+    let channel_id = inner
+        .channel_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .current_id(channel)
+        .ok_or_else(|| {
+            ClientError::Transport(format!("channel {channel:?} is not currently joined"))
+        })?;
+    let encoded = encode_channel_frame(channel_id, kind, payload);
+    let tx_opt = inner
+        .active_control_tx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let Some(tx) = tx_opt else {
+        return Err(ClientError::Transport("sync session is not connected".into()));
+    };
+    tx.send(SupervisorControl::ChannelBinary(encoded))
+        .map_err(|_| ClientError::Transport("sync session closed".into()))
+}
+
+fn release_channel_handle(inner: &ClientInner, channel: &str, handle_id: u64) {
+    let leave_id = inner
+        .channel_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unregister(channel, handle_id);
+    if let Some(channel_id) = leave_id {
+        let tx_opt = inner
+            .active_control_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(SupervisorControl::ChannelLeave { channel_id });
+        }
+    }
 }
 
 struct SqliteActor {
@@ -1753,6 +2082,7 @@ struct ClientInner {
     read_pool: Option<Arc<ReadPool>>,
     active_control_tx: StdMutex<Option<mpsc::UnboundedSender<SupervisorControl>>>,
     slice_manager: Arc<StdMutex<SliceManager>>,
+    channel_manager: Arc<StdMutex<ChannelManager>>,
     runtime_handle: tokio::runtime::Handle,
     status_tx: watch::Sender<SyncStatus>,
     shutdown_tx: watch::Sender<bool>,
@@ -1899,6 +2229,7 @@ impl WarpSyncClient {
         let (status_tx, _status_rx) = watch::channel(initial_status);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
+        let channel_manager = Arc::new(StdMutex::new(ChannelManager::default()));
         let runtime_handle = tokio::runtime::Handle::current();
 
         Ok(Self {
@@ -1907,6 +2238,7 @@ impl WarpSyncClient {
                 read_pool,
                 active_control_tx: StdMutex::new(None),
                 slice_manager,
+                channel_manager,
                 runtime_handle,
                 status_tx,
                 shutdown_tx,
@@ -1975,6 +2307,7 @@ impl WarpSyncClient {
             config,
             actor_tx: self.inner.actor_tx.clone(),
             slice_manager: Arc::clone(&self.inner.slice_manager),
+            channel_manager: Arc::clone(&self.inner.channel_manager),
             status_tx: self.inner.status_tx.clone(),
             stop: StopSignal {
                 session_stop: stop_rx,
@@ -2054,6 +2387,70 @@ impl WarpSyncClient {
         };
         client.connect_sync(sync_config).await?;
         Ok(client)
+    }
+
+    /// Joins a multiplexed binary channel on the existing WarpSync WebSocket.
+    ///
+    /// Returns a ref-counted [`ChannelHandle`] and an unbounded stream of [`ChannelEvent`]s.
+    /// If the client is currently offline, the channel stays registered and joins automatically
+    /// as soon as the WebSocket connects/reconnects.
+    pub fn join_channel(
+        &self,
+        channel: impl Into<String>,
+        meta: Option<JsonValue>,
+    ) -> Result<(ChannelHandle, mpsc::UnboundedReceiver<ChannelEvent>), ClientError> {
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        let channel = channel.into();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (handle_id, is_new, already_joined) = self
+            .inner
+            .channel_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register(&channel, meta.clone(), tx.clone());
+
+        if let Some((channel_id, joined_meta)) = already_joined {
+            let _ = tx.send(ChannelEvent::Joined {
+                channel: channel.clone(),
+                channel_id,
+                meta: joined_meta,
+            });
+        } else if is_new {
+            let ctrl_opt = self
+                .inner
+                .active_control_tx
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(ctrl_tx) = ctrl_opt {
+                let _ = ctrl_tx.send(SupervisorControl::ChannelJoin {
+                    channel: channel.clone(),
+                    meta,
+                });
+            }
+        }
+
+        Ok((
+            ChannelHandle {
+                channel,
+                handle_id,
+                inner: Arc::downgrade(&self.inner),
+                released: false,
+            },
+            rx,
+        ))
+    }
+
+    /// Sends a zero-copy binary frame on a currently joined channel by name.
+    pub fn send_channel_binary(
+        &self,
+        channel: &str,
+        kind: u8,
+        payload: &[u8],
+    ) -> Result<(), ClientError> {
+        send_channel_binary_inner(&self.inner, channel, kind, payload)
     }
 
     /// Executes a typed SQL query against the local SQLite database.
@@ -2960,6 +3357,7 @@ struct SupervisorContext {
     config: SyncSessionConfig,
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     slice_manager: Arc<StdMutex<SliceManager>>,
+    channel_manager: Arc<StdMutex<ChannelManager>>,
     status_tx: watch::Sender<SyncStatus>,
     stop: StopSignal,
     control_rx: mpsc::UnboundedReceiver<SupervisorControl>,
@@ -2984,6 +3382,10 @@ async fn run_supervisor(mut ctx: SupervisorContext) {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .reset_session();
+        ctx.channel_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_disconnected();
 
         update_status(&ctx.status_tx, |s| {
             s.state = if reconnect_attempts == 0 {
@@ -3203,6 +3605,22 @@ async fn run_session(
             slices: initial_subs.clone(),
         };
         if let Err(err) = send_client_frame(&mut ws_tx, &sub_frame, ctx.config.connect_timeout).await
+        {
+            close_ws_cleanly(&mut ws_tx).await;
+            return SessionOutcome::Reconnect(err);
+        }
+    }
+
+    // Rejoin any active binary channels on the freshly connected WebSocket.
+    let initial_channels = ctx
+        .channel_manager
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .desired_joins();
+    for (channel, meta) in initial_channels {
+        let join_frame = ClientFrame::ChannelJoin { channel, meta };
+        if let Err(err) =
+            send_client_frame(&mut ws_tx, &join_frame, ctx.config.connect_timeout).await
         {
             close_ws_cleanly(&mut ws_tx).await;
             return SessionOutcome::Reconnect(err);
@@ -3479,6 +3897,36 @@ async fn run_session(
                         }
                         ack_control(ack);
                     }
+                    Some(SupervisorControl::ChannelJoin { channel, meta }) => {
+                        let frame = ClientFrame::ChannelJoin { channel, meta };
+                        if let Err(err) =
+                            send_client_frame(&mut ws_tx, &frame, ctx.config.connect_timeout).await
+                        {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
+                    }
+                    Some(SupervisorControl::ChannelLeave { channel_id }) => {
+                        let frame = ClientFrame::ChannelLeave { channel_id };
+                        if let Err(err) =
+                            send_client_frame(&mut ws_tx, &frame, ctx.config.connect_timeout).await
+                        {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
+                    }
+                    Some(SupervisorControl::ChannelBinary(raw)) => {
+                        if let Err(err) = send_ws_message(
+                            &mut ws_tx,
+                            Message::Binary(raw),
+                            ctx.config.connect_timeout,
+                        )
+                        .await
+                        {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
+                    }
                     None => {
                         close_ws_cleanly(&mut ws_tx).await;
                         return SessionOutcome::Shutdown;
@@ -3498,18 +3946,57 @@ async fn run_session(
                             }
                         };
 
-                        let outcome = handle_server_frame(
-                            frame,
-                            &ctx.actor_tx,
-                            &ctx.status_tx,
-                            Some(&ctx.slice_manager),
-                            &mut state,
-                        )
-                        .await;
+                        match frame {
+                            ServerFrame::ChannelJoined {
+                                channel,
+                                channel_id,
+                                meta,
+                            } => {
+                                ctx.channel_manager
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .on_joined(channel, channel_id, meta);
+                                continue;
+                            }
+                            ServerFrame::ChannelRevoked {
+                                channel,
+                                channel_id,
+                                reason,
+                            } => {
+                                ctx.channel_manager
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .on_revoked(channel, channel_id, reason);
+                                continue;
+                            }
+                            ServerFrame::ChannelError {
+                                channel,
+                                channel_id,
+                                code,
+                                message,
+                                meta,
+                            } => {
+                                ctx.channel_manager
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .on_error(channel, channel_id, code, message, meta);
+                                continue;
+                            }
+                            other => {
+                                let outcome = handle_server_frame(
+                                    other,
+                                    &ctx.actor_tx,
+                                    &ctx.status_tx,
+                                    Some(&ctx.slice_manager),
+                                    &mut state,
+                                )
+                                .await;
 
-                        if let Some(session_outcome) = outcome {
-                            close_ws_cleanly(&mut ws_tx).await;
-                            return session_outcome;
+                                if let Some(session_outcome) = outcome {
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return session_outcome;
+                                }
+                            }
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -3525,11 +4012,21 @@ async fn run_session(
                     Some(Ok(Message::Pong(_))) => {
                         pong_deadline = None;
                     }
-                    Some(Ok(Message::Binary(_))) => {
-                        close_ws_cleanly(&mut ws_tx).await;
-                        return SessionOutcome::Reconnect(ClientError::Protocol(
-                            "received unexpected binary frame".into(),
-                        ));
+                    Some(Ok(Message::Binary(raw))) => {
+                        match BinaryChannelFrame::decode(raw) {
+                            Ok(decoded) => {
+                                ctx.channel_manager
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .on_binary(decoded);
+                            }
+                            Err(err) => {
+                                close_ws_cleanly(&mut ws_tx).await;
+                                return SessionOutcome::Reconnect(ClientError::Protocol(format!(
+                                    "failed to decode binary channel frame: {err}"
+                                )));
+                            }
+                        }
                     }
                     Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | None => {
@@ -3957,6 +4454,9 @@ fn drain_pending_controls(control_rx: &mut mpsc::UnboundedReceiver<SupervisorCon
             SupervisorControl::SlicesChanged(ack) | SupervisorControl::ForceResubscribe(ack) => {
                 ack_control(ack);
             }
+            SupervisorControl::ChannelJoin { .. }
+            | SupervisorControl::ChannelLeave { .. }
+            | SupervisorControl::ChannelBinary(_) => {}
         }
     }
 }
@@ -4006,6 +4506,11 @@ async fn sleep_with_shutdown(
                     Some(SupervisorControl::ForceResubscribe(ack)) => {
                         ack_control(ack);
                     }
+                    Some(
+                        SupervisorControl::ChannelJoin { .. }
+                        | SupervisorControl::ChannelLeave { .. }
+                        | SupervisorControl::ChannelBinary(_),
+                    ) => {}
                     None => return true,
                 }
             }

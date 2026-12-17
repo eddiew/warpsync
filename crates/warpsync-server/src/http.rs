@@ -1,17 +1,29 @@
 use crate::auth::{AuthError, SliceAuthorizer, TokenVerifier};
 use crate::hub::{AsyncSyncHub, OutboundFrame};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+#[cfg(feature = "channels")]
+use axum::extract::Request;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
+#[cfg(feature = "channels")]
+use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
+#[cfg(feature = "channels")]
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+#[cfg(feature = "channels")]
+use bytes::Bytes;
 use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "channels")]
+use tokio::sync::mpsc;
+#[cfg(feature = "channels")]
+use warpsync_channels::{ChannelHub, PeerSink};
 use warpsync_protocol::{ClientFrame, ServerFrame, SliceId, PROTOCOL_VERSION};
 
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,6 +48,155 @@ struct AppState {
     config: Arc<ServerConfig>,
     readiness: Option<ReadinessCheck>,
     slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
+    #[cfg(feature = "channels")]
+    channels: Option<Arc<ChannelHub>>,
+}
+
+#[cfg(feature = "channels")]
+struct WsPeerSink {
+    tx: mpsc::WeakSender<OutboundFrame>,
+}
+
+#[cfg(feature = "channels")]
+impl PeerSink for WsPeerSink {
+    fn try_send_binary(&self, frame: Bytes) -> bool {
+        self.tx
+            .upgrade()
+            .is_some_and(|tx| tx.try_send(OutboundFrame::Binary(frame)).is_ok())
+    }
+
+    fn try_send_frame(&self, frame: ServerFrame) -> bool {
+        self.tx
+            .upgrade()
+            .is_some_and(|tx| tx.try_send(OutboundFrame::Frame(frame)).is_ok())
+    }
+}
+
+/// Composable builder for constructing a WarpSync Axum [`Router`] as a Rust library.
+///
+/// Supports registering optional [`ReadinessCheck`], dynamic [`SliceAuthorizer`], and modular
+/// binary [`ChannelHub`] extensions (such as `EphemeralModule` and `YjsModule`).
+pub struct ServerBuilder {
+    hub: Arc<AsyncSyncHub>,
+    auth: Arc<dyn TokenVerifier>,
+    config: ServerConfig,
+    readiness: Option<ReadinessCheck>,
+    slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
+    #[cfg(feature = "channels")]
+    channels: Option<Arc<ChannelHub>>,
+}
+
+impl ServerBuilder {
+    pub fn new(
+        hub: Arc<AsyncSyncHub>,
+        auth: Arc<dyn TokenVerifier>,
+        config: ServerConfig,
+    ) -> Self {
+        Self {
+            hub,
+            auth,
+            config,
+            readiness: None,
+            slice_authorizer: None,
+            #[cfg(feature = "channels")]
+            channels: None,
+        }
+    }
+
+    pub fn with_readiness(mut self, readiness: Option<ReadinessCheck>) -> Self {
+        self.readiness = readiness;
+        self
+    }
+
+    pub fn with_slice_authorizer(
+        mut self,
+        slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
+    ) -> Self {
+        self.slice_authorizer = slice_authorizer;
+        self
+    }
+
+    #[cfg(feature = "channels")]
+    pub fn with_channels(mut self, channels: Option<Arc<ChannelHub>>) -> Self {
+        self.channels = channels;
+        self
+    }
+
+    pub fn build(self) -> Router {
+        #[cfg(feature = "channels")]
+        let internal_secret = self.config.internal_secret.clone();
+
+        #[cfg(feature = "channels")]
+        let module_internal_router = {
+            let mut merged: Option<Router> = None;
+            if let Some(ref hub) = self.channels {
+                for module in hub.modules() {
+                    if let Some(sub) = module.internal_routes() {
+                        merged = Some(match merged {
+                            Some(acc) => acc.merge(sub),
+                            None => sub,
+                        });
+                    }
+                }
+            }
+            merged.map(|r| {
+                r.layer(middleware::from_fn_with_state(
+                    Arc::new(internal_secret),
+                    require_internal_secret,
+                ))
+            })
+        };
+
+        let state = AppState {
+            hub: self.hub,
+            auth: self.auth,
+            config: Arc::new(self.config),
+            readiness: self.readiness,
+            slice_authorizer: self.slice_authorizer,
+            #[cfg(feature = "channels")]
+            channels: self.channels,
+        };
+
+        #[allow(unused_mut)]
+        let mut router = Router::new()
+            .route("/sync/ws", get(ws_handler))
+            .route("/internal/wakeup", post(wakeup_handler))
+            .route("/internal/revoke", post(revoke_handler))
+            .route("/healthz", get(healthz_handler))
+            .route("/readyz", get(readyz_handler))
+            .route("/metrics", get(metrics_handler));
+
+        #[cfg(feature = "channels")]
+        {
+            router = router.route("/metrics/channels", get(channel_metrics_handler));
+        }
+
+        #[allow(unused_mut)]
+        let mut router = router.with_state(state);
+
+        #[cfg(feature = "channels")]
+        if let Some(internal_mods) = module_internal_router {
+            router = router.nest("/internal", internal_mods);
+        }
+
+        router
+    }
+}
+
+#[cfg(feature = "channels")]
+async fn require_internal_secret(
+    State(expected): State<Arc<Option<String>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !check_internal_auth(req.headers(), expected.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::to_value(ErrorResponse { error: "unauthorized" }).unwrap()),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,22 +269,10 @@ pub fn build_router_with_authorizer(
     readiness: Option<ReadinessCheck>,
     slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
 ) -> Router {
-    let state = AppState {
-        hub,
-        auth,
-        config: Arc::new(config),
-        readiness,
-        slice_authorizer,
-    };
-
-    Router::new()
-        .route("/sync/ws", get(ws_handler))
-        .route("/internal/wakeup", post(wakeup_handler))
-        .route("/internal/revoke", post(revoke_handler))
-        .route("/healthz", get(healthz_handler))
-        .route("/readyz", get(readyz_handler))
-        .route("/metrics", get(metrics_handler))
-        .with_state(state)
+    ServerBuilder::new(hub, auth, config)
+        .with_readiness(readiness)
+        .with_slice_authorizer(slice_authorizer)
+        .build()
 }
 
 async fn healthz_handler() -> impl IntoResponse {
@@ -153,6 +302,17 @@ async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     (StatusCode::OK, Json(state.hub.metrics()))
+}
+
+#[cfg(feature = "channels")]
+async fn channel_metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match &state.channels {
+        Some(hub) => (StatusCode::OK, Json(serde_json::to_value(hub.metrics()).unwrap())),
+        None => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "enabled": false })),
+        ),
+    }
 }
 
 async fn wakeup_handler(
@@ -186,6 +346,10 @@ async fn revoke_handler(
     let slice = SliceId::new(body.slice);
     if let Some(ref authorizer) = state.slice_authorizer {
         authorizer.invalidate_slice(&slice);
+    }
+    #[cfg(feature = "channels")]
+    if let Some(ref channels) = state.channels {
+        channels.revoke_slice(&slice, body.client_id.as_deref());
     }
     match body.client_id {
         Some(client_id) => {
@@ -335,6 +499,19 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         connection_id: conn.connection_id,
     };
 
+    #[cfg(feature = "channels")]
+    let mut conn_channels = state.channels.as_ref().map(|ch| {
+        let peer: Arc<dyn PeerSink> = Arc::new(WsPeerSink {
+            tx: conn.tx.clone(),
+        });
+        ch.new_connection(
+            client_id.clone(),
+            conn.connection_id,
+            claims.subject.clone(),
+            peer,
+        )
+    });
+
     // 3. Run the outbound writer concurrently with inbound frame handling so snapshots larger
     //    than `client_queue_capacity` stream smoothly with backpressure instead of blocking
     //    their own reader loop.
@@ -391,6 +568,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                         Some(OutboundFrame::Frame(frame)) => {
                             if send_ws_frame(&mut ws_tx, &frame).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(OutboundFrame::Binary(bin)) => {
+                            if tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Binary(bin)))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -503,6 +688,111 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         Ok(ClientFrame::Unsubscribe { slices }) => {
                             state.hub.unsubscribe(&client_id, &slices);
                         }
+                        Ok(ClientFrame::ChannelJoin { channel, meta }) => {
+                            #[cfg(feature = "channels")]
+                            {
+                                if let (Some(ref channels_hub), Some(ref mut cc)) =
+                                    (&state.channels, &mut conn_channels)
+                                {
+                                    let auth_slice = channels_hub.auth_slice_for(&channel);
+                                    let authorized = if let Some(ref authorizer) =
+                                        state.slice_authorizer
+                                    {
+                                        match authorizer
+                                            .authorize(&claims.subject, &auth_slice)
+                                            .await
+                                        {
+                                            Ok(allowed) => Ok(allowed),
+                                            Err(err) => Err(err.to_string()),
+                                        }
+                                    } else {
+                                        // Static JWT grants without dynamic `slice_authorizer`.
+                                        Ok(state.hub.is_slice_granted(&client_id, &auth_slice)
+                                            || state.hub.is_slice_granted(
+                                                &client_id,
+                                                &SliceId::new(channel.clone()),
+                                            ))
+                                    };
+                                    match authorized {
+                                        Ok(true) => {
+                                            if let Err(err) = cc.join(channel.clone(), meta).await {
+                                                state.hub.send_frame(
+                                                    &client_id,
+                                                    ServerFrame::ChannelError {
+                                                        channel: Some(channel),
+                                                        channel_id: None,
+                                                        code: err.code().to_string(),
+                                                        message: err.to_string(),
+                                                        meta: err.meta(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Ok(false) => {
+                                            state.hub.send_frame(
+                                                &client_id,
+                                                ServerFrame::ChannelError {
+                                                    channel: Some(channel),
+                                                    channel_id: None,
+                                                    code: "forbidden".into(),
+                                                    message: "channel access denied".into(),
+                                                    meta: None,
+                                                },
+                                            );
+                                        }
+                                        Err(msg) => {
+                                            state.hub.send_frame(
+                                                &client_id,
+                                                ServerFrame::ChannelError {
+                                                    channel: Some(channel),
+                                                    channel_id: None,
+                                                    code: "auth_error".into(),
+                                                    message: msg,
+                                                    meta: None,
+                                                },
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    state.hub.send_frame(
+                                        &client_id,
+                                        ServerFrame::ChannelError {
+                                            channel: Some(channel),
+                                            channel_id: None,
+                                            code: "channels_disabled".into(),
+                                            message: "channels are not enabled on this server"
+                                                .into(),
+                                            meta: None,
+                                        },
+                                    );
+                                }
+                            }
+                            #[cfg(not(feature = "channels"))]
+                            {
+                                let _ = meta;
+                                state.hub.send_frame(
+                                    &client_id,
+                                    ServerFrame::ChannelError {
+                                        channel: Some(channel),
+                                        channel_id: None,
+                                        code: "channels_disabled".into(),
+                                        message: "channels feature is not compiled into this server"
+                                            .into(),
+                                        meta: None,
+                                    },
+                                );
+                            }
+                        }
+                        Ok(ClientFrame::ChannelLeave { channel_id }) => {
+                            #[cfg(feature = "channels")]
+                            if let Some(ref mut cc) = conn_channels {
+                                cc.leave(channel_id);
+                            }
+                            #[cfg(not(feature = "channels"))]
+                            {
+                                let _ = channel_id;
+                            }
+                        }
                         Ok(ClientFrame::Hello { .. }) => {
                             if send_ctrl_frame(
                                 &ctrl_tx,
@@ -539,7 +829,25 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     }
                 }
                 Ok(Message::Pong(_)) => {}
-                Ok(Message::Binary(_)) => {
+                Ok(Message::Binary(payload)) => {
+                    #[cfg(feature = "channels")]
+                    if let Some(ref mut cc) = conn_channels {
+                        if let Err((channel_id, err)) = cc.handle_binary(payload) {
+                            state.hub.send_frame(
+                                &client_id,
+                                ServerFrame::ChannelError {
+                                    channel: None,
+                                    channel_id,
+                                    code: err.code().to_string(),
+                                    message: err.to_string(),
+                                    meta: err.meta(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    #[cfg(not(feature = "channels"))]
+                    let _ = payload;
                     if send_ctrl_frame(
                         &ctrl_tx,
                         &ServerFrame::Error {
