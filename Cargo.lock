@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "bytes",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-channels"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "bytes",
@@ -2869,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-client"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "bytes",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-napi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "napi",
  "napi-build",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-postgres"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "deadpool-postgres",
  "serde",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "serde",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-server"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "bytes",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-sim"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde_json",
  "warpsync-core",
@@ -2983,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-sqlite"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-uniffi"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "warpsync-yjs"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "bytes",

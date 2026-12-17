@@ -122,6 +122,33 @@ jobs:
             dist/warpsync_uniffi.swift
           if-no-files-found: error
 
+  build-android-jni:
+    name: Android JNI (UniFFI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-uniffi
+
+      - name: Build Android JNI libraries and Kotlin bindings
+        shell: bash
+        run: bash scripts/build-android-jni.sh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-jni
+          path: |
+            dist/WarpSyncAndroidJniLibs.zip
+            dist/warpsync_uniffi.kt
+          if-no-files-found: error
+
   build-server:
     name: Server (${{ matrix.asset_name }})
     runs-on: ${{ matrix.os }}
@@ -166,7 +193,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [build-node, build-ios-xcframework, build-server]
+    needs: [build-node, build-ios-xcframework, build-android-jni, build-server]
     permissions:
       contents: write
     steps:
