@@ -40,8 +40,6 @@ pub enum ConfigError {
     InvalidRetention { field: &'static str, value: i64 },
     #[error("invalid snapshot schema configuration: {0}")]
     InvalidSchema(#[from] PgSyncError),
-    #[error("invalid module configuration: {0}")]
-    InvalidModuleConfig(String),
 }
 
 /// Optional multiplexed binary channel & ephemeral room settings in `warpsync.config.json`.
@@ -497,14 +495,6 @@ impl AppConfig {
                     .get_or_insert_with(YjsAppConfig::default)
                     .enabled = enabled;
             }
-            if let Some(val) = get_env("WARPSYNC_YJS_SCHEMA") {
-                if !val.is_empty() {
-                    self.yjs
-                        .get_or_insert_with(YjsAppConfig::default)
-                        .config
-                        .table_schema = val;
-                }
-            }
             if let Some(val) = get_env("WARPSYNC_YJS_SEED_URL") {
                 if !val.is_empty() {
                     self.yjs
@@ -569,17 +559,6 @@ impl AppConfig {
         }
         let _ = self.to_snapshot_schema()?;
         let _ = self.to_slice_auth_rules()?;
-        #[cfg(feature = "yjs")]
-        if let Some(ref yjs) = self.yjs {
-            if yjs.enabled {
-                warpsync_yjs::validate_sql_ident(&yjs.config.table_schema)
-                    .map_err(ConfigError::InvalidModuleConfig)?;
-                warpsync_yjs::validate_sql_ident(&yjs.config.documents_table)
-                    .map_err(ConfigError::InvalidModuleConfig)?;
-                warpsync_yjs::validate_sql_ident(&yjs.config.updates_table)
-                    .map_err(ConfigError::InvalidModuleConfig)?;
-            }
-        }
         Ok(())
     }
 
@@ -855,7 +834,6 @@ mod tests {
             "yjs": {
                 "enabled": true,
                 "prefixes": ["doc", "canvas", "deck"],
-                "table_schema": "collab",
                 "flush_interval_ms": 250,
                 "compact_after_updates": 32
             }
@@ -869,17 +847,14 @@ mod tests {
             vec!["table", "thread-presence"]
         );
         assert!(cfg.yjs.as_ref().unwrap().enabled);
-        assert_eq!(cfg.yjs.as_ref().unwrap().config.table_schema, "collab");
         assert_eq!(cfg.yjs.as_ref().unwrap().config.flush_interval_ms, 250);
 
         // Env overrides apply cleanly on top of JSON config.
         let mut env = HashMap::new();
-        env.insert("WARPSYNC_YJS_SCHEMA", "custom_collab".to_string());
         env.insert("WARPSYNC_YJS_SEED_URL", "http://app:3001/seed".to_string());
         env.insert("WARPSYNC_YJS_MIRROR_URL", "http://app:3001/mirror".to_string());
         cfg.apply_env_overrides_with(|k| env.get(k).cloned())
             .unwrap();
-        assert_eq!(cfg.yjs.as_ref().unwrap().config.table_schema, "custom_collab");
         assert_eq!(
             cfg.yjs.as_ref().unwrap().config.seed_webhook_url.as_deref(),
             Some("http://app:3001/seed")
@@ -888,12 +863,5 @@ mod tests {
             cfg.yjs.as_ref().unwrap().config.mirror_webhook_url.as_deref(),
             Some("http://app:3001/mirror")
         );
-
-        // Bad SQL identifier in yjs schema fails validation cleanly.
-        cfg.yjs.as_mut().unwrap().config.table_schema = "bad; DROP TABLE users".into();
-        assert!(matches!(
-            cfg.validate(),
-            Err(ConfigError::InvalidModuleConfig(_))
-        ));
     }
 }

@@ -594,7 +594,7 @@ async fn bench_postgres_yjs_persistence() -> Result<Option<PgYjsReport>, Box<dyn
         .collect::<Vec<_>>()
         .join(" ");
 
-    let store = PostgresYjsStore::new(pg.pool.clone(), "warpsync", "yjs_documents", "yjs_updates")?;
+    let store = PostgresYjsStore::new(pg.pool.clone());
     store.migrate().await?;
 
     // Baseline table modeling Hocuspocus DatabaseExtension (full snapshot upsert on every debounce).

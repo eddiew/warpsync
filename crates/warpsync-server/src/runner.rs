@@ -172,13 +172,7 @@ pub async fn run_server_on_listener(
             #[cfg(feature = "yjs")]
             if let Some(ref yjs_cfg) = config.yjs {
                 if yjs_cfg.enabled {
-                    let store = PostgresYjsStore::new(
-                        pool.clone(),
-                        yjs_cfg.config.table_schema.clone(),
-                        yjs_cfg.config.documents_table.clone(),
-                        yjs_cfg.config.updates_table.clone(),
-                    )
-                    .map_err(|e| ServerError::Module(e.to_string()))?;
+                    let store = PostgresYjsStore::new(pool.clone());
                     let yjs_module = Arc::new(YjsModule::new(
                         yjs_cfg.config.clone(),
                         Arc::new(store),

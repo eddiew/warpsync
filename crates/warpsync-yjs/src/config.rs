@@ -8,17 +8,6 @@ pub struct YjsConfig {
     /// Channel prefixes owned by the Yjs module (e.g. `["doc", "folder", "canvas", "deck", "task"]`).
     #[serde(default)]
     pub prefixes: Vec<String>,
-    /// Postgres schema holding the Yjs document and delta tables (default `"public"`).
-    #[serde(default = "default_table_schema")]
-    pub table_schema: String,
-    /// Postgres table holding compacted document snapshots and generations
-    /// (default `"warpsync_yjs_documents"`).
-    #[serde(default = "default_documents_table")]
-    pub documents_table: String,
-    /// Postgres table holding append-only binary update deltas
-    /// (default `"warpsync_yjs_updates"`).
-    #[serde(default = "default_updates_table")]
-    pub updates_table: String,
     /// Whether to run `CREATE TABLE IF NOT EXISTS` migrations on startup (default `true`).
     #[serde(default = "default_auto_migrate")]
     pub auto_migrate: bool,
@@ -62,18 +51,6 @@ pub struct YjsConfig {
     pub webhook_timeout_ms: u64,
 }
 
-fn default_table_schema() -> String {
-    "public".to_string()
-}
-
-fn default_documents_table() -> String {
-    "warpsync_yjs_documents".to_string()
-}
-
-fn default_updates_table() -> String {
-    "warpsync_yjs_updates".to_string()
-}
-
 fn default_auto_migrate() -> bool {
     true
 }
@@ -114,9 +91,6 @@ impl Default for YjsConfig {
     fn default() -> Self {
         Self {
             prefixes: Vec::new(),
-            table_schema: default_table_schema(),
-            documents_table: default_documents_table(),
-            updates_table: default_updates_table(),
             auto_migrate: default_auto_migrate(),
             flush_interval_ms: default_flush_interval_ms(),
             flush_batch_bytes: default_flush_batch_bytes(),
@@ -131,24 +105,4 @@ impl Default for YjsConfig {
             webhook_timeout_ms: default_webhook_timeout_ms(),
         }
     }
-}
-
-/// Validates a Postgres identifier (`[a-zA-Z_][a-zA-Z0-9_]*`, max 63 chars).
-pub fn validate_sql_ident(ident: &str) -> Result<(), String> {
-    if ident.is_empty() || ident.len() > 63 {
-        return Err(format!("invalid SQL identifier {ident:?}: bad length"));
-    }
-    let mut chars = ident.chars();
-    let first = chars.next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(format!(
-            "invalid SQL identifier {ident:?}: must start with ASCII letter or underscore"
-        ));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(format!(
-            "invalid SQL identifier {ident:?}: contains disallowed characters"
-        ));
-    }
-    Ok(())
 }

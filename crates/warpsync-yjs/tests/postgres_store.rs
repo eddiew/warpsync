@@ -129,13 +129,7 @@ fn find_postgres_bin_dir() -> Option<PathBuf> {
 #[tokio::test]
 async fn postgres_yjs_store_deltas_replay_compaction_and_delete() {
     let pg = TempPostgres::start().await;
-    let store = PostgresYjsStore::new(
-        pg.pool.clone(),
-        "collab_test",
-        "yjs_documents",
-        "yjs_updates",
-    )
-    .unwrap();
+    let store = PostgresYjsStore::new(pg.pool.clone());
     store.migrate().await.unwrap();
 
     // Cold load returns None.

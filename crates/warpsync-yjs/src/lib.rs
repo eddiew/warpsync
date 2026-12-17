@@ -13,6 +13,6 @@ pub mod config;
 pub mod module;
 pub mod store;
 
-pub use config::{validate_sql_ident, YjsConfig};
+pub use config::YjsConfig;
 pub use module::{YjsMetricsSnapshot, YjsModule};
 pub use store::{InMemoryYjsStore, PostgresYjsStore, StoredYjsDoc, YjsStore, YjsStoreError};
