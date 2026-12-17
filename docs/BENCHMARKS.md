@@ -41,7 +41,23 @@ Head-to-head measurements comparing **WarpSync `v0.3.2`**, **PowerSync `1.31.1` 
 
 **Takeaway:**
 - **Cold sync:** WarpSync hydrates and indexes 5,000 rows into local SQLite **3.4×–4.1× faster** than PowerSync raw tables (`80.2 ms` vs `273.7 ms`). Raw Postgres has no local sync; a plain `SELECT *` into memory takes `19.5 ms` over the 5 ms link as a wire-transfer floor.
-- **Client disk size:** WarpSync's entire client SQLite file (`1,980 KiB`, including `_sync_slice_rows` and sync metadata) is `1.10×` the raw Postgres table (`1,808 KiB`) and **2.28× smaller** than PowerSync raw tables (`4,512 KiB`), because SQLite packs rows tighter than Postgres's 24-byte MVCC tuple header while PowerSync still stores `ps_oplog` and `ps_buckets` alongside raw tables. On the server, WarpSync keeps only a retention-pruned `sync_outbox` inside Postgres rather than a separate full-copy bucket store.
+- **Client disk size:** WarpSync's entire client SQLite file (`1,980 KiB`, including `_sync_slice_rows` and sync metadata) is `1.10×` the raw Postgres table (`1,808 KiB`) and **2.28× smaller** than PowerSync raw tables (`4,512 KiB`), because SQLite packs rows tighter than Postgres's 24-byte MVCC tuple header while PowerSync still stores `ps_oplog` and `ps_buckets` alongside raw tables.
+
+---
+
+## 2b. Server Footprint: Disk Size & Sync Server RAM (5,000 rows + 30 live writes, median of 3 runs)
+
+Measured on the same Docker Compose stack after syncing 5,000 rows and committing 30 live updates. Server disk size sums `pg_total_relation_size` across all non-catalog tables (`tasks` + WarpSync outbox/meta tables in `bench`, and `powersync.*` bucket tables in `powersync_storage`). RAM is Docker cgroup working set (`docker stats`).
+
+| Stack | Total Server Disk (PG + sync) | Sync Disk Overhead | Sync Server RAM (excl. app PG) |
+| --- | ---: | ---: | ---: |
+| **Raw Postgres 18** (`tasks` + 2 indexes) | 1,808 KiB | — | — *(app PG: 54.5 MiB)* |
+| **WarpSync `v0.3.2`** (`PG + outbox/meta`) | **1,920 KiB** *(1.06× PG)* | **+112 KiB** | **6.5 MiB** *(Rust server)* |
+| **PowerSync `1.31.1`** (`PG + bucket DB`) | 8,512 KiB *(4.71× PG)* | +6,704 KiB | 389 MiB *(320.5 MiB service + 68.5 MiB bucket DB)* |
+
+**Takeaway:**
+- **Server disk:** WarpSync uses **4.4× less total server disk** than PowerSync (`1,920 KiB` vs `8,512 KiB`) because it reads initial snapshots directly from your Postgres tables and keeps only a retention-pruned `sync_outbox` (`48 KiB` for 30 writes + `64 KiB` metadata). PowerSync duplicates the synced dataset into `powersync.current_data` (`3,336 KiB`) and `powersync.bucket_data` (`3,008 KiB`) plus metadata (`360 KiB`). Note that WarpSync's `sync_outbox` grows with recent write volume up to its configured retention window before pruning.
+- **Sync server RAM:** WarpSync's Rust binary uses **6.5 MiB** vs **389 MiB** for PowerSync (`320.5 MiB` sync service + `68.5 MiB` bucket-storage Postgres) — **60× less RAM** (49× comparing the sync service container alone).
 
 ---
 
