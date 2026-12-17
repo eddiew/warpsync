@@ -119,6 +119,10 @@ cargo test --workspace
 (cd packages/warpsync-yjs && npm test)
 ```
 
+## Credits
+
+WarpSync's Postgres-to-SQLite sync model was inspired by [PowerSync](https://www.powersync.com).
+
 ## License
 
 [MIT](LICENSE)
