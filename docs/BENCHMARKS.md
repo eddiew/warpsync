@@ -20,11 +20,11 @@ Head-to-head measurements comparing **WarpSync `v0.3.2`**, **PowerSync `1.31.1` 
 
 | Engine | ~5 ms client↔server RTT (p50) | Loopback 0 ms (p50) |
 | --- | ---: | ---: |
-| **WarpSync `v0.3.2`** (`NOTIFY → WS → SQLite`) | **3.10 ms** | **0.55 ms** |
-| **PowerSync `1.31.1`** (raw tables, `WAL → stream → SQLite`) | 18.53 ms | 15.27 ms |
+| **WarpSync `v0.3.2`** (`NOTIFY → WS → SQLite`) | **3.16 ms** | **0.59 ms** |
+| **PowerSync `1.31.1`** (raw tables, `WAL → stream → SQLite`) | 18.24 ms | 15.74 ms |
 | **Raw Postgres 18** | — *(no client live sync)* | — |
 
-**Takeaway:** Over a ~5 ms client↔server link, WarpSync delivers committed changes **6.0× faster** than PowerSync raw tables (`3.10 ms` vs `18.53 ms`). On loopback, pure engine latency is **0.55 ms** vs **15.27 ms** (**27.8× faster**).
+**Takeaway:** Over a ~5 ms client↔server link, WarpSync delivers committed changes **5.8× faster** than PowerSync raw tables (`3.16 ms` vs `18.24 ms`). On loopback, pure engine latency is **0.59 ms** vs **15.74 ms** (**26.7× faster**).
 
 ---
 
@@ -34,30 +34,30 @@ Head-to-head measurements comparing **WarpSync `v0.3.2`**, **PowerSync `1.31.1` 
 
 | Engine | Cold Sync ~5 ms RTT (p50) | Cold Sync Loopback (p50) | Client Disk Size (5k rows) |
 | --- | ---: | ---: | ---: |
-| **WarpSync `v0.3.2`** (`connect` + `waitSynced` → typed SQLite) | **80.2 ms** | **66.4 ms** | **1,980 KiB** *(1.10× PG table)* |
-| **PowerSync `1.31.1` (raw tables)** (`init` + `connect` + `waitForFirstSync`) | 273.7 ms | 275.1 ms *(154 ms sync-only)* | 4,512 KiB *(2.28× WarpSync)* |
-| **PowerSync `1.31.1` (default views)** (`init` + `connect` + `waitForFirstSync`) | — | 261.9 ms | 5,388 KiB *(2.72× WarpSync)* |
-| **Raw Postgres 18** *(server reference)* | — *(no local sync; raw `SELECT *` into RAM: 19.5 ms / 14.5 ms loopback)* | — | 1,808 KiB *(server `pg_total_relation_size`)* |
+| **WarpSync `v0.3.2`** (`connect` + `waitSynced` → typed SQLite) | **84.4 ms** | **66.9 ms** | **1,980 KiB** *(1.10× PG table)* |
+| **PowerSync `1.31.1` (raw tables)** (`init` + `connect` + `waitForFirstSync`) | 275.8 ms | 265.7 ms *(148.5 ms sync-only)* | 4,512 KiB *(2.28× WarpSync)* |
+| **PowerSync `1.31.1` (default views)** (`init` + `connect` + `waitForFirstSync`) | — | 254.2 ms | 5,388 KiB *(2.72× WarpSync)* |
+| **Raw Postgres 18** *(server reference)* | — *(no local sync; raw `SELECT *` into RAM: 18.2 ms / 12.8 ms loopback)* | — | 1,808 KiB *(server `pg_total_relation_size`)* |
 
 **Takeaway:**
-- **Cold sync:** WarpSync hydrates and indexes 5,000 rows into local SQLite **3.4×–4.1× faster** than PowerSync raw tables (`80.2 ms` vs `273.7 ms`). Raw Postgres has no local sync; a plain `SELECT *` into memory takes `19.5 ms` over the 5 ms link as a wire-transfer floor.
+- **Cold sync:** WarpSync hydrates and indexes 5,000 rows into local SQLite **3.3×–4.0× faster** than PowerSync raw tables (`84.4 ms` vs `275.8 ms`). Raw Postgres has no local sync; a plain `SELECT *` into memory takes `18.2 ms` over the 5 ms link as a wire-transfer floor.
 - **Client disk size:** WarpSync's entire client SQLite file (`1,980 KiB`, including `_sync_slice_rows` and sync metadata) is `1.10×` the raw Postgres table (`1,808 KiB`) and **2.28× smaller** than PowerSync raw tables (`4,512 KiB`), because SQLite packs rows tighter than Postgres's 24-byte MVCC tuple header while PowerSync still stores `ps_oplog` and `ps_buckets` alongside raw tables.
 
 ---
 
-## 2b. Server Footprint: Disk Size & Sync Server RAM (5,000 rows + 30 live writes, median of 3 runs)
+## 2b. Server Footprint: Disk Size & Sync Server RAM (under load, median of 3 runs)
 
-Measured on the same Docker Compose stack after syncing 5,000 rows and committing 30 live updates. Server disk size sums `pg_total_relation_size` across all non-catalog tables (`tasks` + WarpSync outbox/meta tables in `bench`, and `powersync.*` bucket tables in `powersync_storage`). RAM is Docker cgroup working set (`docker stats`).
+Measured on the same Docker Compose stack after running the cold-sync trials, query suites, and 30 live updates (steady state under load, not idle). Server disk size sums `pg_total_relation_size` across all non-catalog tables (`tasks` + WarpSync outbox/meta tables in `bench`, and `powersync.*` bucket tables in `powersync_storage`). RAM is Docker cgroup working set (`docker stats`).
 
-| Stack | Total Server Disk (PG + sync) | Sync Disk Overhead | Sync Server RAM (excl. app PG) |
+| Stack | Total Server Disk (PG + sync) | Sync Disk Overhead | Sync Server RAM (under load, excl. app PG) |
 | --- | ---: | ---: | ---: |
-| **Postgres only** (`tasks` + 2 indexes) | 1,808 KiB | — | — *(app PG: 54.5 MiB)* |
-| **PG + WarpSync `v0.3.2`** (`tasks` + outbox/meta) | **1,920 KiB** *(1.06× PG)* | **+112 KiB** | **6.5 MiB** *(Rust server)* |
-| **PG + PowerSync `1.31.1`** (`tasks` + bucket DB) | 8,512 KiB *(4.71× PG)* | +6,704 KiB | 389 MiB *(320.5 MiB service + 68.5 MiB bucket DB)* |
+| **Postgres only** (`tasks` + 2 indexes) | 1,808 KiB | — | — *(app PG: 65.4 MiB)* |
+| **PG + WarpSync `v0.3.2`** (`tasks` + outbox/meta) | **1,952 KiB** *(1.08× PG)* | **+144 KiB** | **15.4 MiB** *(Rust server)* |
+| **PG + PowerSync `1.31.1`** (`tasks` + bucket DB) | 8,560 KiB *(4.73× PG)* | +6,752 KiB | 419 MiB *(344.2 MiB service + 74.3 MiB bucket DB)* |
 
 **Takeaway:**
-- **Server disk:** Both WarpSync (`1,920 KiB`) and PowerSync (`8,512 KiB`) totals include the `1,808 KiB` Postgres `tasks` table. WarpSync adds only `+112 KiB` (+6%) in steady state because it never stores a second copy of your slices on the server — cold sync reads your Postgres tables directly, and `sync_outbox` holds only recent unpruned deltas (`48 KiB` for 30 writes + `64 KiB` metadata). PowerSync permanently duplicates the synced dataset into `powersync.current_data` (`3,336 KiB`) and `powersync.bucket_data` (`3,008 KiB`) plus metadata (`360 KiB`), for **4.4× more total server disk**. (During a write burst, WarpSync's `sync_outbox` temporarily holds deltas up to its configured retention window before pruning.)
-- **Sync server RAM:** WarpSync's Rust binary uses **6.5 MiB** vs **389 MiB** for PowerSync (`320.5 MiB` sync service + `68.5 MiB` bucket-storage Postgres) — **60× less RAM** (49× comparing the sync service container alone).
+- **Server disk:** Both WarpSync (`1,952 KiB`) and PowerSync (`8,560 KiB`) totals include the `1,808 KiB` Postgres `tasks` table. WarpSync adds only `+144 KiB` (+8%) in steady state because it never stores a second copy of your slices on the server — cold sync reads your Postgres tables directly, and `sync_outbox` holds only recent unpruned deltas plus metadata. PowerSync permanently duplicates the synced dataset into `powersync.current_data` and `powersync.bucket_data`, for **4.4× more total server disk**. (During a write burst, WarpSync's `sync_outbox` temporarily holds deltas up to its configured retention window before pruning.)
+- **Sync server RAM:** Under load, WarpSync's Rust container uses **15.4 MiB** vs **419 MiB** for PowerSync (`344.2 MiB` sync service + `74.3 MiB` bucket-storage Postgres) — **27× less RAM** (22× comparing the sync service container alone).
 
 ---
 
@@ -70,18 +70,18 @@ Both WarpSync and PowerSync raw tables use the exact same SQLite query plan (`SE
 
 | Engine | Q1 p50 | Q2 p50 |
 | --- | ---: | ---: |
-| **WarpSync `v0.3.2`** (`@warpsync/node` direct WAL N-API, local) | **62.6 µs** | **943 µs** |
-| **PowerSync `1.31.1` (raw tables)** (`@powersync/node 1.4.1`, local) | 138.6 µs | 1,123 µs |
-| **PowerSync `1.31.1` (default views)** (`@powersync/node 1.4.1`, local) | 192.0 µs | 4,117 µs |
-| **Raw Postgres 18** (~5 ms client↔server RTT) | 6,027 µs (6.03 ms) | 7,792 µs (7.79 ms) |
-| **Raw Postgres 18** (loopback TCP, 0 ms) | 574.5 µs | 1,386 µs |
-| *Direct `better-sqlite3` diagnostic* — WarpSync file | *34.0 µs* | *846 µs* |
-| *Direct `better-sqlite3` diagnostic* — PowerSync raw-table file | *31.7 µs* | *852 µs* |
-| *Direct `better-sqlite3` diagnostic* — PowerSync default-view file | *76.9 µs* | *3,576 µs* |
+| **WarpSync `v0.3.2`** (`@warpsync/node` direct WAL N-API, local) | **60.8 µs** | **933 µs** |
+| **PowerSync `1.31.1` (raw tables)** (`@powersync/node 1.4.1`, local) | 137.5 µs | 1,105 µs |
+| **PowerSync `1.31.1` (default views)** (`@powersync/node 1.4.1`, local) | 199.9 µs | 3,852 µs |
+| **Raw Postgres 18** (~5 ms client↔server RTT) | 6,055 µs (6.05 ms) | 7,254 µs (7.25 ms) |
+| **Raw Postgres 18** (loopback TCP, 0 ms) | 572.6 µs | 1,391 µs |
+| *Direct `better-sqlite3` diagnostic* — WarpSync file | *33.8 µs* | *829 µs* |
+| *Direct `better-sqlite3` diagnostic* — PowerSync raw-table file | *31.5 µs* | *833 µs* |
+| *Direct `better-sqlite3` diagnostic* — PowerSync default-view file | *74.0 µs* | *3,470 µs* |
 
 **Takeaway:**
-- **Local-first vs cloud Postgres (~5 ms RTT):** WarpSync runs Q1 **96× faster** (`62.6 µs` vs `6.03 ms`) and Q2 **8.3× faster** (`0.94 ms` vs `7.79 ms`).
-- **Apples-to-apples vs PowerSync raw tables:** Direct SQLite execution is virtually identical (`34 µs` vs `32 µs` on Q1, `846 µs` vs `852 µs` on Q2). Through each Node SDK, WarpSync's direct WAL N-API reader is **2.2× faster** on Q1 (`62.6 µs` vs `138.6 µs`) and **1.2× faster** on Q2 (`943 µs` vs `1,123 µs`). PowerSync raw tables improve PowerSync's own Q2 aggregation by **3.7×** over default JSON views (`1.12 ms` vs `4.12 ms`).
+- **Local-first vs cloud Postgres (~5 ms RTT):** WarpSync runs Q1 **100× faster** (`60.8 µs` vs `6.05 ms`) and Q2 **7.8× faster** (`0.93 ms` vs `7.25 ms`).
+- **Apples-to-apples vs PowerSync raw tables:** Direct SQLite execution is virtually identical (`34 µs` vs `32 µs` on Q1, `829 µs` vs `833 µs` on Q2). Through each Node SDK, WarpSync's direct WAL N-API reader is **2.3× faster** on Q1 (`60.8 µs` vs `137.5 µs`) and **1.2× faster** on Q2 (`933 µs` vs `1,105 µs`). PowerSync raw tables improve PowerSync's own Q2 aggregation by **3.5×** over default JSON views (`1.11 ms` vs `3.85 ms`).
 
 ---
 
