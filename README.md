@@ -1,4 +1,9 @@
-# WarpSync
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/warpsync-on-dark.svg">
+    <img src="docs/assets/warpsync-on-light.svg" alt="WarpSync" width="286">
+  </picture>
+</h1>
 
 A local-first Postgres-to-SQLite sync engine written in Rust, with machine-checked Lean 4 protocol proofs and deterministic simulation tests.
 
