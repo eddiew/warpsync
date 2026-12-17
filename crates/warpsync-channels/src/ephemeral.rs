@@ -64,10 +64,12 @@ struct EphemeralRoom {
     peers: Vec<EphemeralPeer>,
 }
 
+type EphemeralRoomMap = HashMap<String, Arc<RwLock<EphemeralRoom>>>;
+
 /// Stateless in-memory pub/sub channel module with zero-copy `Bytes::clone()` fan-out.
 pub struct EphemeralModule {
     config: EphemeralConfig,
-    rooms: Arc<RwLock<HashMap<String, EphemeralRoom>>>,
+    rooms: Arc<RwLock<EphemeralRoomMap>>,
     http_client: Option<reqwest::Client>,
 }
 
@@ -98,13 +100,19 @@ impl EphemeralModule {
         payload: &[u8],
         target_client_id: Option<&str>,
     ) -> usize {
-        let guard = self
-            .rooms
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(room) = guard.get(channel) else {
+        let room = {
+            let guard = self
+                .rooms
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(channel).cloned()
+        };
+        let Some(room) = room else {
             return 0;
         };
+        let room = room
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if room.peers.is_empty() {
             return 0;
         }
@@ -138,7 +146,10 @@ struct EphemeralSession {
     client_id: String,
     connection_id: u64,
     subject: String,
-    rooms: Arc<RwLock<HashMap<String, EphemeralRoom>>>,
+    rooms: Arc<RwLock<EphemeralRoomMap>>,
+    /// Direct handle to this channel's room so `on_binary` never acquires the global `rooms` map
+    /// lock or hashes the channel name.
+    room: Arc<RwLock<EphemeralRoom>>,
     active: Arc<AtomicBool>,
     webhook: Option<WebhookTarget>,
 }
@@ -166,7 +177,7 @@ impl ChannelSession for EphemeralSession {
         self.active.load(Ordering::Acquire)
     }
 
-    fn on_binary(&self, kind: u8, payload: Bytes) -> Result<(), ChannelError> {
+    fn on_binary(&self, kind: u8, payload: Bytes, raw: Bytes) -> Result<(), ChannelError> {
         if !self.active.load(Ordering::Acquire) {
             return Err(ChannelError::Forbidden("channel revoked".into()));
         }
@@ -187,32 +198,28 @@ impl ChannelSession for EphemeralSession {
             })?;
             let body = &payload[2 + target_len..];
             let encoded = encode_channel_frame(self.channel_id, kind, body);
-            let guard = self
-                .rooms
+            let room = self
+                .room
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(room) = guard.get(&self.channel) {
-                for peer in &room.peers {
-                    if peer.client_id == target_id && peer.connection_id != self.connection_id {
-                        peer.sink.try_send_binary(encoded.clone());
-                    }
+            for peer in &room.peers {
+                if peer.client_id == target_id && peer.connection_id != self.connection_id {
+                    peer.sink.try_send_binary(encoded.clone());
                 }
             }
             return Ok(());
         }
 
-        // Standard zero-copy broadcast to all other peers in the room.
-        let encoded = encode_channel_frame(self.channel_id, kind, &payload);
+        // Standard zero-copy broadcast directly from the already-framed incoming `Bytes` buffer:
+        // zero allocations, zero memcpy, zero global map lock, and zero string hashing.
         {
-            let guard = self
-                .rooms
+            let room = self
+                .room
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(room) = guard.get(&self.channel) {
-                for peer in &room.peers {
-                    if peer.connection_id != self.connection_id {
-                        peer.sink.try_send_binary(encoded.clone());
-                    }
+            for peer in &room.peers {
+                if peer.connection_id != self.connection_id {
+                    peer.sink.try_send_binary(raw.clone());
                 }
             }
         }
@@ -248,18 +255,27 @@ impl ChannelSession for EphemeralSession {
 
     fn on_leave(&self) {
         self.active.store(false, Ordering::Release);
-        let mut guard = self
+        // Consistent lock order: `rooms` -> `room` (matches `join` and `revoke`).
+        let mut rooms_guard = self
             .rooms
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let empty = if let Some(room) = guard.get_mut(&self.channel) {
-            room.peers.retain(|p| p.connection_id != self.connection_id);
-            room.peers.is_empty()
-        } else {
-            false
+        let empty = {
+            let mut room_guard = self
+                .room
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            room_guard
+                .peers
+                .retain(|p| p.connection_id != self.connection_id);
+            room_guard.peers.is_empty()
         };
         if empty {
-            guard.remove(&self.channel);
+            if let Some(current) = rooms_guard.get(&self.channel) {
+                if Arc::ptr_eq(current, &self.room) {
+                    rooms_guard.remove(&self.channel);
+                }
+            }
         }
     }
 }
@@ -279,17 +295,25 @@ struct SendResponse {
 }
 
 async fn internal_send_handler(
-    State(rooms): State<Arc<RwLock<HashMap<String, EphemeralRoom>>>>,
+    State(rooms): State<Arc<RwLock<EphemeralRoomMap>>>,
     Path(channel): Path<String>,
     Query(query): Query<SendQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
     let kind = query.kind.unwrap_or(channel_frame_kind::YJS_STATELESS);
-    let delivered = {
+    let room = {
         let guard = rooms
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(room) = guard.get(&channel) {
+        guard.get(&channel).cloned()
+    };
+    let delivered = if let Some(room) = room {
+        let room = room
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if room.peers.is_empty() {
+            0
+        } else {
             let encoded = encode_channel_frame(room.channel_id, kind, &body);
             let mut count = 0usize;
             for peer in &room.peers {
@@ -303,9 +327,9 @@ async fn internal_send_handler(
                 }
             }
             count
-        } else {
-            0
         }
+    } else {
+        0
     };
     (
         StatusCode::OK,
@@ -328,26 +352,37 @@ impl ChannelModule for EphemeralModule {
     fn join(&self, ctx: JoinContext) -> BoxFuture<'_, Result<JoinAccepted, ChannelError>> {
         Box::pin(async move {
             let active = Arc::new(AtomicBool::new(true));
-            {
-                let mut guard = self
+            let room = {
+                let mut rooms_guard = self
                     .rooms
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let room = guard
+                let room = rooms_guard
                     .entry(ctx.channel.clone())
-                    .or_insert_with(|| EphemeralRoom {
-                        channel_id: ctx.channel_id,
-                        peers: Vec::new(),
+                    .or_insert_with(|| {
+                        Arc::new(RwLock::new(EphemeralRoom {
+                            channel_id: ctx.channel_id,
+                            peers: Vec::new(),
+                        }))
+                    })
+                    .clone();
+                {
+                    let mut room_guard = room
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    room_guard.channel_id = ctx.channel_id;
+                    room_guard
+                        .peers
+                        .retain(|p| p.connection_id != ctx.connection_id);
+                    room_guard.peers.push(EphemeralPeer {
+                        client_id: ctx.client_id.clone(),
+                        connection_id: ctx.connection_id,
+                        sink: ctx.peer,
+                        active: Arc::clone(&active),
                     });
-                room.channel_id = ctx.channel_id;
-                room.peers.retain(|p| p.connection_id != ctx.connection_id);
-                room.peers.push(EphemeralPeer {
-                    client_id: ctx.client_id.clone(),
-                    connection_id: ctx.connection_id,
-                    sink: ctx.peer,
-                    active: Arc::clone(&active),
-                });
-            }
+                }
+                room
+            };
 
             let webhook = self
                 .config
@@ -367,6 +402,7 @@ impl ChannelModule for EphemeralModule {
                 connection_id: ctx.connection_id,
                 subject: ctx.subject,
                 rooms: Arc::clone(&self.rooms),
+                room,
                 active,
                 webhook,
             });
@@ -380,32 +416,38 @@ impl ChannelModule for EphemeralModule {
     }
 
     fn revoke(&self, channel: &str, client_id: Option<&str>) {
-        let mut guard = self
+        let mut rooms_guard = self
             .rooms
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(room) = guard.get_mut(channel) else {
+        let Some(room) = rooms_guard.get(channel).cloned() else {
             return;
         };
-        let channel_id = room.channel_id;
-        let mut remaining = Vec::with_capacity(room.peers.len());
-        for peer in room.peers.drain(..) {
-            let matches = client_id.map(|cid| peer.client_id == cid).unwrap_or(true);
-            if matches {
-                peer.active.store(false, Ordering::Release);
-                peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
-                    channel: channel.to_string(),
-                    channel_id,
-                    reason: Some("revoked".into()),
-                });
-            } else {
-                remaining.push(peer);
+        let empty = {
+            let mut room_guard = room
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let channel_id = room_guard.channel_id;
+            let mut remaining = Vec::with_capacity(room_guard.peers.len());
+            for peer in room_guard.peers.drain(..) {
+                let matches = client_id.map(|cid| peer.client_id == cid).unwrap_or(true);
+                if matches {
+                    peer.active.store(false, Ordering::Release);
+                    peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
+                        channel: channel.to_string(),
+                        channel_id,
+                        reason: Some("revoked".into()),
+                    });
+                } else {
+                    remaining.push(peer);
+                }
             }
-        }
-        if remaining.is_empty() {
-            guard.remove(channel);
-        } else {
-            room.peers = remaining;
+            let empty = remaining.is_empty();
+            room_guard.peers = remaining;
+            empty
+        };
+        if empty {
+            rooms_guard.remove(channel);
         }
     }
 

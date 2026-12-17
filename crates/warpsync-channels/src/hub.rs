@@ -7,9 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
-use warpsync_protocol::{
-    BinaryChannelFrame, ChannelId, ServerFrame, SliceId, CHANNEL_FRAME_HEADER_LEN,
-};
+use warpsync_protocol::{ChannelId, ServerFrame, SliceId, CHANNEL_FRAME_HEADER_LEN};
 
 /// Default maximum binary frame size (4 MiB).
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -74,12 +72,16 @@ struct ChannelCounters {
 struct IdEntry {
     id: ChannelId,
     refs: usize,
+    auth_slice: SliceId,
 }
 
 #[derive(Default)]
 struct IdRegistry {
     by_name: HashMap<String, IdEntry>,
     by_id: HashMap<ChannelId, String>,
+    /// O(1) reverse index from resolved auth `SliceId` (and raw channel name) to active channels
+    /// so `POST /internal/revoke` never linearly scans all open rooms.
+    by_auth_slice: HashMap<SliceId, Vec<String>>,
 }
 
 /// Central registry coordinating [`ChannelModule`]s, canonical [`ChannelId`]s, and revocation.
@@ -156,19 +158,19 @@ impl ChannelHub {
         SliceId::new(channel.to_string())
     }
 
-    /// Returns all channel names whose `auth_slice_for(channel)` equals `slice`, useful when
-    /// `POST /internal/revoke` names an underlying entity slice (e.g. `item:<id>`) and should
-    /// also kick open aliased channels (`doc:<id>`, `canvas:<id>`, etc.).
+    /// Returns all active channel names matching `slice` directly or via `auth_aliases` in O(1).
     pub fn active_channels_for_slice(&self, slice: &SliceId) -> Vec<String> {
         let guard = self
             .ids
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut out = Vec::new();
-        for name in guard.by_name.keys() {
-            if name == &slice.0 || self.auth_slice_for(name) == *slice {
-                out.push(name.clone());
-            }
+        let mut out = guard
+            .by_auth_slice
+            .get(slice)
+            .cloned()
+            .unwrap_or_default();
+        if guard.by_name.contains_key(&slice.0) && !out.iter().any(|n| n == &slice.0) {
+            out.push(slice.0.clone());
         }
         out
     }
@@ -183,6 +185,7 @@ impl ChannelHub {
 
     /// Acquires (or increments the refcount of) the canonical [`ChannelId`] for `channel`.
     pub fn acquire_channel_id(&self, channel: &str) -> ChannelId {
+        let auth_slice = self.auth_slice_for(channel);
         let mut guard = self
             .ids
             .write()
@@ -199,9 +202,18 @@ impl ChannelHub {
         };
         guard.by_name.insert(
             channel.to_string(),
-            IdEntry { id, refs: 1 },
+            IdEntry {
+                id,
+                refs: 1,
+                auth_slice: auth_slice.clone(),
+            },
         );
         guard.by_id.insert(id, channel.to_string());
+        guard
+            .by_auth_slice
+            .entry(auth_slice)
+            .or_default()
+            .push(channel.to_string());
         id
     }
 
@@ -221,6 +233,12 @@ impl ChannelHub {
         if should_remove {
             if let Some(removed) = guard.by_name.remove(channel) {
                 guard.by_id.remove(&removed.id);
+                if let Some(names) = guard.by_auth_slice.get_mut(&removed.auth_slice) {
+                    names.retain(|n| n != channel);
+                    if names.is_empty() {
+                        guard.by_auth_slice.remove(&removed.auth_slice);
+                    }
+                }
             }
         }
     }
@@ -430,8 +448,8 @@ impl ConnectionChannels {
                 )),
             ));
         }
-        let decoded = BinaryChannelFrame::decode(raw)
-            .map_err(|e| (None, ChannelError::InvalidFrame(e.to_string())))?;
+        let channel_id = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let kind = raw[4];
 
         self.hub
             .counters
@@ -442,31 +460,27 @@ impl ConnectionChannels {
             .binary_bytes_in_total
             .fetch_add(len as u64, Ordering::Relaxed);
 
-        let is_active = match self.by_id.get(&decoded.channel_id) {
-            Some(active) => active.session.is_active(),
-            None => {
-                return Err((
-                    Some(decoded.channel_id),
-                    ChannelError::InvalidFrame(format!(
-                        "channel_id {} is not joined on this connection",
-                        decoded.channel_id
-                    )),
-                ));
-            }
-        };
-        if !is_active {
-            self.leave(decoded.channel_id);
+        let Some(active) = self.by_id.get(&channel_id) else {
             return Err((
-                Some(decoded.channel_id),
+                Some(channel_id),
+                ChannelError::InvalidFrame(format!(
+                    "channel_id {channel_id} is not joined on this connection",
+                )),
+            ));
+        };
+        if !active.session.is_active() {
+            self.leave(channel_id);
+            return Err((
+                Some(channel_id),
                 ChannelError::Forbidden("channel session was revoked".into()),
             ));
         }
 
-        let active = self.by_id.get(&decoded.channel_id).unwrap();
+        let payload = raw.slice(CHANNEL_FRAME_HEADER_LEN..);
         active
             .session
-            .on_binary(decoded.kind, decoded.payload)
-            .map_err(|err| (Some(decoded.channel_id), err))
+            .on_binary(kind, payload, raw)
+            .map_err(|err| (Some(channel_id), err))
     }
 }
 

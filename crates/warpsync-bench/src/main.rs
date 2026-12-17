@@ -6,6 +6,8 @@
 //! 3. Zero-Style Optimistic Overlay + Atomic Reconcile (1,000 cycles + 200 rollbacks)
 //! 4. End-to-End Live Pipeline (Postgres 18 -> `warpsync-server` WS -> `WarpSyncClient` WAL SQLite -> `QuerySubscription`)
 
+mod channels_bench;
+
 use deadpool_postgres::{Config as PgPoolConfig, Pool, Runtime};
 use serde_json::json;
 use std::error::Error;
@@ -44,6 +46,7 @@ const TAGS: [&str; 4] = ["backend", "frontend", "infra", "perf"];
 struct BenchConfig {
     quick: bool,
     phase6: bool,
+    channels: bool,
     // Benchmark 1
     b1_rows: usize,
     b1_chunk_size: usize,
@@ -66,6 +69,7 @@ impl BenchConfig {
         Self {
             quick: false,
             phase6: false,
+            channels: false,
             b1_rows: 10_000,
             b1_chunk_size: 500,
             b1_query_iters: 1_000,
@@ -84,6 +88,7 @@ impl BenchConfig {
         Self {
             quick: true,
             phase6: false,
+            channels: false,
             b1_rows: 2_000,
             b1_chunk_size: 500,
             b1_query_iters: 200,
@@ -1170,15 +1175,17 @@ async fn run_bench_4(cfg: &BenchConfig) -> Result<Bench4Outcome, Box<dyn Error>>
 fn parse_args() -> Result<Option<BenchConfig>, String> {
     let mut quick = false;
     let mut phase6 = false;
+    let mut channels = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--quick" => quick = true,
             "--phase6" => phase6 = true,
+            "--channels" => channels = true,
             "-h" | "--help" => {
                 println!(
                     "WarpSync Performance Benchmark Suite\n\n\
-                     USAGE:\n    warpsync-bench [--quick] [--phase6]\n\n\
-                     OPTIONS:\n    --quick    Run scaled-down iteration counts for rapid checks\n    --phase6   Profile new Phase 6 paths (execute_local, auth cache, aliasing, triggers)\n    -h, --help Print help"
+                     USAGE:\n    warpsync-bench [--quick] [--phase6] [--channels]\n\n\
+                     OPTIONS:\n    --quick     Run scaled-down iteration counts for rapid checks\n    --phase6    Profile new Phase 6 paths (execute_local, auth cache, aliasing, triggers)\n    --channels  Benchmark multiplexed channels, Yjs rooms, WS RTT, and Postgres 18 Yjs storage\n    -h, --help  Print help"
                 );
                 return Ok(None);
             }
@@ -1191,6 +1198,7 @@ fn parse_args() -> Result<Option<BenchConfig>, String> {
         BenchConfig::full()
     };
     cfg.phase6 = phase6;
+    cfg.channels = channels;
     Ok(Some(cfg))
 }
 
@@ -1205,7 +1213,9 @@ async fn main() {
         }
     };
 
-    let res = if cfg.phase6 {
+    let res = if cfg.channels {
+        channels_bench::run_channels_bench().await
+    } else if cfg.phase6 {
         run_phase6_profile().await
     } else {
         run_suite(cfg).await

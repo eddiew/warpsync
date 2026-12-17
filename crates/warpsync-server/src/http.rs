@@ -55,6 +55,9 @@ struct AppState {
 #[cfg(feature = "channels")]
 struct WsPeerSink {
     tx: mpsc::WeakSender<OutboundFrame>,
+    hub: Arc<AsyncSyncHub>,
+    client_id: String,
+    connection_id: u64,
 }
 
 #[cfg(feature = "channels")]
@@ -69,6 +72,11 @@ impl PeerSink for WsPeerSink {
         self.tx
             .upgrade()
             .is_some_and(|tx| tx.try_send(OutboundFrame::Frame(frame)).is_ok())
+    }
+
+    fn disconnect(&self) {
+        self.hub
+            .evict_slow_client_connection(&self.client_id, self.connection_id);
     }
 }
 
@@ -503,6 +511,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     let mut conn_channels = state.channels.as_ref().map(|ch| {
         let peer: Arc<dyn PeerSink> = Arc::new(WsPeerSink {
             tx: conn.tx.clone(),
+            hub: Arc::clone(&state.hub),
+            client_id: client_id.clone(),
+            connection_id: conn.connection_id,
         });
         ch.new_connection(
             client_id.clone(),
@@ -561,20 +572,28 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 }
                 maybe_frame = outbound_rx.recv() => {
                     match maybe_frame {
-                        Some(OutboundFrame::RawJson(raw)) => {
-                            if send_ws_text(&mut ws_tx, raw.as_ref()).await.is_err() {
+                        Some(first) => {
+                            let Some(first_msg) = outbound_to_ws_message(first) else {
                                 break;
-                            }
-                        }
-                        Some(OutboundFrame::Frame(frame)) => {
-                            if send_ws_frame(&mut ws_tx, &frame).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(OutboundFrame::Binary(bin)) => {
-                            if tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Binary(bin)))
-                                .await
-                                .is_err()
+                            };
+                            if tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+                                ws_tx.feed(first_msg).await?;
+                                let mut batched = 1usize;
+                                while batched < 32 {
+                                    match outbound_rx.try_recv() {
+                                        Ok(next) => {
+                                            if let Some(msg) = outbound_to_ws_message(next) {
+                                                ws_tx.feed(msg).await?;
+                                                batched += 1;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                ws_tx.flush().await
+                            })
+                            .await
+                            .is_err()
                             {
                                 break;
                             }
@@ -695,23 +714,32 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     (&state.channels, &mut conn_channels)
                                 {
                                     let auth_slice = channels_hub.auth_slice_for(&channel);
-                                    let authorized = if let Some(ref authorizer) =
-                                        state.slice_authorizer
-                                    {
+                                    let already_granted =
+                                        state.hub.is_slice_granted(&client_id, &auth_slice)
+                                            || state.hub.is_slice_granted(
+                                                &client_id,
+                                                &SliceId::new(channel.clone()),
+                                            );
+                                    let authorized = if already_granted {
+                                        Ok(true)
+                                    } else if let Some(ref authorizer) = state.slice_authorizer {
                                         match authorizer
                                             .authorize(&claims.subject, &auth_slice)
                                             .await
                                         {
-                                            Ok(allowed) => Ok(allowed),
+                                            Ok(true) => {
+                                                state.hub.grant_slices(
+                                                    &client_id,
+                                                    std::slice::from_ref(&auth_slice),
+                                                    expires_at_ms,
+                                                );
+                                                Ok(true)
+                                            }
+                                            Ok(false) => Ok(false),
                                             Err(err) => Err(err.to_string()),
                                         }
                                     } else {
-                                        // Static JWT grants without dynamic `slice_authorizer`.
-                                        Ok(state.hub.is_slice_granted(&client_id, &auth_slice)
-                                            || state.hub.is_slice_granted(
-                                                &client_id,
-                                                &SliceId::new(channel.clone()),
-                                            ))
+                                        Ok(false)
                                     };
                                     match authorized {
                                         Ok(true) => {
@@ -957,14 +985,12 @@ async fn read_hello(
     }
 }
 
-async fn send_ws_text(
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    text: &str,
-) -> Result<(), ()> {
-    tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into())))
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
+fn outbound_to_ws_message(frame: OutboundFrame) -> Option<Message> {
+    match frame {
+        OutboundFrame::RawJson(raw) => Some(Message::Text(raw.as_ref().into())),
+        OutboundFrame::Frame(f) => serde_json::to_string(&f).ok().map(|s| Message::Text(s.into())),
+        OutboundFrame::Binary(bin) => Some(Message::Binary(bin)),
+    }
 }
 
 async fn send_ws_frame(

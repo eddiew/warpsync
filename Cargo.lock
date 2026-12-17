@@ -2833,6 +2833,7 @@ name = "warpsync-bench"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "bytes",
  "deadpool-postgres",
  "reqwest",
  "serde",
@@ -2840,12 +2841,15 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "warpsync-channels",
  "warpsync-client",
  "warpsync-core",
  "warpsync-postgres",
  "warpsync-protocol",
  "warpsync-server",
  "warpsync-sqlite",
+ "warpsync-yjs",
+ "yrs",
 ]
 
 [[package]]

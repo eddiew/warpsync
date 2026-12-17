@@ -1007,9 +1007,18 @@ pub enum ChannelEvent {
     },
 }
 
+/// Explicit per-channel client lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientChannelState {
+    /// Registered locally; waiting for connection or server `ChannelJoined` reply.
+    PendingJoin,
+    /// Admitted by server under canonical `ChannelId`.
+    Joined(ChannelId),
+}
+
 struct ChannelEntry {
     meta: Option<JsonValue>,
-    current_id: Option<ChannelId>,
+    state: ClientChannelState,
     subscribers: HashMap<u64, mpsc::UnboundedSender<ChannelEvent>>,
 }
 
@@ -1034,7 +1043,10 @@ impl ChannelManager {
             if meta.is_some() {
                 entry.meta = meta;
             }
-            let already_joined = entry.current_id.map(|id| (id, entry.meta.clone()));
+            let already_joined = match entry.state {
+                ClientChannelState::Joined(id) => Some((id, entry.meta.clone())),
+                ClientChannelState::PendingJoin => None,
+            };
             return (handle_id, false, already_joined);
         }
         let mut subscribers = HashMap::new();
@@ -1043,7 +1055,7 @@ impl ChannelManager {
             channel.to_string(),
             ChannelEntry {
                 meta,
-                current_id: None,
+                state: ClientChannelState::PendingJoin,
                 subscribers,
             },
         );
@@ -1060,7 +1072,7 @@ impl ChannelManager {
         };
         if should_remove {
             if let Some(entry) = self.by_name.remove(channel) {
-                if let Some(id) = entry.current_id {
+                if let ClientChannelState::Joined(id) = entry.state {
                     self.by_id.remove(&id);
                     return Some(id);
                 }
@@ -1070,7 +1082,10 @@ impl ChannelManager {
     }
 
     fn current_id(&self, channel: &str) -> Option<ChannelId> {
-        self.by_name.get(channel).and_then(|e| e.current_id)
+        match self.by_name.get(channel)?.state {
+            ClientChannelState::Joined(id) => Some(id),
+            ClientChannelState::PendingJoin => None,
+        }
     }
 
     fn desired_joins(&self) -> Vec<(String, Option<JsonValue>)> {
@@ -1082,11 +1097,12 @@ impl ChannelManager {
 
     fn on_joined(&mut self, channel: String, channel_id: ChannelId, meta: Option<JsonValue>) {
         if let Some(entry) = self.by_name.get_mut(&channel) {
-            if let Some(old_id) = entry.current_id.replace(channel_id) {
+            if let ClientChannelState::Joined(old_id) = entry.state {
                 if old_id != channel_id {
                     self.by_id.remove(&old_id);
                 }
             }
+            entry.state = ClientChannelState::Joined(channel_id);
             self.by_id.insert(channel_id, channel.clone());
             let ev = ChannelEvent::Joined {
                 channel,
@@ -1146,7 +1162,7 @@ impl ChannelManager {
         );
         if is_terminal_join_error {
             if let Some(entry) = self.by_name.remove(&name) {
-                if let Some(id) = entry.current_id {
+                if let ClientChannelState::Joined(id) = entry.state {
                     self.by_id.remove(&id);
                 }
                 let ev = ChannelEvent::Error {
@@ -1173,7 +1189,8 @@ impl ChannelManager {
     fn on_disconnected(&mut self) {
         self.by_id.clear();
         for (channel, entry) in &mut self.by_name {
-            if entry.current_id.take().is_some() {
+            if matches!(entry.state, ClientChannelState::Joined(_)) {
+                entry.state = ClientChannelState::PendingJoin;
                 let ev = ChannelEvent::Disconnected {
                     channel: channel.clone(),
                 };

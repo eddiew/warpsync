@@ -537,6 +537,24 @@ impl AsyncSyncHub {
         }
     }
 
+    /// Evicts a slow consumer only if its active `connection_id` matches, incrementing
+    /// `slow_consumers_evicted_total` so reliable channel modules share the same backpressure
+    /// policy as SQL slice broadcasts.
+    pub fn evict_slow_client_connection(&self, client_id: &str, connection_id: u64) {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        let matches = state
+            .clients
+            .get(client_id)
+            .map(|h| h.connection_id == connection_id)
+            .unwrap_or(false);
+        if matches {
+            state.remove_client(client_id);
+            self.counters
+                .slow_consumers_evicted_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Unsubscribes `client_id` from the given slices.
     pub fn unsubscribe(&self, client_id: &str, slices: &[SliceId]) {
         let mut state = self.state.write().expect("hub state lock poisoned");

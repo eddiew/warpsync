@@ -119,3 +119,21 @@ CPU sampling with `/usr/bin/sample` identified three exact bottlenecks outside S
 | Reject rollback (10k WAL DB) | p50 78.6 µs (10,894 ops/s) | p50 67.9 µs (13,446 ops/s) | **p50 58.0 µs (13,248 ops/s)** | **1.35x p50** |
 | E2E PG 18.6 commit → WS → WAL SQLite → Sub | p50 1.01 ms (891 tx/s) | p50 0.94 ms | **p50 0.59 ms, p99 1.49 ms (1,303 tx/s)** | **1.71x faster** |
 | 1,000-client `Arc<str>` zero-copy broadcast fan-out | — | 0.94 ms for 10,000 frames (~10.6M frames/s) | 0.94 ms (~10.6M frames/s) | `Arc::ptr_eq` verified |
+
+---
+
+## 7. Multiplexed Binary Channels & Yjs Rooms (`cargo run --release -p warpsync-bench -- --channels`)
+
+Measured in release mode on the same PostgreSQL 18.6 / Apple M1 Pro setup, with zero regression on the relational SQL benchmarks above:
+
+| Benchmark | p50 | p95 | p99 | Throughput / I/O |
+| --- | ---: | ---: | ---: | ---: |
+| Ephemeral zero-copy fan-out (100 peers, 128 B) | **2.3 µs** | 2.8 µs | 2.8 µs | 419k bcast/s (**41.5M deliveries/s**) |
+| Ephemeral zero-copy fan-out (1,000 peers, 128 B) | **17.1 µs** | 19.5 µs | 19.6 µs | 59.8k bcast/s (**59.8M deliveries/s**) |
+| `YjsModule` live typing (55 KiB `yrs::Doc`, 10 peers) | **1.0 µs** | 1.4 µs | 1.6 µs | **921k updates/s** |
+| `YjsModule` `SyncStep1` warm diff (10 updates behind) | **5.2 µs** | 5.7 µs | 6.0 µs | 191k syncs/s |
+| `YjsModule` `SyncStep1` cold full snapshot (55 KiB) | **51.0 µs** | 54.8 µs | 56.0 µs | 19.3k syncs/s |
+| E2E WebSocket ephemeral relay (`Client A → Server → Client B`) | **57.3 µs** | 130.8 µs | 142.5 µs | 13.3k msg/s (min 40.3 µs) |
+| E2E WebSocket Yjs update RTT (`Client A → Server → Client B`) | **60.9 µs** | 78.2 µs | 97.7 µs | 16.1k updates/s (burst: **428k upd/s**) |
+| Postgres 18 Yjs flush: full-blob rewrite (522 KiB × 200) | 1.56 ms | 1.71 ms | 1.93 ms | 317.9 ms total, **98.04 MiB written** |
+| Postgres 18 Yjs flush: WarpSync append-only CTE + 4 compactions | **138.5 µs** | 196.8 µs | 447.4 µs | 38.5 ms total, **1.98 MiB written (49.6x less I/O)** |

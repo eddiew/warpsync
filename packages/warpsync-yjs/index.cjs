@@ -396,7 +396,9 @@ class WarpSyncYjsProvider {
   }
 
   _writeCacheNow() {
-    if (!this._cache || !this.generation || this._destroyed) return;
+    if (!this._cache || !this.generation || this._destroyed || (!this.synced && !this.cached)) {
+      return;
+    }
     const state = this.Y.encodeStateAsUpdate(this.document);
     void this._cache.write(this._cacheKey, this.generation, state).catch(() => {});
   }

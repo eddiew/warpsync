@@ -1373,7 +1373,7 @@ impl NativeWarpSyncClient {
                         obj.set_named_property("channel", channel)?;
                         obj.set_named_property("channelId", channel_id)?;
                         obj.set_named_property("kind", u32::from(kind))?;
-                        let buf = ctx.env.create_buffer_with_data(payload.to_vec())?;
+                        let buf = ctx.env.create_buffer_with_data(Vec::from(payload))?;
                         obj.set_named_property("payload", buf.into_raw())?;
                     }
                     ChannelEvent::Revoked {

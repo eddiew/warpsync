@@ -883,7 +883,7 @@ impl WarpSyncMobileClient {
                         kind,
                         payload,
                     } => {
-                        observer.on_binary(channel, channel_id, kind, payload.to_vec());
+                        observer.on_binary(channel, channel_id, kind, Vec::from(payload));
                     }
                     ChannelEvent::Revoked {
                         channel,

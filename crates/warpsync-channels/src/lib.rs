@@ -73,6 +73,13 @@ pub trait PeerSink: Send + Sync {
     /// Enqueues a structured control frame (`ServerFrame::ChannelRevoked`, `ChannelError`, etc.).
     /// Returns `false` if the peer's outbound queue is full or closed.
     fn try_send_frame(&self, frame: ServerFrame) -> bool;
+
+    /// Disconnects a slow or unrecoverable consumer so its client reconnects and resyncs cleanly.
+    ///
+    /// Reliable stateful modules (such as `warpsync-yjs`) call this when `try_send_binary` fails
+    /// on a required state delta so a peer never silently diverges; best-effort ephemeral modules
+    /// simply drop frames without disconnecting.
+    fn disconnect(&self) {}
 }
 
 /// Metadata supplied to [`ChannelModule::join`] after authentication and slice authorization pass.
@@ -104,8 +111,13 @@ pub struct JoinAccepted {
 /// allocates zero `BoxFuture`s; modules perform fast in-memory work inline and hand off durable
 /// persistence or webhooks to background Tokio tasks.
 pub trait ChannelSession: Send + Sync {
-    /// Handles an incoming binary frame payload for this joined channel.
-    fn on_binary(&self, kind: u8, payload: Bytes) -> Result<(), ChannelError>;
+    /// Handles an incoming binary frame for this joined channel.
+    ///
+    /// Receives both the decoded `(kind, payload)` and the original framed `raw` `Bytes` buffer
+    /// (`[channel_id: u32 LE][kind: u8][payload]`) so pure relay frames (`EPHEMERAL_BROADCAST`,
+    /// `YJS_UPDATE`, `YJS_AWARENESS`, `YJS_STATELESS`) can fan out zero-copy via `raw.clone()`
+    /// without re-allocating or re-encoding the 5-byte header.
+    fn on_binary(&self, kind: u8, payload: Bytes, raw: Bytes) -> Result<(), ChannelError>;
 
     /// Returns `false` once the session has been revoked or left so per-connection dispatch
     /// immediately rejects stray frames and allows clean rejoin after re-authorization.

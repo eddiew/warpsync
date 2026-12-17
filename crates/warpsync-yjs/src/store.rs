@@ -67,18 +67,27 @@ pub trait YjsStore: Send + Sync {
     fn delete<'a>(&'a self, doc_name: &'a str) -> BoxFuture<'a, Result<(), YjsStoreError>>;
 }
 
+struct PreparedQueries {
+    migration_sql: String,
+    select_doc: String,
+    select_updates: String,
+    select_generation: String,
+    insert_if_absent: String,
+    append_update_cte: String,
+    compact_cte: String,
+    delete_cte: String,
+}
+
 /// Postgres-backed [`YjsStore`] storing compacted snapshots in `<schema>.<documents_table>` and
 /// append-only deltas in `<schema>.<updates_table>`.
 #[derive(Clone)]
 pub struct PostgresYjsStore {
     pool: Pool,
-    schema: String,
-    documents_table: String,
-    updates_table: String,
+    sql: std::sync::Arc<PreparedQueries>,
 }
 
 impl PostgresYjsStore {
-    /// Creates a validated [`PostgresYjsStore`].
+    /// Creates a validated [`PostgresYjsStore`] with precomputed SQL strings.
     pub fn new(
         pool: Pool,
         schema: impl Into<String>,
@@ -91,45 +100,87 @@ impl PostgresYjsStore {
         validate_sql_ident(&schema).map_err(YjsStoreError::InvalidConfig)?;
         validate_sql_ident(&documents_table).map_err(YjsStoreError::InvalidConfig)?;
         validate_sql_ident(&updates_table).map_err(YjsStoreError::InvalidConfig)?;
-        Ok(Self {
-            pool,
-            schema,
-            documents_table,
-            updates_table,
-        })
-    }
-
-    fn docs_fqn(&self) -> String {
-        format!("\"{}\".\"{}\"", self.schema, self.documents_table)
-    }
-
-    fn updates_fqn(&self) -> String {
-        format!("\"{}\".\"{}\"", self.schema, self.updates_table)
+        let docs = format!("\"{schema}\".\"{documents_table}\"");
+        let updates = format!("\"{schema}\".\"{updates_table}\"");
+        let sql = std::sync::Arc::new(PreparedQueries {
+            migration_sql: format!(
+                "CREATE SCHEMA IF NOT EXISTS \"{schema}\";\n\
+                 CREATE TABLE IF NOT EXISTS {docs} (\n\
+                     document_name TEXT PRIMARY KEY,\n\
+                     state BYTEA NOT NULL,\n\
+                     generation UUID NOT NULL DEFAULT gen_random_uuid(),\n\
+                     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()\n\
+                 );\n\
+                 CREATE TABLE IF NOT EXISTS {updates} (\n\
+                     document_name TEXT NOT NULL,\n\
+                     seq BIGSERIAL NOT NULL,\n\
+                     update_data BYTEA NOT NULL,\n\
+                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n\
+                     PRIMARY KEY (document_name, seq)\n\
+                 );"
+            ),
+            select_doc: format!(
+                "SELECT generation::text, state FROM {docs} WHERE document_name = $1 LIMIT 1"
+            ),
+            select_updates: format!(
+                "SELECT seq, update_data FROM {updates} WHERE document_name = $1 ORDER BY seq ASC"
+            ),
+            select_generation: format!(
+                "SELECT generation::text FROM {docs} WHERE document_name = $1 LIMIT 1"
+            ),
+            insert_if_absent: format!(
+                "INSERT INTO {docs} (document_name, state, updated_at) \
+                 VALUES ($1, $2, now()) \
+                 ON CONFLICT (document_name) DO NOTHING \
+                 RETURNING generation::text"
+            ),
+            // Single-RTT writable CTE: avoids BEGIN/COMMIT round-trips and avoids rewriting a dead
+            // tuple on `yjs_documents` during ordinary delta flushes.
+            append_update_cte: format!(
+                "WITH doc AS (\
+                     INSERT INTO {docs} (document_name, state, updated_at) \
+                     VALUES ($1, ''::bytea, now()) \
+                     ON CONFLICT (document_name) DO NOTHING \
+                     RETURNING generation\
+                 ), \
+                 gen AS (\
+                     SELECT generation FROM doc \
+                     UNION ALL \
+                     SELECT generation FROM {docs} WHERE document_name = $1\
+                 ), \
+                 ins AS (\
+                     INSERT INTO {updates} (document_name, update_data) \
+                     VALUES ($1, $2) \
+                     RETURNING seq\
+                 ) \
+                 SELECT ins.seq, (SELECT generation::text FROM gen LIMIT 1) FROM ins"
+            ),
+            // Single-RTT atomic compaction: upserts snapshot and prunes compacted deltas together.
+            compact_cte: format!(
+                "WITH up AS (\
+                     INSERT INTO {docs} (document_name, state, updated_at) \
+                     VALUES ($1, $2, now()) \
+                     ON CONFLICT (document_name) DO UPDATE \
+                       SET state = EXCLUDED.state, updated_at = now() \
+                     RETURNING generation\
+                 ), \
+                 del AS (\
+                     DELETE FROM {updates} WHERE document_name = $1 AND $3::bigint > 0 AND seq <= $3::bigint\
+                 ) \
+                 SELECT generation::text FROM up"
+            ),
+            // Single-RTT atomic delete of both delta tail and snapshot row.
+            delete_cte: format!(
+                "WITH del_u AS (DELETE FROM {updates} WHERE document_name = $1) \
+                 DELETE FROM {docs} WHERE document_name = $1"
+            ),
+        });
+        Ok(Self { pool, sql })
     }
 
     /// Returns the idempotent DDL migration script for this store's configured schema and tables.
-    pub fn migration_sql(&self) -> String {
-        let docs = self.docs_fqn();
-        let updates = self.updates_fqn();
-        format!(
-            "CREATE SCHEMA IF NOT EXISTS \"{schema}\";\n\
-             CREATE TABLE IF NOT EXISTS {docs} (\n\
-                 document_name TEXT PRIMARY KEY,\n\
-                 state BYTEA NOT NULL,\n\
-                 generation UUID NOT NULL DEFAULT gen_random_uuid(),\n\
-                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()\n\
-             );\n\
-             CREATE TABLE IF NOT EXISTS {updates} (\n\
-                 document_name TEXT NOT NULL,\n\
-                 seq BIGSERIAL NOT NULL,\n\
-                 update_data BYTEA NOT NULL,\n\
-                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),\n\
-                 PRIMARY KEY (document_name, seq)\n\
-             );",
-            schema = self.schema,
-            docs = docs,
-            updates = updates,
-        )
+    pub fn migration_sql(&self) -> &str {
+        &self.sql.migration_sql
     }
 }
 
@@ -141,8 +192,7 @@ impl YjsStore for PostgresYjsStore {
                 .get()
                 .await
                 .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
-            let sql = self.migration_sql();
-            client.batch_execute(&sql).await?;
+            client.batch_execute(&self.sql.migration_sql).await?;
             Ok(())
         })
     }
@@ -157,21 +207,15 @@ impl YjsStore for PostgresYjsStore {
                 .get()
                 .await
                 .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
-            let doc_sql = format!(
-                "SELECT generation::text, state FROM {} WHERE document_name = $1 LIMIT 1",
-                self.docs_fqn()
-            );
-            let Some(row) = client.query_opt(&doc_sql, &[&doc_name]).await? else {
+            let doc_stmt = client.prepare_cached(&self.sql.select_doc).await?;
+            let Some(row) = client.query_opt(&doc_stmt, &[&doc_name]).await? else {
                 return Ok(None);
             };
             let generation: String = row.get(0);
             let snapshot: Vec<u8> = row.get(1);
 
-            let upd_sql = format!(
-                "SELECT seq, update_data FROM {} WHERE document_name = $1 ORDER BY seq ASC",
-                self.updates_fqn()
-            );
-            let rows = client.query(&upd_sql, &[&doc_name]).await?;
+            let upd_stmt = client.prepare_cached(&self.sql.select_updates).await?;
+            let rows = client.query(&upd_stmt, &[&doc_name]).await?;
             let mut updates = Vec::with_capacity(rows.len());
             for r in rows {
                 updates.push((r.get::<_, i64>(0), r.get::<_, Vec<u8>>(1)));
@@ -196,15 +240,9 @@ impl YjsStore for PostgresYjsStore {
                 .get()
                 .await
                 .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
-            let insert_sql = format!(
-                "INSERT INTO {} (document_name, state, updated_at) \
-                 VALUES ($1, $2, now()) \
-                 ON CONFLICT (document_name) DO NOTHING \
-                 RETURNING generation::text",
-                self.docs_fqn()
-            );
+            let stmt = client.prepare_cached(&self.sql.insert_if_absent).await?;
             if let Some(row) = client
-                .query_opt(&insert_sql, &[&doc_name, &initial_state])
+                .query_opt(&stmt, &[&doc_name, &initial_state])
                 .await?
             {
                 let generation: String = row.get(0);
@@ -229,30 +267,25 @@ impl YjsStore for PostgresYjsStore {
         update: &'a [u8],
     ) -> BoxFuture<'a, Result<(i64, String), YjsStoreError>> {
         Box::pin(async move {
-            let mut client = self
+            let client = self
                 .pool
                 .get()
                 .await
                 .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
-            let tx = client.transaction().await?;
-            let ensure_sql = format!(
-                "INSERT INTO {} (document_name, state, updated_at) \
-                 VALUES ($1, $2, now()) \
-                 ON CONFLICT (document_name) DO UPDATE SET updated_at = now() \
-                 RETURNING generation::text",
-                self.docs_fqn()
-            );
-            let empty: &[u8] = &[];
-            let gen_row = tx.query_one(&ensure_sql, &[&doc_name, &empty]).await?;
-            let generation: String = gen_row.get(0);
-
-            let append_sql = format!(
-                "INSERT INTO {} (document_name, update_data) VALUES ($1, $2) RETURNING seq",
-                self.updates_fqn()
-            );
-            let seq_row = tx.query_one(&append_sql, &[&doc_name, &update]).await?;
-            let seq: i64 = seq_row.get(0);
-            tx.commit().await?;
+            let stmt = client.prepare_cached(&self.sql.append_update_cte).await?;
+            let row = client.query_one(&stmt, &[&doc_name, &update]).await?;
+            let seq: i64 = row.get(0);
+            let generation = match row.get::<_, Option<String>>(1) {
+                Some(gen) => gen,
+                None => {
+                    // Concurrent cold creation committed between snapshot and conflict check.
+                    let gen_stmt = client.prepare_cached(&self.sql.select_generation).await?;
+                    client
+                        .query_one(&gen_stmt, &[&doc_name])
+                        .await?
+                        .get::<_, String>(0)
+                }
+            };
             Ok((seq, generation))
         })
     }
@@ -264,47 +297,28 @@ impl YjsStore for PostgresYjsStore {
         through_seq: i64,
     ) -> BoxFuture<'a, Result<String, YjsStoreError>> {
         Box::pin(async move {
-            let mut client = self
+            let client = self
                 .pool
                 .get()
                 .await
                 .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
-            let tx = client.transaction().await?;
-            let upsert_sql = format!(
-                "INSERT INTO {} (document_name, state, updated_at) \
-                 VALUES ($1, $2, now()) \
-                 ON CONFLICT (document_name) DO UPDATE SET state = EXCLUDED.state, updated_at = now() \
-                 RETURNING generation::text",
-                self.docs_fqn()
-            );
-            let row = tx.query_one(&upsert_sql, &[&doc_name, &snapshot]).await?;
-            let generation: String = row.get(0);
-
-            if through_seq > 0 {
-                let del_sql = format!(
-                    "DELETE FROM {} WHERE document_name = $1 AND seq <= $2",
-                    self.updates_fqn()
-                );
-                tx.execute(&del_sql, &[&doc_name, &through_seq]).await?;
-            }
-            tx.commit().await?;
-            Ok(generation)
+            let stmt = client.prepare_cached(&self.sql.compact_cte).await?;
+            let row = client
+                .query_one(&stmt, &[&doc_name, &snapshot, &through_seq])
+                .await?;
+            Ok(row.get(0))
         })
     }
 
     fn delete<'a>(&'a self, doc_name: &'a str) -> BoxFuture<'a, Result<(), YjsStoreError>> {
         Box::pin(async move {
-            let mut client = self
+            let client = self
                 .pool
                 .get()
                 .await
                 .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
-            let tx = client.transaction().await?;
-            let del_upd = format!("DELETE FROM {} WHERE document_name = $1", self.updates_fqn());
-            let del_doc = format!("DELETE FROM {} WHERE document_name = $1", self.docs_fqn());
-            tx.execute(&del_upd, &[&doc_name]).await?;
-            tx.execute(&del_doc, &[&doc_name]).await?;
-            tx.commit().await?;
+            let stmt = client.prepare_cached(&self.sql.delete_cte).await?;
+            client.execute(&stmt, &[&doc_name]).await?;
             Ok(())
         })
     }

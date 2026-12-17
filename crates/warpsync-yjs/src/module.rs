@@ -51,28 +51,100 @@ struct RoomPeer {
     active: Arc<AtomicBool>,
 }
 
+/// Explicit lifecycle state machine for an in-memory [`YjsRoom`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomLifecycle {
+    /// At least one peer is connected.
+    Active,
+    /// Zero peers connected; eligible to compact and unload after `idle_unload_secs`.
+    Idle { since: Instant },
+    /// Compacted and removed from `rooms`; concurrent joins/reads reload fresh from storage.
+    Unloaded,
+}
+
+/// Explicit debounce state machine for `mirror_webhook_url`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MirrorState {
+    Clean,
+    Dirty {
+        first_dirty_at: Instant,
+        last_dirty_at: Instant,
+    },
+}
+
+impl MirrorState {
+    fn mark_dirty(&mut self, now: Instant) {
+        *self = match *self {
+            MirrorState::Clean => MirrorState::Dirty {
+                first_dirty_at: now,
+                last_dirty_at: now,
+            },
+            MirrorState::Dirty { first_dirty_at, .. } => MirrorState::Dirty {
+                first_dirty_at,
+                last_dirty_at: now,
+            },
+        };
+    }
+
+    fn next_deadline(&self, debounce: Duration, max_wait: Duration) -> Option<Instant> {
+        match *self {
+            MirrorState::Clean => None,
+            MirrorState::Dirty {
+                first_dirty_at,
+                last_dirty_at,
+            } => Some((last_dirty_at + debounce).min(first_dirty_at + max_wait)),
+        }
+    }
+
+    fn is_due(&self, now: Instant, debounce: Duration, max_wait: Duration) -> bool {
+        self.next_deadline(debounce, max_wait)
+            .is_some_and(|due| now >= due)
+    }
+
+    fn take_dirty(&mut self) -> bool {
+        let was_dirty = !matches!(self, MirrorState::Clean);
+        *self = MirrorState::Clean;
+        was_dirty
+    }
+}
+
 struct RoomInner {
     channel_id: ChannelId,
     doc: Doc,
     generation: String,
     peers: Vec<RoomPeer>,
-    pending_updates: Vec<Vec<u8>>,
+    pending_updates: Vec<Bytes>,
     pending_bytes: usize,
     uncompacted_count: usize,
     uncompacted_bytes: usize,
     last_persisted_seq: i64,
-    dirty_for_mirror: bool,
-    mirror_first_dirty_at: Option<Instant>,
-    mirror_last_dirty_at: Option<Instant>,
-    idle_since: Option<Instant>,
-    unloaded: bool,
+    mirror: MirrorState,
+    lifecycle: RoomLifecycle,
+}
+
+impl RoomInner {
+    fn is_unloaded(&self) -> bool {
+        matches!(self.lifecycle, RoomLifecycle::Unloaded)
+    }
+
+    fn transition_idle_if_empty(&mut self) -> bool {
+        if self.peers.is_empty() && matches!(self.lifecycle, RoomLifecycle::Active) {
+            self.lifecycle = RoomLifecycle::Idle {
+                since: Instant::now(),
+            };
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct YjsRoom {
     doc_name: String,
     inner: RwLock<RoomInner>,
+    /// Serializes background delta flushes and snapshot compactions (never held on WS hot path).
+    flush_lock: AsyncMutex<()>,
     flush_notify: Notify,
-    closed: AtomicBool,
 }
 
 type LoadingMap = HashMap<String, Arc<OnceCell<Result<Arc<YjsRoom>, String>>>>;
@@ -179,7 +251,7 @@ impl YjsModule {
                 .inner
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !guard.unloaded {
+            if !guard.is_unloaded() {
                 let txn = guard.doc.transact();
                 let state = txn.encode_state_as_update_v1(&StateVector::default());
                 return Ok(Some((state, guard.generation.clone())));
@@ -217,7 +289,7 @@ impl YjsModule {
                     .inner
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.unloaded {
+                if guard.is_unloaded() {
                     None
                 } else {
                     {
@@ -231,22 +303,30 @@ impl YjsModule {
                         channel_frame_kind::YJS_UPDATE,
                         update_bytes,
                     );
+                    let mut slow_peers: Vec<Arc<dyn PeerSink>> = Vec::new();
                     for peer in &guard.peers {
-                        peer.sink.try_send_binary(encoded.clone());
+                        if !peer.sink.try_send_binary(encoded.clone()) {
+                            slow_peers.push(Arc::clone(&peer.sink));
+                        }
                     }
-                    guard.pending_updates.push(update_bytes.to_vec());
+                    guard
+                        .pending_updates
+                        .push(encoded.slice(warpsync_protocol::CHANNEL_FRAME_HEADER_LEN..));
                     guard.pending_bytes += update_bytes.len();
                     if !skip_mirror {
-                        mark_dirty_for_mirror(&mut guard);
+                        guard.mirror.mark_dirty(Instant::now());
                     }
-                    Some((Arc::clone(&room), guard.generation.clone()))
+                    Some((Arc::clone(&room), guard.generation.clone(), slow_peers))
                 }
             } else {
                 None
             }
         };
 
-        if let Some((room, generation)) = applied {
+        if let Some((room, generation, slow_peers)) = applied {
+            for sink in slow_peers {
+                sink.disconnect();
+            }
             self.inner
                 .counters
                 .updates_applied_total
@@ -283,7 +363,7 @@ impl YjsModule {
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.unloaded || guard.peers.is_empty() {
+        if guard.is_unloaded() || guard.peers.is_empty() {
             return 0;
         }
         let encoded = encode_channel_frame(
@@ -311,16 +391,15 @@ impl YjsModule {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(doc_name)
         } {
-            room.closed.store(true, Ordering::Release);
             {
                 let mut r = room
                     .inner
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                r.unloaded = true;
+                r.lifecycle = RoomLifecycle::Unloaded;
                 r.pending_updates.clear();
                 r.pending_bytes = 0;
-                r.dirty_for_mirror = false;
+                r.mirror = MirrorState::Clean;
             }
             room.flush_notify.notify_one();
         }
@@ -361,7 +440,7 @@ impl YjsModule {
                     .inner
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .unloaded;
+                    .is_unloaded();
                 if !unloaded {
                     return Ok(existing);
                 }
@@ -402,7 +481,7 @@ impl YjsModule {
                         .inner
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .unloaded;
+                        .is_unloaded();
                     if !unloaded {
                         return Ok(Arc::clone(room));
                     }
@@ -412,15 +491,6 @@ impl YjsModule {
             }
         }
     }
-}
-
-fn mark_dirty_for_mirror(room: &mut RoomInner) {
-    let now = Instant::now();
-    if !room.dirty_for_mirror {
-        room.dirty_for_mirror = true;
-        room.mirror_first_dirty_at = Some(now);
-    }
-    room.mirror_last_dirty_at = Some(now);
 }
 
 fn decode_stored_doc(stored: &StoredYjsDoc) -> Result<Doc, ChannelError> {
@@ -490,14 +560,13 @@ async fn load_room_from_store(
             uncompacted_count,
             uncompacted_bytes,
             last_persisted_seq,
-            dirty_for_mirror: false,
-            mirror_first_dirty_at: None,
-            mirror_last_dirty_at: None,
-            idle_since: Some(Instant::now()),
-            unloaded: false,
+            mirror: MirrorState::Clean,
+            lifecycle: RoomLifecycle::Idle {
+                since: Instant::now(),
+            },
         }),
+        flush_lock: AsyncMutex::new(()),
         flush_notify: Notify::new(),
-        closed: AtomicBool::new(false),
     }))
 }
 
@@ -590,7 +659,8 @@ async fn flush_and_maybe_compact(
     room: &YjsRoom,
     force_compact: bool,
 ) -> Result<(), ChannelError> {
-    let batch: Vec<Vec<u8>> = {
+    let _flush_guard = room.flush_lock.lock().await;
+    let batch: Vec<Bytes> = {
         let mut guard = room
             .inner
             .write()
@@ -604,13 +674,13 @@ async fn flush_and_maybe_compact(
     };
 
     if !batch.is_empty() {
-        let merged = if batch.len() == 1 {
+        let merged: Bytes = if batch.len() == 1 {
             batch.into_iter().next().unwrap()
         } else {
-            let slices: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
-            merge_updates_v1(&slices).map_err(|e| {
+            let slices: Vec<&[u8]> = batch.iter().map(Bytes::as_ref).collect();
+            Bytes::from(merge_updates_v1(&slices).map_err(|e| {
                 ChannelError::Internal(format!("failed to merge Yjs update batch: {e}"))
-            })?
+            })?)
         };
         let merged_len = merged.len();
         let (seq, generation) = inner
@@ -684,16 +754,15 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
         let idle_unload = Duration::from_secs(inner.config.idle_unload_secs);
 
         loop {
-            if room.closed.load(Ordering::Acquire) {
-                break;
-            }
-
-            // Compute next deadline among flush, mirror debounce, and idle unload.
+            // Compute next deadline among flush, mirror debounce, and idle unload; exit if unloaded.
             let next_sleep = {
                 let guard = room
                     .inner
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_unloaded() {
+                    break;
+                }
                 let now = Instant::now();
                 let mut wait = Duration::from_secs(60);
 
@@ -704,22 +773,17 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                         wait = wait.min(flush_interval);
                     }
                 }
-                if guard.dirty_for_mirror && inner.config.mirror_webhook_url.is_some() {
-                    if let Some(last) = guard.mirror_last_dirty_at {
-                        let debounce_at = last + mirror_debounce;
-                        let max_at = guard
-                            .mirror_first_dirty_at
-                            .map(|first| first + mirror_max_wait)
-                            .unwrap_or(debounce_at);
-                        let due = debounce_at.min(max_at);
+                if inner.config.mirror_webhook_url.is_some() {
+                    if let Some(due) = guard
+                        .mirror
+                        .next_deadline(mirror_debounce, mirror_max_wait)
+                    {
                         wait = wait.min(due.saturating_duration_since(now));
                     }
                 }
-                if guard.peers.is_empty() {
-                    if let Some(since) = guard.idle_since {
-                        let due = since + idle_unload;
-                        wait = wait.min(due.saturating_duration_since(now));
-                    }
+                if let RoomLifecycle::Idle { since } = guard.lifecycle {
+                    let due = since + idle_unload;
+                    wait = wait.min(due.saturating_duration_since(now));
                 }
                 wait
             };
@@ -731,7 +795,12 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                 }
             }
 
-            if room.closed.load(Ordering::Acquire) {
+            if room
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_unloaded()
+            {
                 break;
             }
 
@@ -746,20 +815,10 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let now = Instant::now();
-                let due = guard.dirty_for_mirror
-                    && guard.pending_updates.is_empty()
-                    && (guard
-                        .mirror_last_dirty_at
-                        .map(|t| now.saturating_duration_since(t) >= mirror_debounce)
-                        .unwrap_or(false)
-                        || guard
-                            .mirror_first_dirty_at
-                            .map(|t| now.saturating_duration_since(t) >= mirror_max_wait)
-                            .unwrap_or(false));
-                if due {
-                    guard.dirty_for_mirror = false;
-                    guard.mirror_first_dirty_at = None;
-                    guard.mirror_last_dirty_at = None;
+                if guard.pending_updates.is_empty()
+                    && guard.mirror.is_due(now, mirror_debounce, mirror_max_wait)
+                {
+                    guard.mirror = MirrorState::Clean;
                     Some((guard.generation.clone(), guard.last_persisted_seq))
                 } else {
                     None
@@ -777,11 +836,7 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                     .inner
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.peers.is_empty()
-                    && guard
-                        .idle_since
-                        .map(|t| t.elapsed() >= idle_unload)
-                        .unwrap_or(false)
+                matches!(guard.lifecycle, RoomLifecycle::Idle { since } if since.elapsed() >= idle_unload)
             };
 
             if should_unload {
@@ -803,11 +858,13 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                         .inner
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if r.peers.is_empty() && r.pending_updates.is_empty() {
-                        r.unloaded = true;
+                    if matches!(r.lifecycle, RoomLifecycle::Idle { .. })
+                        && r.peers.is_empty()
+                        && r.pending_updates.is_empty()
+                    {
+                        r.lifecycle = RoomLifecycle::Unloaded;
                         rooms_guard.remove(&room.doc_name);
-                        if r.dirty_for_mirror && inner.config.mirror_webhook_url.is_some() {
-                            r.dirty_for_mirror = false;
+                        if inner.config.mirror_webhook_url.is_some() && r.mirror.take_dirty() {
                             Some((r.generation.clone(), r.last_persisted_seq))
                         } else {
                             None
@@ -840,7 +897,7 @@ impl ChannelSession for YjsSession {
         self.active.load(Ordering::Acquire)
     }
 
-    fn on_binary(&self, kind: u8, payload: Bytes) -> Result<(), ChannelError> {
+    fn on_binary(&self, kind: u8, payload: Bytes, raw: Bytes) -> Result<(), ChannelError> {
         if !self.active.load(Ordering::Acquire) {
             return Err(ChannelError::Forbidden("channel revoked".into()));
         }
@@ -856,17 +913,19 @@ impl ChannelSession for YjsSession {
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let txn = guard.doc.transact();
-                    (guard.channel_id, txn.encode_diff_v1(&client_sv))
+                    (guard.channel_id, txn.encode_state_as_update_v1(&client_sv))
                 };
                 let reply = encode_channel_frame(channel_id, channel_frame_kind::YJS_SYNC_STEP2, &diff);
-                self.peer_sink.try_send_binary(reply);
+                if !self.peer_sink.try_send_binary(reply) {
+                    self.peer_sink.disconnect();
+                }
                 Ok(())
             }
             channel_frame_kind::YJS_SYNC_STEP2 | channel_frame_kind::YJS_UPDATE => {
                 let update = Update::decode_v1(&payload).map_err(|e| {
                     ChannelError::InvalidFrame(format!("invalid Yjs update: {e}"))
                 })?;
-                let should_notify = {
+                let (should_notify, slow_peers) = {
                     let mut guard = self
                         .room
                         .inner
@@ -878,22 +937,35 @@ impl ChannelSession for YjsSession {
                             ChannelError::InvalidFrame(format!("failed to apply Yjs update: {e}"))
                         })?;
                     }
-                    let broadcast = encode_channel_frame(
-                        guard.channel_id,
-                        channel_frame_kind::YJS_UPDATE,
-                        &payload,
-                    );
+                    // For `YJS_UPDATE`, reuse the incoming `raw` frame directly (zero alloc, zero
+                    // memcpy). Only `YJS_SYNC_STEP2` re-tags the 5-byte header as `YJS_UPDATE`.
+                    let broadcast = if kind == channel_frame_kind::YJS_UPDATE {
+                        raw
+                    } else {
+                        encode_channel_frame(
+                            guard.channel_id,
+                            channel_frame_kind::YJS_UPDATE,
+                            &payload,
+                        )
+                    };
+                    let mut slow_peers: Vec<Arc<dyn PeerSink>> = Vec::new();
                     for peer in &guard.peers {
-                        if peer.connection_id != self.connection_id {
-                            peer.sink.try_send_binary(broadcast.clone());
+                        if peer.connection_id != self.connection_id
+                            && !peer.sink.try_send_binary(broadcast.clone())
+                        {
+                            slow_peers.push(Arc::clone(&peer.sink));
                         }
                     }
-                    guard.pending_updates.push(payload.to_vec());
                     guard.pending_bytes += payload.len();
-                    mark_dirty_for_mirror(&mut guard);
-                    guard.pending_updates.len() == 1
-                        || guard.pending_bytes >= self.module.config.flush_batch_bytes
+                    guard.pending_updates.push(payload);
+                    guard.mirror.mark_dirty(Instant::now());
+                    let notify = guard.pending_updates.len() == 1
+                        || guard.pending_bytes >= self.module.config.flush_batch_bytes;
+                    (notify, slow_peers)
                 };
+                for sink in slow_peers {
+                    sink.disconnect();
+                }
                 self.module
                     .counters
                     .updates_applied_total
@@ -909,10 +981,9 @@ impl ChannelSession for YjsSession {
                     .inner
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let broadcast = encode_channel_frame(guard.channel_id, kind, &payload);
                 for peer in &guard.peers {
                     if peer.connection_id != self.connection_id {
-                        peer.sink.try_send_binary(broadcast.clone());
+                        peer.sink.try_send_binary(raw.clone());
                     }
                 }
                 Ok(())
@@ -934,12 +1005,7 @@ impl ChannelSession for YjsSession {
             guard
                 .peers
                 .retain(|p| p.connection_id != self.connection_id);
-            if guard.peers.is_empty() && guard.idle_since.is_none() {
-                guard.idle_since = Some(Instant::now());
-                true
-            } else {
-                false
-            }
+            guard.transition_idle_if_empty()
         };
         if became_idle {
             self.room.flush_notify.notify_one();
@@ -1087,7 +1153,6 @@ impl ChannelModule for YjsModule {
 
     fn join(&self, ctx: JoinContext) -> BoxFuture<'_, Result<JoinAccepted, ChannelError>> {
         Box::pin(async move {
-            let room = self.load_or_get_room(&ctx.channel, ctx.channel_id).await?;
             let requested_generation = ctx
                 .meta
                 .as_ref()
@@ -1096,11 +1161,17 @@ impl ChannelModule for YjsModule {
                 .map(str::to_string);
 
             let active = Arc::new(AtomicBool::new(true));
-            let (generation, server_sv) = {
+            let (room, generation, server_sv) = loop {
+                let room = self.load_or_get_room(&ctx.channel, ctx.channel_id).await?;
                 let mut guard = room
                     .inner
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_unloaded() {
+                    // Room was unloaded between lookup and write-lock acquisition; reload cleanly.
+                    drop(guard);
+                    continue;
+                }
                 if let Some(ref client_gen) = requested_generation {
                     if client_gen != &guard.generation {
                         self.inner
@@ -1115,7 +1186,7 @@ impl ChannelModule for YjsModule {
                     }
                 }
                 guard.channel_id = ctx.channel_id;
-                guard.idle_since = None;
+                guard.lifecycle = RoomLifecycle::Active;
                 guard.peers.retain(|p| p.connection_id != ctx.connection_id);
                 guard.peers.push(RoomPeer {
                     client_id: ctx.client_id.clone(),
@@ -1124,7 +1195,9 @@ impl ChannelModule for YjsModule {
                     active: Arc::clone(&active),
                 });
                 let sv = guard.doc.transact().state_vector().encode_v1();
-                (guard.generation.clone(), sv)
+                let gen = guard.generation.clone();
+                drop(guard);
+                break (room, gen, sv);
             };
 
             let session: Arc<dyn ChannelSession> = Arc::new(YjsSession {
@@ -1174,12 +1247,7 @@ impl ChannelModule for YjsModule {
                 }
             }
             guard.peers = remaining;
-            if guard.peers.is_empty() && guard.idle_since.is_none() {
-                guard.idle_since = Some(Instant::now());
-                true
-            } else {
-                false
-            }
+            guard.transition_idle_if_empty()
         };
         if became_idle {
             room.flush_notify.notify_one();
@@ -1200,15 +1268,21 @@ impl ChannelModule for YjsModule {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let rooms: Vec<Arc<YjsRoom>> = {
-                let guard = self
+                let mut guard = self
                     .inner
                     .rooms
-                    .read()
+                    .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.values().cloned().collect()
+                guard.drain().map(|(_, room)| room).collect()
             };
             for room in rooms {
-                room.closed.store(true, Ordering::Release);
+                {
+                    let mut guard = room
+                        .inner
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.lifecycle = RoomLifecycle::Unloaded;
+                }
                 room.flush_notify.notify_one();
                 if let Err(err) = flush_and_maybe_compact(&self.inner, &room, true).await {
                     tracing::warn!(
@@ -1222,8 +1296,7 @@ impl ChannelModule for YjsModule {
                         .inner
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.dirty_for_mirror && self.inner.config.mirror_webhook_url.is_some() {
-                        guard.dirty_for_mirror = false;
+                    if self.inner.config.mirror_webhook_url.is_some() && guard.mirror.take_dirty() {
                         Some((guard.generation.clone(), guard.last_persisted_seq))
                     } else {
                         None
@@ -1250,10 +1323,15 @@ mod tests {
     struct MockSink {
         binaries: Mutex<Vec<Bytes>>,
         frames: Mutex<Vec<ServerFrame>>,
+        reject_binaries: AtomicBool,
+        disconnected: AtomicBool,
     }
 
     impl PeerSink for MockSink {
         fn try_send_binary(&self, frame: Bytes) -> bool {
+            if self.reject_binaries.load(Ordering::Relaxed) {
+                return false;
+            }
             self.binaries.lock().unwrap().push(frame);
             true
         }
@@ -1261,6 +1339,10 @@ mod tests {
         fn try_send_frame(&self, frame: ServerFrame) -> bool {
             self.frames.lock().unwrap().push(frame);
             true
+        }
+
+        fn disconnect(&self) {
+            self.disconnected.store(true, Ordering::Release);
         }
     }
 
@@ -1394,5 +1476,59 @@ mod tests {
             .join("doc:d1".into(), Some(serde_json::json!({ "generation": gen })))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn yjs_slow_consumer_evicted_on_update_but_not_on_awareness() {
+        let store = Arc::new(InMemoryYjsStore::new());
+        let yjs = Arc::new(YjsModule::new(
+            YjsConfig {
+                prefixes: vec!["doc".into()],
+                ..Default::default()
+            },
+            store,
+        ));
+        let mut hub = ChannelHub::new(ChannelHubConfig::default());
+        hub.register_module(yjs).unwrap();
+        let hub = Arc::new(hub);
+
+        let sink_a = Arc::new(MockSink::default());
+        let sink_slow = Arc::new(MockSink::default());
+        let mut conn_a = hub.new_connection("c-a".into(), 1, "u1".into(), sink_a);
+        let mut conn_slow = hub.new_connection("c-slow".into(), 2, "u2".into(), sink_slow.clone());
+
+        conn_a.join("doc:slow".into(), None).await.unwrap();
+        conn_slow.join("doc:slow".into(), None).await.unwrap();
+        let ch_id = hub.lookup_channel_id("doc:slow").unwrap();
+
+        // Simulate a full outbound buffer on `sink_slow`.
+        sink_slow.reject_binaries.store(true, Ordering::Relaxed);
+
+        // Awareness is best-effort: overflow drops without disconnecting the peer.
+        conn_a
+            .handle_binary(encode_channel_frame(
+                ch_id,
+                channel_frame_kind::YJS_AWARENESS,
+                b"cursor",
+            ))
+            .unwrap();
+        assert!(!sink_slow.disconnected.load(Ordering::Acquire));
+
+        // Reliable YJS_UPDATE: overflow disconnects the slow peer so it reconnects & resyncs.
+        let doc = Doc::with_client_id(55);
+        let text = doc.get_or_insert_text("body");
+        let upd = {
+            let mut txn = doc.transact_mut();
+            text.insert(&mut txn, 0, "important");
+            txn.encode_update_v1()
+        };
+        conn_a
+            .handle_binary(encode_channel_frame(
+                ch_id,
+                channel_frame_kind::YJS_UPDATE,
+                &upd,
+            ))
+            .unwrap();
+        assert!(sink_slow.disconnected.load(Ordering::Acquire));
     }
 }
