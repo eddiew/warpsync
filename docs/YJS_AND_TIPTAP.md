@@ -1,12 +1,12 @@
-# Yjs and TipTap Collaboration
+# Yjs and TipTap
 
-WarpSync compiles a Rust `yrs` document engine (`warpsync-yjs`) directly into `warpsync-server`. Collaborative rich text runs over the same WebSocket, `slice_auth_sql` rules, and `/internal/revoke` endpoint as your relational SQLite tables—no separate Hocuspocus server or second auth path is needed.
+`warpsync-server` includes a `yrs`-backed Yjs engine (`warpsync-yjs`). Collaborative docs run over the same WebSocket, `slice_auth_sql` rules, and `/internal/revoke` endpoint as your synced SQLite tables.
 
-On the server, updates apply in memory (`1.0 µs` p50), fan out zero-copy to peers, and flush to Postgres as append-only binary deltas with background snapshot compaction (`49.6×` less Postgres write I/O than full-blob rewrites). On the client, `@warpsync/yjs` pairs `WarpSyncYjsProvider` with `SqliteYjsCache` so documents open instantaneously from local SQLite and stay editable offline.
+Updates apply in memory on the server, fan out to peers, and flush to Postgres as append-only binary deltas with background compaction. On the client, `@warpsync/yjs` pairs `WarpSyncYjsProvider` with `SqliteYjsCache` for instant cached opens and offline editing.
 
-## 1. Enable Yjs on `warpsync-server`
+## 1. Server Config
 
-Both `channels` and `yjs` features are enabled by default in `warpsync-server`. Turn them on in `warpsync.json`:
+Enable `channels` and `yjs` in `warpsync.json` (both features are compiled in by default):
 
 ```json
 {
@@ -36,26 +36,19 @@ Both `channels` and `yjs` features are enabled by default in `warpsync-server`. 
 }
 ```
 
-Key settings:
+- **`channels.auth_aliases`:** Maps channel prefixes to `slice_auth_sql` rules. With `"doc": "item"`, joining `doc:<id>` checks the `item` rule, and revoking `item:<id>` revokes `doc:<id>` too.
+- **Storage:** `auto_migrate` creates `warpsync.yjs_documents` (snapshot + UUID `generation`) and `warpsync.yjs_updates` (append-only deltas).
+- **Flush & compaction:** Updates batch for `flush_interval_ms` (`300 ms`) or `flush_batch_bytes` (`64 KiB`), and compact after `compact_after_updates` (`64`), `compact_after_bytes` (`256 KiB`), or `idle_unload_secs` (`30 s`) after the last peer leaves.
+- **Env overrides:** `WARPSYNC_CHANNELS_ENABLED`, `WARPSYNC_YJS_ENABLED`, `WARPSYNC_YJS_SEED_URL`, `WARPSYNC_YJS_MIRROR_URL`, `WARPSYNC_YJS_WEBHOOK_SECRET`, `WARPSYNC_CHANNELS_INBOUND_URL`.
 
-- **`channels.auth_aliases`:** Maps channel prefixes to existing `slice_auth_sql` prefixes. With `"doc": "item"`, joining `doc:<id>` runs the `item` auth rule against `<id>`. Calling `POST /internal/revoke` with `{"slice": "item:<id>"}` revokes both the relational slice and the live `doc:<id>` Yjs room.
-- **`yjs.prefixes`:** Channel prefixes handled by `YjsModule` (must not overlap `channels.ephemeral_prefixes`).
-- **Postgres tables:** When `auto_migrate: true` and `yjs.auto_migrate: true`, WarpSync creates two internal tables automatically: `warpsync.yjs_documents` (compacted snapshot + UUID `generation`) and `warpsync.yjs_updates` (append-only delta tail).
-- **Flush and compaction:** Updates coalesce for `flush_interval_ms` (default `300 ms`) or `flush_batch_bytes` (`64 KiB`), merge via `merge_updates_v1`, and append in a single Postgres CTE. Compaction runs in the background after `compact_after_updates` (`64`), `compact_after_bytes` (`256 KiB`), or when a room stays empty for `idle_unload_secs` (`30 s`).
-- **Environment overrides:** `WARPSYNC_CHANNELS_ENABLED`, `WARPSYNC_YJS_ENABLED`, `WARPSYNC_YJS_SEED_URL`, `WARPSYNC_YJS_MIRROR_URL`, `WARPSYNC_YJS_WEBHOOK_SECRET`, and `WARPSYNC_CHANNELS_INBOUND_URL`.
-
-## 2. Install `@warpsync/yjs` on the Client
+## 2. Client Setup (`@warpsync/yjs` + TipTap)
 
 ```bash
 npm install yjs y-protocols \
   https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-yjs-v0.3.2.tgz
 ```
 
-`@warpsync/yjs` works with any client implementing `joinChannel` (such as `@warpsync/node` or a mobile bridge wrapping `WarpSyncMobileClient`).
-
-## 3. Wire TipTap, Awareness, and `SqliteYjsCache`
-
-`SqliteYjsCache` stores cached Yjs snapshots and server `generation` IDs inside your existing WarpSync SQLite database (`_warpsync_yjs_cache` by default, with `256 MiB` LRU eviction). It uses `client.executeLocal` and `client.query`, so there is no IndexedDB and it works the same on desktop and mobile.
+`SqliteYjsCache` stores snapshots and generations in your existing WarpSync SQLite file (`_warpsync_yjs_cache`, `256 MiB` LRU by default) via `executeLocal`—no IndexedDB.
 
 ```ts
 import * as Y from 'yjs';
@@ -71,13 +64,9 @@ import CollaborationCursor from '@tiptap/extension-collaboration-cursor';
 import { SqliteYjsCache, WarpSyncYjsProvider } from '@warpsync/yjs';
 import type { WarpSyncClient } from '@warpsync/node';
 
-// Create one shared cache instance per WarpSyncClient.
-const yjsCache = new SqliteYjsCache(client, {
-  tableName: '_warpsync_yjs_cache', // default
-  maxBytes: 256 * 1024 * 1024,      // default: 256 MiB LRU
-});
+const yjsCache = new SqliteYjsCache(client);
 
-export function openCollaborativeDoc(
+export function openDoc(
   client: WarpSyncClient,
   docId: string,
   user: { name: string; color: string },
@@ -96,115 +85,79 @@ export function openCollaborativeDoc(
     encodeAwarenessUpdate,
     applyAwarenessUpdate,
     cache: yjsCache,
-    cacheWriteDelayMs: 1000, // default debounce for local SQLite cache writes
   });
 
   const editor = new Editor({
     extensions: [
       StarterKit.configure({ history: false }),
       Collaboration.configure({ document: ydoc }),
-      CollaborationCursor.configure({
-        provider,
-        user,
-      }),
+      CollaborationCursor.configure({ provider, user }),
     ],
   });
 
   function cleanup() {
-    // Flushes the latest snapshot to SqliteYjsCache and leaves the channel.
-    provider.destroy();
+    provider.destroy(); // flushes final snapshot to SqliteYjsCache and leaves channel
     editor.destroy();
     awareness.destroy();
     ydoc.destroy();
   }
 
-  provider.on('cached', ({ generation }) => {
-    // Local SQLite snapshot is already applied to ydoc (origin === CACHE_ORIGIN).
-    // The editor can render immediately without waiting for the WebSocket.
-    console.log('Loaded from SQLite cache', generation);
-  });
-
-  provider.on('synced', () => {
-    // Server SyncStep2 has been applied; local and remote state are converged.
-    console.log('Synced with server');
-  });
-
-  provider.on('status', ({ status }) => {
-    // 'connected' | 'disconnected'
-    console.log('Channel status:', status);
-  });
+  provider.on('cached', () => console.log('Ready from local SQLite'));
+  provider.on('synced', () => console.log('Synced with server'));
+  provider.on('status', ({ status }) => console.log('Status:', status));
+  provider.on('stateless', ({ payload }) => console.log('Notice:', payload));
 
   provider.on('staleGeneration', () => {
-    // Server deleted or recreated the document with a new UUID generation.
-    // The provider already removed the stale cache row. Destroy this Y.Doc
-    // and reopen with a fresh Y.Doc so divergent histories never merge.
+    // Document was deleted and recreated on the server; reopen with a fresh Y.Doc.
     cleanup();
     onRecreate();
   });
 
   provider.on('revoked', () => {
-    // Access was revoked via /internal/revoke. Cache entry is already cleared.
     cleanup();
     onRevoked();
   });
 
-  provider.on('stateless', ({ payload }) => {
-    // Ephemeral server-to-peer or peer-to-peer message on this document channel.
-    console.log('Stateless notice:', payload);
-  });
-
-  return {
-    editor,
-    provider,
-    destroy: cleanup,
-  };
+  return { editor, provider, destroy: cleanup };
 }
 ```
 
-Note on `StarterKit`: set `history: false` because `@tiptap/extension-collaboration` provides Yjs-aware undo/redo.
+Set `history: false` on `StarterKit` so `@tiptap/extension-collaboration` handles undo/redo.
 
-## 4. Instant Opens and Offline Editing
+## 3. Offline Editing
 
-Here is what happens when a user opens and edits a document across offline and online transitions:
+1. **Open:** `WarpSyncYjsProvider` loads `doc:<id>` from `SqliteYjsCache`, applies it with `CACHE_ORIGIN`, and emits `'cached'` before the socket connects.
+2. **Edit offline:** Local edits update `ydoc` and write to `SqliteYjsCache` on a `1000 ms` debounce (`cacheWriteDelayMs`) and on `destroy()`.
+3. **Reconnect:** The client joins with its cached `generation`. If it matches, `SyncStep1`/`SyncStep2` exchange only missing diffs and emit `'synced'`. If the server document was recreated, the server rejects with `stale_generation`, the cache entry is cleared, and `'staleGeneration'` fires.
 
-1. **Instant open:** `WarpSyncYjsProvider` reads `doc:<id>` from `SqliteYjsCache` first and applies it to `ydoc` with `CACHE_ORIGIN`, emitting `'cached'`. The editor renders immediately even with no network.
-2. **Offline edits:** Typing updates `ydoc` locally. `provider` schedules a debounced snapshot write into `SqliteYjsCache` (`cacheWriteDelayMs`, default `1000 ms`) and flushes synchronously on `provider.destroy()`. Outbound binary sends while disconnected are safely skipped.
-3. **Reconnect and merge:** When the WebSocket connects, the provider sends `ChannelJoin` with `{ generation }` (if cached).
-   - If the server's generation matches, the server sends `ChannelJoined` plus its state vector (`YJS_SYNC_STEP1`). The client replies with only its missing offline edits (`YJS_SYNC_STEP2`), sends its own `YJS_SYNC_STEP1`, applies the server's diff, emits `'synced'`, and refreshes `SqliteYjsCache`.
-   - If the server document was deleted and recreated, the server rejects the join with `stale_generation`. The provider clears the stale cache row and emits `'staleGeneration'` so your app reopens with a clean `Y.Doc`.
+Clear cached docs on sign-out with `yjsCache.remove('doc:123')` or `yjsCache.clearPrefix('doc:')`.
 
-To clear cached snapshots on sign-out or workspace eviction, call `await yjsCache.remove('doc:123')` or `await yjsCache.clearPrefix('doc:')`.
+## 4. Server HTTP API and Webhooks
 
-## 5. Server-Side Document APIs and Webhooks
-
-`warpsync-yjs` mounts four internal HTTP routes under `/internal` (all require `Authorization: Bearer <WARPSYNC_INTERNAL_SECRET>` when `WARPSYNC_INTERNAL_SECRET` is set):
+Protected by `Authorization: Bearer <WARPSYNC_INTERNAL_SECRET>`:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /internal/yjs/docs/{name}/state` | Returns the full Yjs v1 state (`application/octet-stream`) and `x-warpsync-generation` header. Reads directly from live RAM if the room is loaded, otherwise from Postgres (`404` if absent). |
-| `POST /internal/yjs/docs/{name}/update?skip_mirror=true` | Applies raw Yjs v1 update bytes from your backend (for example an AI agent or API command), broadcasts live to connected peers, and persists the delta. Returns `{ "ok": true, "generation": "..." }`. |
-| `POST /internal/yjs/docs/{name}/stateless` | Broadcasts a raw stateless payload to every peer currently open on `{name}`. Returns `{ "ok": true, "delivered": N }`. |
-| `DELETE /internal/yjs/docs/{name}` | Revokes all active peers, unloads the room, and deletes the snapshot and delta tail from Postgres. |
+| `GET /internal/yjs/docs/{name}/state` | Full Yjs v1 state (`application/octet-stream`) + `x-warpsync-generation` header (reads from live RAM if loaded, else Postgres). |
+| `POST /internal/yjs/docs/{name}/update?skip_mirror=true` | Apply raw Yjs v1 update bytes from your backend, broadcast to peers, and persist. |
+| `POST /internal/yjs/docs/{name}/stateless` | Broadcast a raw stateless message to peers open on `{name}`. |
+| `DELETE /internal/yjs/docs/{name}` | Revoke peers, unload room, and delete from Postgres. |
 
-### Optional Seed and Mirror Webhooks
+Optional webhooks (sent with `Authorization: Bearer <yjs.webhook_secret>`):
 
-If your application keeps a relational copy of document Markdown or titles (for search, previews, or API reads):
+- **`yjs.seed_webhook_url`:** Called on cold miss (`POST { "document_name" }`). Return raw Yjs v1 bytes (`200`) or `204`/`404` for an empty doc.
+- **`yjs.mirror_webhook_url`:** Debounced (`mirror_debounce_ms: 5000`, `mirror_max_wait_ms: 15000`) with `POST { "document_name", "generation", "seq" }` so your backend can mirror text/titles to Postgres without blocking typing.
 
-- **`yjs.seed_webhook_url`:** Called on a cold miss when a document does not exist in `warpsync.yjs_documents` yet (`POST { "document_name": "doc:123" }`). Return raw Yjs v1 state bytes (`200`), or `204`/`404` to start empty.
-- **`yjs.mirror_webhook_url`:** Called on a quiet-period debounce (`mirror_debounce_ms`, default `5000 ms`, capped by `mirror_max_wait_ms`, default `15000 ms`) with `POST { "document_name", "generation", "seq" }`. Your backend fetches `GET /internal/yjs/docs/{name}/state` and updates its relational mirror without blocking live typing.
-- **`yjs.webhook_secret`:** Sent as `Authorization: Bearer <secret>` to both webhooks.
+## 5. Ephemeral Channels
 
-## 6. Ephemeral Binary Channels
-
-If you also need lightweight presence, typing indicators, or live streaming events without Yjs persistence, list prefixes under `channels.ephemeral_prefixes` and join them directly with `client.joinChannel`:
+For presence or live events without persistence, add prefixes to `channels.ephemeral_prefixes`:
 
 ```ts
 import { CHANNEL_KIND } from '@warpsync/yjs';
 
 const handle = client.joinChannel('presence:ws1', (event) => {
   if (event.type === 'binary') {
-    const msg = JSON.parse(event.payload.toString('utf8'));
-    console.log('Presence update:', msg);
+    console.log(JSON.parse(event.payload.toString('utf8')));
   }
 });
 
@@ -214,4 +167,4 @@ handle.sendBinary(
 );
 ```
 
-Set `channels.inbound_webhook_url` to forward client-sent ephemeral frames to your backend, and monitor live channel counts at `GET /metrics/channels`.
+Set `channels.inbound_webhook_url` to forward client frames to your backend. Channel stats live at `GET /metrics/channels`.

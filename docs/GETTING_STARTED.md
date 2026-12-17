@@ -1,29 +1,26 @@
 # Getting Started
 
-This guide walks through a full WarpSync setup: Postgres tables, `warpsync-server`, server-side write attribution with `@warpsync/server-sdk`, and a Node.js or Electron client with `@warpsync/node`.
+This guide sets up `warpsync-server` on Postgres, connects a Node.js or Electron client (`@warpsync/node`), and reconciles optimistic writes from your API server (`@warpsync/server-sdk`).
 
-## Install Packages
+## Install
 
-Download the server binary (or build with Docker/Cargo) and install the JS tarballs from the [GitHub Releases](https://github.com/eddiew/warpsync/releases) page:
+Install the JS tarballs from [GitHub Releases](https://github.com/eddiew/warpsync/releases):
 
 ```bash
-# Client (Node.js / Electron, bundles prebuilt .node binaries for macOS, Linux, Windows)
 npm install https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-node-v0.3.2.tgz
-
-# API server helper (zero dependencies; works with pg, postgres.js, and Drizzle)
 npm install https://github.com/eddiew/warpsync/releases/download/v0.3.2/warpsync-server-sdk-v0.3.2.tgz
 ```
 
-Or build from a local checkout:
+Download the `warpsync-server` binary from Releases, run the `Dockerfile`, or build locally:
 
 ```bash
 cargo build --release -p warpsync-server --bin warpsync-server
 cargo build --release -p warpsync-napi
 ```
 
-## 1. Create Your Postgres Tables
+## 1. Postgres Tables
 
-WarpSync syncs your existing Postgres tables. No logical replication slot or special column types are required.
+WarpSync uses your existing tables. No replication slots are required.
 
 ```sql
 CREATE TABLE workspace_members (
@@ -42,7 +39,7 @@ CREATE TABLE tasks (
 );
 ```
 
-## 2. Configure and Run `warpsync-server`
+## 2. Run `warpsync-server`
 
 Create `warpsync.json`:
 
@@ -82,35 +79,26 @@ WARPSYNC_INTERNAL_SECRET="replace-with-internal-secret" \
 ./target/release/warpsync-server --config warpsync.json
 ```
 
-On startup:
-
-- `auto_migrate: true` creates `sync_outbox`, `sync_outbox_meta`, `sync_settled_requests`, and `sync_trigger_meta`.
-- `auto_manage_triggers: true` installs hash-tracked statement-level triggers on `tasks`. Any `INSERT`, `UPDATE`, or `DELETE` records ops in `sync_outbox` inside the same Postgres transaction and wakes `warpsync-server` via `NOTIFY warpsync_wakeup`.
-- `verify_triggers: true` checks the installed trigger hash against your config and fails closed on mismatch.
-
-Verify health:
+On startup, `warpsync-server` creates its outbox tables (`sync_outbox`, `sync_outbox_meta`, `sync_settled_requests`, `sync_trigger_meta`) and installs statement-level capture triggers on `tasks`. Check readiness:
 
 ```bash
 curl http://127.0.0.1:4040/readyz
 # {"status":"ready"}
 ```
 
-## 3. Mint Tokens and Attribute Writes on Your API Server
+## 3. Auth Tokens and API Writes (`@warpsync/server-sdk`)
 
-Clients do not write directly through WarpSync. Your application API validates commands, commits them to Postgres, and tags the transaction with `requestId` using `@warpsync/server-sdk`.
+Your API server validates writes, commits them to Postgres, and tags the transaction with `requestId` so clients can clear optimistic overlays.
 
 ```ts
 import { signIdentityJwt, withRequestId } from '@warpsync/server-sdk';
 
-// 1. Issue a short-lived identity-only JWT ({ sub, exp }; default TTL is 900s).
-// warpsync-server runs slice_auth_sql on Subscribe to check workspace access.
+// Identity-only JWT ({ sub, exp }; default TTL is 900s).
 export function createSyncToken(userId: string): string {
   return signIdentityJwt(process.env.WARPSYNC_JWT_SECRET!, userId, 900);
 }
 
-// 2. Wrap your Postgres mutation in withRequestId so the capture trigger tags
-//    the outbox row and sync_settled_requests with the client's requestId.
-//    Works with pg, postgres.js (sql.begin), and Drizzle (db.transaction).
+// Wrap Postgres mutations in withRequestId (works with pg, postgres.js, and Drizzle).
 export async function createTask(
   pool: import('pg').Pool,
   cmd: { requestId: string; id: string; workspaceId: string; title: string },
@@ -134,13 +122,13 @@ export async function createTask(
 }
 ```
 
-`withRequestId` calls `SELECT set_config('warpsync.request_id', $1, true)` (`SET LOCAL`), so Postgres resets it automatically on `COMMIT` or `ROLLBACK`. It is safe with PgBouncer and PlanetScale transaction pooling.
+`withRequestId` uses `SET LOCAL` (`set_config(..., true)`), so it resets on commit or rollback and works with PgBouncer and PlanetScale transaction pooling.
 
-For bulk migrations or backfills that should not fill `sync_outbox`, call `suppressOutbox(tx)` inside the transaction. If you disable `notify_on_write` on a high-write cluster, call `notifyWakeup(serverUrl, internalSecret)` after commit.
+Use `suppressOutbox(tx)` to mute triggers during bulk backfills, and `notifyWakeup(serverUrl, internalSecret)` if you set `notify_on_write: false`.
 
-## 4. Connect and Query from `@warpsync/node`
+## 4. Connect and Query (`@warpsync/node`)
 
-Declare your local SQLite schema. Every synced table automatically gets `id TEXT PRIMARY KEY NOT NULL`; list the remaining columns and secondary indexes.
+Every synced table gets `id TEXT PRIMARY KEY NOT NULL` automatically. Declare the rest of the columns and indexes:
 
 ```ts
 import { WarpSyncClient, type SchemaDef } from '@warpsync/node';
@@ -174,50 +162,37 @@ const client = await WarpSyncClient.connect({
 
 await client.waitSynced();
 
-// Synchronous, zero-thread-hop read against the local WAL file:
 const openTasks = client.querySync<{ id: string; title: string }>(
   'SELECT id, title FROM tasks WHERE workspace_id = ? AND done = 0 ORDER BY priority DESC',
   ['ws1'],
 );
 ```
 
-Supported `col_type` values are `'Text'`, `'Integer'`, `'Real'`, `'Boolean'`, `'Json'`, and `'Blob'`. Add `source_name` (or `sourceName`) on a `ColumnDef` if your local SQLite column name differs from the Postgres column name (for example `snake_case` → `camelCase`).
-
-Query methods on `WarpSyncClient`:
-
-- `querySync(sql, params?)` — synchronous read on the direct WAL reader (requires a file-backed `dbPath`).
-- `query(sql, params?)` — uses the direct WAL reader when available; falls back to the async SQLite actor for `:memory:` databases.
-- `queryAsync(sql, params?)` — runs on the background WAL read pool so large queries do not block the JS event loop.
-- `queryRaw(sql, params?)` — returns `{ columnNames, rows }` with raw SQLite scalars.
+- `col_type`: `'Text'`, `'Integer'`, `'Real'`, `'Boolean'`, `'Json'`, or `'Blob'`. Set `source_name` (or `sourceName`) to alias a Postgres column name locally.
+- Reads: `querySync` (direct WAL reader, file-backed DBs), `query` (WAL reader or actor fallback), `queryAsync` (background read pool), `queryRaw` (`{ columnNames, rows }`).
 
 ## 5. Reactive Queries and Status
-
-Subscribe to a SQL query to receive the initial result immediately and new results whenever a watched table changes:
 
 ```ts
 const stopQuery = await client.subscribeQuery<{ id: string; title: string; done: number }>(
   'SELECT id, title, done FROM tasks WHERE workspace_id = ? ORDER BY id',
   ['ws1'],
-  (rows) => {
-    renderBoard(rows);
-  },
+  (rows) => renderBoard(rows),
   ['tasks'],
 );
 
-// Or listen for batched dirty-table notifications across snapshots, deltas, and local writes:
-const stopTables = await client.subscribeTables(['tasks'], (changedTables) => {
-  console.log('Dirty tables:', changedTables);
+const stopTables = await client.subscribeTables(['tasks'], (tables) => {
+  console.log('Changed:', tables);
 });
 
-// Observe connection and sync state transitions without polling:
 const stopStatus = client.subscribeStatus((status) => {
   console.log(status.state, status.synced_slices, status.pending_mutations);
 });
 ```
 
-## 6. Optimistic Mutations and Reconciliation
+## 6. Optimistic Writes
 
-Apply the local write first with a unique `requestId`, then send the same `requestId` to your API server:
+Write locally with a unique `requestId`, then send the same `requestId` to your API:
 
 ```ts
 import { randomUUID } from 'node:crypto';
@@ -226,7 +201,6 @@ import { upsert, patch, del } from '@warpsync/node';
 const requestId = randomUUID();
 const taskId = randomUUID();
 
-// 1. Overlay immediately in SQLite (<0.2 ms p50); reactive queries fire right away.
 await client.mutateOptimistic(requestId, 'workspace:ws1', [
   upsert('tasks', taskId, {
     workspace_id: 'ws1',
@@ -236,30 +210,25 @@ await client.mutateOptimistic(requestId, 'workspace:ws1', [
   }),
 ]);
 
-// 2. Submit to your API server with the same requestId.
 const res = await fetch('https://api.example.com/tasks', {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({ requestId, id: taskId, workspaceId: 'ws1', title: 'Ship WarpSync docs' }),
 });
 
-// 3. On permanent server rejection (e.g. 4xx validation or permission error),
-//    roll back only this mutation cleanly. Keep it pending if offline so a
-//    queued retry can settle it later.
+// Roll back on permanent 4xx errors. Leave pending on network errors so a retry can settle it.
 if (res.status >= 400 && res.status < 500) {
   await client.rejectMutation(requestId);
 }
 ```
 
-When the server commits inside `withRequestId(tx, requestId, ...)`, WarpSync streams the transaction carrying `request_id` back over the WebSocket. The client applies the authoritative rows, clears `_sync_pending[requestId]`, and rebases any other still-in-flight mutations in a single atomic SQLite transaction.
+When the committed transaction arrives carrying `request_id` (or a snapshot lists it in `settled_request_ids`), SQLite applies the server rows, drops the pending entry, and rebases any other in-flight mutations in one transaction.
 
-If the client was offline and later resyncs via a fresh snapshot, `SnapshotEnd` includes `settled_request_ids` from `sync_settled_requests`, clearing settled optimistic writes without losing unsent ones.
+Use `patch('tasks', id, fields)` for partial updates and `del('tasks', id)` for deletes.
 
-Use `patch('tasks', taskId, { done: true })` for partial field updates and `del('tasks', taskId)` for optimistic deletes.
+## 7. Offline Startup, Local Tables, and Transactions
 
-## 7. Offline-First Startup, Local Tables, and Transactions
-
-To open local SQLite immediately on app launch before auth or network completes, use `openLocal` and attach sync later:
+Open SQLite immediately on launch with `openLocal`, then attach sync once auth and network are ready:
 
 ```ts
 const client = await WarpSyncClient.openLocal({
@@ -269,10 +238,8 @@ const client = await WarpSyncClient.openLocal({
   readPoolSize: 4,
 });
 
-// Reads, reactive queries, and local writes work immediately while offline.
 const cached = client.querySync('SELECT id, title FROM tasks');
 
-// Attach live WebSocket sync once the user is authenticated or online:
 await client.connectSync({
   wsUrl: 'ws://127.0.0.1:4040/sync/ws',
   clientId: 'desktop-1',
@@ -280,13 +247,11 @@ await client.connectSync({
   slices: ['workspace:ws1'],
 });
 
-// Pause only the WebSocket while keeping local SQLite open:
+// Stop sync while keeping SQLite open:
 await client.disconnectSync();
 ```
 
-### Co-Located Local Tables and FTS5
-
-Store device-local caches, preferences, or FTS5 search indexes in the same SQLite database via `executeLocal`, `executeLocalBatch`, and `executeLocalMany`. A SQLite authorizer blocks direct SQL writes to synced tables and `_sync_*` metadata while allowing local tables and FTS5:
+Use `executeLocal`, `executeLocalBatch`, and `executeLocalMany` for device-local tables and FTS5 indexes in the same database. A SQLite authorizer blocks direct writes to synced tables and `_sync_*` metadata.
 
 ```ts
 await client.executeLocalBatch(`
@@ -294,18 +259,9 @@ await client.executeLocalBatch(`
   CREATE VIRTUAL TABLE IF NOT EXISTS task_search USING fts5(id, title);
 `);
 
-await client.executeLocal(
-  'INSERT OR REPLACE INTO local_drafts (id, body) VALUES (?, ?)',
-  ['draft-1', 'Offline draft'],
-);
-```
-
-For multi-statement atomic writes or snapshot-isolated multi-query reads, use interactive transactions:
-
-```ts
 const wtx = await client.beginWriteTx();
 try {
-  await wtx.executeLocal('INSERT INTO local_drafts (id, body) VALUES (?, ?)', ['d2', 'Hello']);
+  await wtx.executeLocal('INSERT INTO local_drafts (id, body) VALUES (?, ?)', ['d1', 'Draft']);
   await wtx.commit();
 } catch (err) {
   await wtx.rollback();
@@ -315,17 +271,16 @@ try {
 const rtx = await client.beginReadTx();
 try {
   const counts = await rtx.query('SELECT COUNT(*) AS n FROM tasks');
-  const drafts = await rtx.query('SELECT COUNT(*) AS n FROM local_drafts');
 } finally {
   await rtx.finish();
 }
+
+await client.shutdown();
 ```
 
-When shutting down, call `await client.shutdown()` to abort subscriptions and close SQLite cleanly.
+## Next
 
-## Next Steps
-
-- [Slices and Authorization](SLICES_AND_AUTH.md) — slice design, `slice_auth_sql`, warm unsubscribe vs eviction, and `/internal/revoke`.
-- [Yjs and TipTap](YJS_AND_TIPTAP.md) — collaborative rich text over the same WebSocket with `SqliteYjsCache`.
-- [Mobile Integration](MOBILE.md) — iOS (`WarpSyncFFI.xcframework`) and Android JNI bindings.
-- [Deploying WarpSync Server](DEPLOY.md) — Docker, Cloud Run, Fly.io, retention, and metrics.
+- [Slices and Auth](SLICES_AND_AUTH.md)
+- [Yjs and TipTap](YJS_AND_TIPTAP.md)
+- [Mobile](MOBILE.md)
+- [Deploy](DEPLOY.md)
