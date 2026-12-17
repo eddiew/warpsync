@@ -3,11 +3,15 @@ name = "warpsync-yjs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "High-performance Rust Yjs (yrs) room module for WarpSync with append-only Postgres persistence and compaction"
 
 [dependencies]
-warpsync-protocol = { path = "../warpsync-protocol" }
-warpsync-channels = { path = "../warpsync-channels" }
+warpsync-protocol.workspace = true
+warpsync-channels.workspace = true
 yrs = "0.28"
 bytes.workspace = true
 serde.workspace = true

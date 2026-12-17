@@ -3,6 +3,11 @@ name = "warpsync-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "WarpSync sync server: streams committed Postgres changes to SQLite clients over WebSockets"
 
 [features]
 default = ["channels", "yjs"]
@@ -14,11 +19,11 @@ name = "warpsync-server"
 path = "src/main.rs"
 
 [dependencies]
-warpsync-protocol = { path = "../warpsync-protocol" }
-warpsync-core = { path = "../warpsync-core" }
-warpsync-postgres = { path = "../warpsync-postgres" }
-warpsync-channels = { path = "../warpsync-channels", optional = true }
-warpsync-yjs = { path = "../warpsync-yjs", optional = true }
+warpsync-protocol.workspace = true
+warpsync-core.workspace = true
+warpsync-postgres.workspace = true
+warpsync-channels = { workspace = true, optional = true }
+warpsync-yjs = { workspace = true, optional = true }
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true

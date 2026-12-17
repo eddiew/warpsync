@@ -3,9 +3,14 @@ name = "warpsync-postgres"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Postgres change source, capture triggers and snapshot reader for WarpSync"
 
 [dependencies]
-warpsync-protocol = { path = "../warpsync-protocol" }
+warpsync-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

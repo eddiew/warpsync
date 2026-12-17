@@ -3,9 +3,14 @@ name = "warpsync-sqlite"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Typed local SQLite store for WarpSync clients, with schema auto-diff, optimistic writes and reactive queries"
 
 [dependencies]
-warpsync-protocol = { path = "../warpsync-protocol" }
+warpsync-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

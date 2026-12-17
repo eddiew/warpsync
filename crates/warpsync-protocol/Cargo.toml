@@ -3,6 +3,11 @@ name = "warpsync-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Wire protocol types and frame encoding shared by the WarpSync server and clients"
 
 [dependencies]
 bytes.workspace = true
