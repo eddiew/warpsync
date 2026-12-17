@@ -4,6 +4,16 @@ A local-first Postgres-to-SQLite sync engine written in Rust, with machine-check
 
 WarpSync replicates committed Postgres rows into local typed SQLite tables over WebSockets. Clients query SQLite directly, subscribe to reactive queries or dirty-table events, and apply optimistic mutations that reconcile atomically when the server commits.
 
+## Why WarpSync?
+
+PowerSync, ElectricSQL, Zero, Replicache, and Convex all solve pieces of local-first sync, each with a trade-off that hurt in production. We built WarpSync for [Matter](https://matter.work), where desktop and mobile apps need fast local SQLite queries, offline edits, and live collaborative documents against one existing Postgres database.
+
+- **No logical replication slots or extra sync database.** PowerSync, ElectricSQL, and Zero tail Postgres logical replication slots (and PowerSync adds a second bucket-storage database). Slots break on failover, pin WAL when a consumer lags, and fight managed Postgres setups like PlanetScale. WarpSync captures changes inside your normal Postgres transactions via hash-tracked statement-level triggers, a `sync_outbox` table, and `LISTEN/NOTIFY`. You deploy one stateless Rust binary on the Postgres you already run.
+- **Real typed SQLite tables, not JSON blobs.** Synced rows live in standard SQLite tables with typed columns, secondary indexes, and co-located local tables or FTS5 indexes in the same database file. On 5,000 rows, WarpSync uses **2.7× less disk** (`1,980 KiB` vs `5,388 KiB`), runs indexed board queries **2.4× faster** (`65.2 µs` vs `156.4 µs`), and runs `GROUP BY` aggregations **4.1× faster** (`904.8 µs` vs `3,709.6 µs`) than PowerSync.
+- **Formally verified protocol and deterministic simulation.** Rather than leaving sync correctness to ad-hoc glue (as in bring-your-own-backend tools like Replicache), WarpSync's core protocol is proved in [Lean 4](lean/WarpSync/Theorems.lean) (17 core theorems, 0 `sorry`)—covering `pg_snapshot_xmin` commit gating, snapshot + delta convergence, atomic `request_id` reconciliation, and slice revocation—and fuzzed in a seeded deterministic simulator (`warpsync-sim`).
+- **One WebSocket for SQL rows, Yjs rich text, and ephemeral channels.** Instead of running a separate Hocuspocus server with its own auth and revocation plumbing, `warpsync-server` multiplexes `@warpsync/yjs` collaborative rich text (TipTap/Yjs with `SqliteYjsCache` for instant offline opens) and zero-copy ephemeral binary channels over the same authenticated WebSocket, `slice_auth_sql` rules, and `/internal/revoke` endpoint.
+- **One MIT-licensed Rust core across desktop and mobile.** Unlike hosted proprietary backends like Convex, WarpSync is MIT-licensed and self-hosted on standard Postgres. The same Rust client ships as Node/Electron N-API (`@warpsync/node`), iOS (`WarpSyncFFI.xcframework`), and Android JNI (`WarpSyncAndroidJniLibs.zip`).
+
 ## Core Guarantees
 
 The protocol is formally specified and verified in [Lean 4](lean/WarpSync/Theorems.lean) with 17 core protocol theorems (28 declarations total) and zero `sorry` placeholders:
@@ -106,13 +116,13 @@ await client.mutateOptimistic('req-1', 'workspace:ws1', [
 ]);
 ```
 
-### 3. Connect from Swift / iOS (`WarpSyncFFI.xcframework`)
+### 3. Connect from iOS and Android (`WarpSyncFFI.xcframework` / Android JNI)
 
-Release builds publish `WarpSyncFFI.xcframework.zip` (`aarch64-apple-ios` and `aarch64-apple-ios-sim`) alongside `warpsync_uniffi.swift`. See [bindings/swift/smoke_test.swift](bindings/swift/smoke_test.swift) for a complete Swift example.
+Release builds publish `WarpSyncFFI.xcframework.zip` (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) with `warpsync_uniffi.swift`, and `WarpSyncAndroidJniLibs.zip` (`arm64-v8a`, `armeabi-v7a`, `x86_64`) with `warpsync_uniffi.kt`. See [docs/MOBILE.md](docs/MOBILE.md) and [bindings/swift/smoke_test.swift](bindings/swift/smoke_test.swift).
 
 ### 4. Attribute Writes from Your API Server (`@warpsync/server-sdk`)
 
-Use the zero-dependency Node/TypeScript SDK in [packages/warpsync-server-sdk](packages/warpsync-server-sdk) to mint HS256/RS256 tokens, tag Postgres transactions with `SET LOCAL warpsync.request_id` (`withRequestId`), and call `/internal/wakeup` or `/internal/revoke`.
+Use the zero-dependency Node/TypeScript SDK in [packages/warpsync-server-sdk](packages/warpsync-server-sdk) to mint HS256 identity or capability tokens, tag Postgres transactions with `SET LOCAL warpsync.request_id` (`withRequestId`), and call `/internal/wakeup` or `/internal/revoke`.
 
 ## Development & Verification
 
@@ -126,6 +136,10 @@ cargo test --workspace
 
 ## Documentation
 
+- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) — End-to-end walkthrough: server setup, Postgres triggers, `@warpsync/node`, reactive queries, optimistic writes, and offline mode.
+- [docs/SLICES_AND_AUTH.md](docs/SLICES_AND_AUTH.md) — Slice modeling, `slice_auth_sql`, identity vs capability JWTs, warm unsubscribe vs `evictSlice`, and `/internal/revoke`.
+- [docs/YJS_AND_TIPTAP.md](docs/YJS_AND_TIPTAP.md) — Server `warpsync-yjs`, `@warpsync/yjs`, TipTap collaboration, `SqliteYjsCache`, and offline editing.
+- [docs/MOBILE.md](docs/MOBILE.md) — iOS (`WarpSyncFFI.xcframework` + UniFFI Swift) and Android (JNI + UniFFI Kotlin / Expo native module) integration.
 - [docs/CONTRACT.md](docs/CONTRACT.md) — Protocol specification, slice lifecycle, projection, authorization, and guarantees.
 - [docs/DEPLOY.md](docs/DEPLOY.md) — Production configuration, Postgres triggers, `slice_auth_sql`, environment variables, and operations.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full benchmark results, hardware setup, and optimization notes.
