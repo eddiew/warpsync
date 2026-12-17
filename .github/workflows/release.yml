@@ -216,7 +216,8 @@ jobs:
           mv "bindings/node/${TARBALL_NAME}" "${DEST}"
 
           echo "Verifying prebuilds inside ${DEST}:"
-          tar -tzf "${DEST}"
+          TAR_LIST="$(tar -tzf "${DEST}")"
+          printf '%s\n' "${TAR_LIST}"
           for bin in \
             warpsync-node-darwin-arm64.node \
             warpsync-node-darwin-x64.node \
@@ -224,7 +225,7 @@ jobs:
             warpsync-node-linux-arm64.node \
             warpsync-node-win32-x64.node
           do
-            tar -tzf "${DEST}" | grep -qx "package/prebuilds/${bin}"
+            printf '%s\n' "${TAR_LIST}" | grep -qx "package/prebuilds/${bin}"
           done
 
       - name: Generate SHA256SUMS.txt
