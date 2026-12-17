@@ -11,10 +11,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-    <img src="docs/assets/architecture-light.svg" alt="WarpSync Architecture" width="100%">
-  </picture>
+  <img src="docs/assets/warpsync-demo.webp" alt="Matter desktop and iOS syncing boards and Yjs docs over WarpSync" width="100%">
 </p>
 
 ## Why
@@ -25,6 +22,13 @@ Local-first apps feel fast because they read and write locally. WarpSync handles
 - **Real local SQLite.** Typed tables, secondary indexes, local FTS5, and offline optimistic writes.
 - **One WebSocket.** Relational slices, Yjs/TipTap docs, and presence share one auth and `/internal/revoke` path.
 - **Verified core.** [Lean 4](lean/WarpSync/Theorems.lean) protocol proofs (17 theorems, 0 `sorry`), deterministic simulator (`warpsync-sim`), and one Rust engine for Node, iOS, and Android.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <img src="docs/assets/architecture-light.svg" alt="WarpSync Architecture" width="100%">
+  </picture>
+</p>
 
 ## Benchmarks
 
