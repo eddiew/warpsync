@@ -46,7 +46,7 @@ export type TaskRow = InferRow<typeof sync, 'tasks'>;
 
 ## Drizzle Adapter
 
-If your Postgres tables are already defined with Drizzle (`pgTable`), pass them to `fromDrizzleTable` without adding any runtime dependency on `drizzle-orm`:
+If your Postgres tables are already defined with Drizzle (`pgTable`), pass them to `fromDrizzleTable` without adding any runtime dependency on `drizzle-orm` (including automatic composite `primaryKey(...)` detection and `$inferSelect` TypeScript inference):
 
 ```ts
 import { fromDrizzleTable } from '@warpsync/schema';
@@ -57,3 +57,7 @@ const tasks = fromDrizzleTable(tasksTable, {
   indexes: [{ name: 'idx_tasks_ws_done', columns: ['workspaceId', 'done'] }],
 });
 ```
+
+## Subsets & Channels / Yjs
+
+Use `sync.subset(['tasks'])` to build a narrowed schema and `warpsync.json` for focused tests, and pass typed `channels` / `yjs` configs directly into `sync.toServerConfig({ channels, yjs })`.

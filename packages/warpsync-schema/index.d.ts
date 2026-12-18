@@ -230,6 +230,33 @@ export interface ServerTableConfig {
   column_expressions?: Record<string, string>;
 }
 
+export interface ChannelsServerConfig {
+  enabled: boolean;
+  max_frame_bytes?: number;
+  ephemeral_prefixes?: string[];
+  auth_aliases?: Record<string, string>;
+  inbound_webhook_url?: string;
+  webhook_secret?: string;
+  webhook_timeout_ms?: number;
+}
+
+export interface YjsServerConfig {
+  enabled: boolean;
+  prefixes: string[];
+  auto_migrate?: boolean;
+  flush_interval_ms?: number;
+  flush_batch_bytes?: number;
+  compact_after_updates?: number;
+  compact_after_bytes?: number;
+  idle_unload_secs?: number;
+  seed_webhook_url?: string;
+  mirror_webhook_url?: string;
+  webhook_secret?: string;
+  mirror_debounce_ms?: number;
+  mirror_max_wait_ms?: number;
+  webhook_timeout_ms?: number;
+}
+
 export interface ServerConfigOptions {
   bindAddr?: string;
   bind_addr?: string;
@@ -271,8 +298,8 @@ export interface ServerConfigOptions {
   auth_cache_ttl_secs?: number;
   authCacheMaxEntries?: number;
   auth_cache_max_entries?: number;
-  channels?: Record<string, unknown>;
-  yjs?: Record<string, unknown>;
+  channels?: ChannelsServerConfig;
+  yjs?: YjsServerConfig;
 }
 
 export interface WarpSyncServerConfig {
@@ -299,8 +326,8 @@ export interface WarpSyncServerConfig {
   prefix_slices?: Record<string, ServerTableConfig[]>;
   exact_slices?: Record<string, ServerTableConfig[]>;
   slice_auth_sql?: Record<string, string>;
-  channels?: Record<string, unknown>;
-  yjs?: Record<string, unknown>;
+  channels?: ChannelsServerConfig;
+  yjs?: YjsServerConfig;
 }
 
 type ColumnReadType<C> = C extends ColumnBuilder<infer R, any, infer N, any>
@@ -375,6 +402,13 @@ export interface WarpSyncSchema<
   readonly schema: SchemaDef;
   /** Client `sliceTables` map automatically derived from `slices` for surgical table rebuilds. */
   readonly sliceTables: Record<Extract<keyof TSlices, string>, string[]>;
+  /**
+   * Returns a narrowed `WarpSyncSchema` containing only `tableKeys` and the slices that reference
+   * them (useful for focused integration tests).
+   */
+  subset<K extends Extract<keyof TTables, string>>(
+    tableKeys: ReadonlyArray<K>,
+  ): WarpSyncSchema<Pick<TTables, K>, Record<string, SliceSpec<K>>>;
   /** Builds a validated slice ID (`sliceId('workspace', wsId)` -> `'workspace:ws1'`). */
   sliceId<K extends Extract<keyof TSlices, string>>(
     name: K,

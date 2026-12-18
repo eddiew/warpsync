@@ -2,11 +2,14 @@
 
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED_TABLE_PREFIXES = ['_sync_', 'sqlite_'];
+const RESERVED_INDEX_PREFIXES = ['_sync_', 'idx_sync_', 'sqlite_'];
 const VALID_COL_TYPES = new Set(['Text', 'Integer', 'Real', 'Boolean', 'Json', 'Blob']);
 const HAS_OWN = Object.prototype.hasOwnProperty;
 
 const DRIZZLE_NAME_SYM = Symbol.for('drizzle:Name');
 const DRIZZLE_COLUMNS_SYM = Symbol.for('drizzle:Columns');
+const DRIZZLE_EXTRA_CONFIG_BUILDER_SYM = Symbol.for('drizzle:ExtraConfigBuilder');
+const DRIZZLE_EXTRA_CONFIG_COLUMNS_SYM = Symbol.for('drizzle:ExtraConfigColumns');
 
 const OPTIONAL_SERVER_CONFIG_FIELDS = [
   ['databaseUrl', 'database_url'],
@@ -222,6 +225,13 @@ function defineTable(spec) {
       }
       assertValidIdentifier(idx.name, `index name on table ${targetTable}`);
       const lowerIdx = idx.name.toLowerCase();
+      for (const prefix of RESERVED_INDEX_PREFIXES) {
+        if (lowerIdx.startsWith(prefix)) {
+          throw new Error(
+            `index ${JSON.stringify(idx.name)} on table ${JSON.stringify(targetTable)} uses reserved prefix ${JSON.stringify(prefix)}`,
+          );
+        }
+      }
       if (seenIndexNames.has(lowerIdx)) {
         throw new Error(`duplicate index ${JSON.stringify(idx.name)} on table ${JSON.stringify(targetTable)}`);
       }
@@ -327,6 +337,34 @@ function mapDrizzleColumnToWarpSync(drizzleCol, overrides) {
   return base;
 }
 
+function extractDrizzleCompositePk(drizzleTable, rawCols) {
+  const builder = drizzleTable[DRIZZLE_EXTRA_CONFIG_BUILDER_SYM];
+  if (typeof builder !== 'function') return [];
+  const arg = drizzleTable[DRIZZLE_EXTRA_CONFIG_COLUMNS_SYM] || rawCols;
+  let extra;
+  try {
+    extra = builder(arg);
+  } catch {
+    return [];
+  }
+  if (!extra || typeof extra !== 'object') return [];
+  const items = Array.isArray(extra) ? extra : Object.values(extra);
+  for (const item of items) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      item.constructor &&
+      item.constructor.name === 'PrimaryKeyBuilder' &&
+      Array.isArray(item.columns) &&
+      item.columns.length > 0
+    ) {
+      const names = item.columns.map((c) => c && c.name).filter((n) => typeof n === 'string' && n.length > 0);
+      if (names.length === item.columns.length) return names;
+    }
+  }
+  return [];
+}
+
 /**
  * Converts a Drizzle `pgTable` object into a WarpSync table definition without requiring
  * `drizzle-orm` as a runtime dependency.
@@ -392,6 +430,9 @@ function fromDrizzleTable(drizzleTable, options = {}) {
     columns[propName] = extraCol;
   }
 
+  const compositePkCols = primaryPgCols.length === 0 ? extractDrizzleCompositePk(drizzleTable, rawCols) : [];
+  const resolvedPkCols = primaryPgCols.length > 0 ? primaryPgCols : compositePkCols;
+
   const tableSpec = {
     table: pgTableName,
     columns,
@@ -403,10 +444,10 @@ function fromDrizzleTable(drizzleTable, options = {}) {
     tableSpec.idColumns = options.idColumns;
   } else if (options.idColumn != null) {
     tableSpec.idColumn = options.idColumn;
-  } else if (primaryPgCols.length > 1) {
-    tableSpec.idColumns = primaryPgCols;
-  } else if (primaryPgCols.length === 1) {
-    tableSpec.idColumn = primaryPgCols[0];
+  } else if (resolvedPkCols.length > 1) {
+    tableSpec.idColumns = resolvedPkCols;
+  } else if (resolvedPkCols.length === 1) {
+    tableSpec.idColumn = resolvedPkCols[0];
   }
   if (options.indexes != null) {
     tableSpec.indexes = options.indexes;
@@ -852,10 +893,47 @@ function defineWarpSync(definition) {
     return cfg;
   }
 
+  function subset(tableKeys) {
+    if (!Array.isArray(tableKeys) || tableKeys.length === 0) {
+      throw new Error('subset(tableKeys) requires a non-empty array of table keys');
+    }
+    const pickedTables = {};
+    const pickedSet = new Set();
+    for (const key of tableKeys) {
+      const tbl = getTableOrThrow(key);
+      pickedTables[key] = tbl;
+      pickedSet.add(key);
+    }
+
+    const pickedSlices = {};
+    for (const [sliceKey, sliceDef] of Object.entries(definition.slices)) {
+      const keptEntries = [];
+      for (const entry of sliceDef.tables) {
+        const entryKey = typeof entry === 'string' ? entry : entry.table;
+        if (pickedSet.has(entryKey)) {
+          keptEntries.push(entry);
+        }
+      }
+      if (keptEntries.length > 0) {
+        pickedSlices[sliceKey] = {
+          ...sliceDef,
+          tables: keptEntries,
+        };
+      }
+    }
+
+    return defineWarpSync({
+      tables: pickedTables,
+      slices: pickedSlices,
+      ...(definition.extraAuthSql ? { extraAuthSql: { ...definition.extraAuthSql } } : {}),
+    });
+  }
+
   return Object.freeze({
     tables: Object.freeze({ ...tablesMap }),
     schema,
     sliceTables,
+    subset,
     sliceId,
     upsert,
     patch,

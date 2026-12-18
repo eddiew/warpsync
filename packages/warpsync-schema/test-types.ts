@@ -131,10 +131,27 @@ type TaskPatch = InferPatchRow<typeof sync, 'tasks'>;
 const patchVal: TaskPatch = { priority: 2 };
 void patchVal;
 
-// Verify SchemaDef & sliceTables compatibility with @warpsync/node
+// Verify SchemaDef & sliceTables compatibility with @warpsync/node + subset() + typed channels/yjs
 const nodeSchema: NodeSchemaDef = sync.schema;
 const nodeSliceTables: Record<string, string[]> = sync.sliceTables;
-const serverCfg = sync.toServerConfig({ bindAddr: '127.0.0.1:4040' });
+const serverCfg = sync.toServerConfig({
+  bindAddr: '127.0.0.1:4040',
+  channels: {
+    enabled: true,
+    auth_aliases: { doc: 'item' },
+    ephemeral_prefixes: ['presence'],
+  },
+  yjs: {
+    enabled: true,
+    prefixes: ['doc'],
+    flush_interval_ms: 300,
+    compact_after_updates: 64,
+  },
+});
+const sub = sync.subset(['tasks']);
+sub.del('tasks', 't1');
+// @ts-expect-error itemContents was excluded from subset
+sub.del('itemContents', 'i1');
 void nodeSchema;
 void nodeSliceTables;
 void serverCfg;

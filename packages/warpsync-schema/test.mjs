@@ -290,6 +290,28 @@ test('defineWarpSync derives SchemaDef, sliceTables, warpsync.json, sliceId, and
     id: 'i1',
   });
   assert.throws(() => sync.patch('tasks', 't1', { bogus: 1 }), /Unknown column/);
+
+  // 6. subset() narrows tables, slices, SchemaDef, sliceTables, and server config cleanly
+  const sub = sync.subset(['tasks', 'itemContents']);
+  assert.deepEqual(
+    sub.schema.tables.map((t) => t.name),
+    ['tasks', 'item_contents'],
+  );
+  assert.deepEqual(sub.sliceTables, {
+    workspace: ['tasks'],
+    item: ['item_contents'],
+  });
+  const subCfg = sub.toServerConfig({
+    channels: { enabled: true, auth_aliases: { doc: 'item' }, ephemeral_prefixes: ['presence'] },
+    yjs: { enabled: true, prefixes: ['doc'], flush_interval_ms: 300 },
+  });
+  assert.deepEqual(Object.keys(subCfg.prefix_slices).sort(), ['item', 'workspace']);
+  assert.equal(subCfg.exact_slices, undefined);
+  assert.equal(subCfg.channels.auth_aliases.doc, 'item');
+  assert.deepEqual(subCfg.yjs.prefixes, ['doc']);
+  assert.throws(() => sub.del('releases', 'r1'), /Unknown WarpSync table key/);
+  assert.throws(() => sync.subset([]), /non-empty array/);
+  assert.throws(() => sync.subset(['nonexistent']), /Unknown WarpSync table key/);
 });
 
 test('fromDrizzleTable maps Drizzle pgTable metadata without requiring drizzle-orm', () => {
@@ -348,6 +370,25 @@ test('fromDrizzleTable maps Drizzle pgTable metadata without requiring drizzle-o
       preview: 'substring("title", 1, 40)',
     },
   });
+
+  // Composite PK defined via Drizzle's ExtraConfigBuilder (primaryKey({ columns: [...] }))
+  class PrimaryKeyBuilder {
+    constructor(columns) {
+      this.columns = columns;
+    }
+  }
+  const compCols = {
+    threadId: { name: 'thread_id', columnType: 'PgText', dataType: 'string', notNull: true, primary: false },
+    userId: { name: 'user_id', columnType: 'PgText', dataType: 'string', notNull: true, primary: false },
+    readAt: { name: 'read_at', columnType: 'PgTimestamp', dataType: 'date', notNull: false, primary: false },
+  };
+  const mockCompositeDrizzle = {
+    [Symbol.for('drizzle:Name')]: 'thread_reads',
+    [Symbol.for('drizzle:Columns')]: compCols,
+    [Symbol.for('drizzle:ExtraConfigBuilder')]: (tbl) => [new PrimaryKeyBuilder([tbl.threadId, tbl.userId])],
+  };
+  const threadReads = fromDrizzleTable(mockCompositeDrizzle);
+  assert.deepEqual(threadReads.idColumns, ['thread_id', 'user_id']);
 });
 
 test('strict validation rejects invalid SQL identifiers, reserved prefixes, and SQL injection in expressions', () => {
@@ -370,6 +411,15 @@ test('strict validation rejects invalid SQL identifiers, reserved prefixes, and 
         columns: { a: col.text().from('same'), b: col.text().from('SAME') },
       }),
     /duplicate wire column/,
+  );
+  assert.throws(
+    () =>
+      defineTable({
+        table: 'tasks',
+        columns: { a: col.text() },
+        indexes: [{ name: 'idx_sync_reserved', columns: ['a'] }],
+      }),
+    /reserved prefix/,
   );
   assert.throws(
     () =>
