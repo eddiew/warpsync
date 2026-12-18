@@ -48,6 +48,10 @@ jobs:
         with:
           node-version: 22
 
+      - name: Run @warpsync/schema tests
+        working-directory: packages/warpsync-schema
+        run: npm test
+
       - name: Run @warpsync/server-sdk tests
         working-directory: packages/warpsync-server-sdk
         run: npm test

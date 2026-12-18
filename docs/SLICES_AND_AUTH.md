@@ -9,6 +9,8 @@
 
 ## 1. Slice Config (`warpsync.json`)
 
+You can write `warpsync.json` directly as below, or generate both `warpsync.json` and the matching client `SchemaDef` + `sliceTables` from a single typed definition with [`@warpsync/schema`](../packages/warpsync-schema).
+
 ```json
 {
   "prefix_slices": {

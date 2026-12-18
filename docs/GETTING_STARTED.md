@@ -18,7 +18,7 @@
 ## Install
 
 ```bash
-npm install @warpsync/node @warpsync/server-sdk
+npm install @warpsync/schema @warpsync/node @warpsync/server-sdk
 ```
 
 Get `warpsync-server` from Docker Hub (`docker pull eddiew/warpsync`), crates.io (`cargo install warpsync-server`) or [Releases](https://github.com/eddiew/warpsync/releases). Or build locally:
@@ -47,36 +47,64 @@ CREATE TABLE tasks (
 );
 ```
 
-## 2. Run `warpsync-server`
+## 2. Declare Your Schema and Slices Once (`@warpsync/schema`)
 
-`warpsync.json`:
+Define synced tables, local SQLite types/indexes, and slice rules once in a shared file (`sync-schema.ts`). This generates `warpsync.json`, the client `SchemaDef` + `sliceTables`, and TypeScript row/mutation types:
 
-```json
-{
-  "bind_addr": "127.0.0.1:4040",
-  "auto_migrate": true,
-  "auto_manage_triggers": true,
-  "verify_triggers": true,
-  "listen_notify": true,
-  "notify_on_write": true,
-  "outbox_retention_secs": 86400,
-  "settled_request_retention_secs": 604800,
-  "prefix_slices": {
-    "workspace": [
-      {
-        "table": "tasks",
-        "id_column": "id",
-        "columns": ["id", "workspace_id", "title", "done", "priority"],
-        "slice_column": "workspace_id",
-        "filter_sql": "deleted_at IS NULL"
-      }
-    ]
+```ts
+import { col, defineTable, defineWarpSync, type InferRow } from '@warpsync/schema';
+
+const tasks = defineTable({
+  table: 'tasks',
+  columns: {
+    workspaceId: col.text().from('workspace_id'),
+    title: col.text(),
+    done: col.boolean().default('0'),
+    priority: col.integer().default('0'),
   },
-  "slice_auth_sql": {
-    "workspace": "SELECT 1 FROM workspace_members WHERE user_id = $1 AND workspace_id = $2"
-  }
-}
+  indexes: [
+    { name: 'idx_tasks_ws_done', columns: ['workspaceId', 'done'] },
+  ],
+});
+
+export const sync = defineWarpSync({
+  tables: { tasks },
+  slices: {
+    workspace: {
+      authSql: 'SELECT 1 FROM workspace_members WHERE user_id = $1 AND workspace_id = $2',
+      tables: [
+        { table: 'tasks', sliceColumn: 'workspace_id', filterSql: 'deleted_at IS NULL' },
+      ],
+    },
+  },
+});
+
+export type TaskRow = InferRow<typeof sync, 'tasks'>;
 ```
+
+*(Already using Drizzle? Pass your `pgTable` directly to `fromDrizzleTable(tasksTable, { omit: ['deletedAt'], indexes: [...] })` with zero runtime dependency on `drizzle-orm`.)*
+
+Write `warpsync.json` from that same definition:
+
+```ts
+import fs from 'node:fs';
+import { sync } from './sync-schema';
+
+fs.writeFileSync(
+  'warpsync.json',
+  JSON.stringify(
+    sync.toServerConfig({
+      bindAddr: '127.0.0.1:4040',
+      outboxRetentionSecs: 86400,
+      settledRequestRetentionSecs: 604800,
+    }),
+    null,
+    2,
+  ),
+);
+```
+
+Then start `warpsync-server`:
 
 ```bash
 DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/app" \
@@ -126,54 +154,38 @@ Helpers: `suppressOutbox(tx)` mutes triggers during bulk backfills; `notifyWakeu
 
 ## 4. Client Queries (`@warpsync/node`)
 
-Every synced table gets `id TEXT PRIMARY KEY NOT NULL` automatically.
+Every synced table gets `id TEXT PRIMARY KEY NOT NULL` automatically. Pass `sync.schema` and `sync.sliceTables` directly from your shared definition:
 
 ```ts
-import { WarpSyncClient, type SchemaDef } from '@warpsync/node';
-
-const schema: SchemaDef = {
-  tables: [
-    {
-      name: 'tasks',
-      columns: [
-        { name: 'workspace_id', col_type: 'Text', nullable: false },
-        { name: 'title', col_type: 'Text', nullable: false },
-        { name: 'done', col_type: 'Boolean', nullable: false, default_sql: '0' },
-        { name: 'priority', col_type: 'Integer', nullable: false, default_sql: '0' },
-      ],
-      indexes: [
-        { name: 'idx_tasks_ws_done', columns: ['workspace_id', 'done'], unique: false },
-      ],
-    },
-  ],
-};
+import { WarpSyncClient } from '@warpsync/node';
+import { sync, type TaskRow } from './sync-schema';
 
 const client = await WarpSyncClient.connect({
   wsUrl: 'ws://127.0.0.1:4040/sync/ws',
   clientId: 'desktop-1',
   dbPath: './local.sqlite',
   token: createSyncToken('user-1'),
-  slices: ['workspace:ws1'],
-  schema,
-  sliceTables: { workspace: ['tasks'] },
+  slices: [sync.sliceId('workspace', 'ws1')],
+  schema: sync.schema,
+  sliceTables: sync.sliceTables,
 });
 
 await client.waitSynced();
 
-const openTasks = client.querySync<{ id: string; title: string }>(
-  'SELECT id, title FROM tasks WHERE workspace_id = ? AND done = 0 ORDER BY priority DESC',
+const openTasks = client.querySync<Pick<TaskRow, 'id' | 'title'>>(
+  'SELECT id, title FROM tasks WHERE workspaceId = ? AND done = 0 ORDER BY priority DESC',
   ['ws1'],
 );
 ```
 
-- `col_type`: `'Text' | 'Integer' | 'Real' | 'Boolean' | 'Json' | 'Blob'` (optional `source_name` aliases Postgres columns).
+- `col.*`: `text()`, `integer()`, `real()`, `boolean()`, `json<T>()`, `blob()`, plus `.nullable()`, `.default(sql)`, `.from(pgCol)`, `.expr(pgSql)`, and `.ts<U>()`.
 - Queries: `querySync`, `query`, `queryAsync` (read pool), `queryRaw` (`{ columnNames, rows }`).
 
 ## 5. Reactive Subscriptions
 
 ```ts
-const stopQuery = await client.subscribeQuery<{ id: string; title: string; done: number }>(
-  'SELECT id, title, done FROM tasks WHERE workspace_id = ? ORDER BY id',
+const stopQuery = await client.subscribeQuery<Pick<TaskRow, 'id' | 'title' | 'done'>>(
+  'SELECT id, title, done FROM tasks WHERE workspaceId = ? ORDER BY id',
   ['ws1'],
   (rows) => renderBoard(rows),
   ['tasks'],
@@ -192,14 +204,14 @@ const stopStatus = client.subscribeStatus((status) => {
 
 ```ts
 import { randomUUID } from 'node:crypto';
-import { upsert, patch, del } from '@warpsync/node';
+import { sync } from './sync-schema';
 
 const requestId = randomUUID();
 const taskId = randomUUID();
 
-await client.mutateOptimistic(requestId, 'workspace:ws1', [
-  upsert('tasks', taskId, {
-    workspace_id: 'ws1',
+await client.mutateOptimistic(requestId, sync.sliceId('workspace', 'ws1'), [
+  sync.upsert('tasks', taskId, {
+    workspaceId: 'ws1',
     title: 'Ship WarpSync docs',
     done: false,
     priority: 1,
@@ -225,8 +237,8 @@ When the committed transaction carrying `request_id` arrives (or a snapshot list
 ```ts
 const client = await WarpSyncClient.openLocal({
   dbPath: './local.sqlite',
-  schema,
-  sliceTables: { workspace: ['tasks'] },
+  schema: sync.schema,
+  sliceTables: sync.sliceTables,
   readPoolSize: 4,
 });
 

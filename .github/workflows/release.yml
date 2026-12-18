@@ -255,16 +255,22 @@ jobs:
             printf '%s\n' "${TAR_LIST}" | grep -qx "package/prebuilds/${bin}"
           done
 
-      - name: Pack @warpsync/yjs and @warpsync/server-sdk tarballs
+      - name: Pack @warpsync/schema, @warpsync/yjs, and @warpsync/server-sdk tarballs
         shell: bash
         run: |
+          SCHEMA_TGZ="$(cd packages/warpsync-schema && npm pack --silent)"
+          mv "packages/warpsync-schema/${SCHEMA_TGZ}" "release-assets/warpsync-schema-${{ steps.tag.outputs.tag }}.tgz"
+
           YJS_TGZ="$(cd packages/warpsync-yjs && npm pack --silent)"
           mv "packages/warpsync-yjs/${YJS_TGZ}" "release-assets/warpsync-yjs-${{ steps.tag.outputs.tag }}.tgz"
 
           SDK_TGZ="$(cd packages/warpsync-server-sdk && npm pack --silent)"
           mv "packages/warpsync-server-sdk/${SDK_TGZ}" "release-assets/warpsync-server-sdk-${{ steps.tag.outputs.tag }}.tgz"
 
-          ls -lh "release-assets/warpsync-yjs-${{ steps.tag.outputs.tag }}.tgz" "release-assets/warpsync-server-sdk-${{ steps.tag.outputs.tag }}.tgz"
+          ls -lh \
+            "release-assets/warpsync-schema-${{ steps.tag.outputs.tag }}.tgz" \
+            "release-assets/warpsync-yjs-${{ steps.tag.outputs.tag }}.tgz" \
+            "release-assets/warpsync-server-sdk-${{ steps.tag.outputs.tag }}.tgz"
 
       - name: Generate SHA256SUMS.txt
         shell: bash

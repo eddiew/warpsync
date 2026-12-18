@@ -42,7 +42,7 @@ Local-first apps feel fast because they read and write locally. WarpSync handles
 ## How It Works
 
 - **Slices are pub/sub channels and the permission boundary.** Every slice has an ID like `workspace:ws1` or `item:doc-42`. Clients subscribe to the slices they need, `warpsync-server` checks access via `slice_auth_sql` (or JWT claims), and `/internal/revoke` immediately drops the subscription and wipes that slice's local rows.
-- **Postgres → SQLite mapping is split cleanly.** On the server, `warpsync.json` maps Postgres tables (with optional `filter_sql`, `column_expressions`, and `target_table` splits) into slices; managed statement-level triggers record committed diffs into `sync_outbox`. On the client, an explicit `SchemaDef` creates the matching typed SQLite tables, secondary indexes, and optional `source_name` column aliases so offline startup and rolling deploys stay predictable.
+- **Postgres → SQLite mapping from one schema.** Define tables, SQLite types, indexes, and slice rules once with [`@warpsync/schema`](packages/warpsync-schema) (or adapt existing Drizzle tables with `fromDrizzleTable`). It generates `warpsync.json` for `warpsync-server`, the client `SchemaDef` + `sliceTables` contract (for offline startup and safe rolling deploys), and inferred TypeScript row/mutation types.
 - **Reads are local; writes go through your API.** Apps query local SQLite directly. For instant UI updates, clients apply an optimistic overlay with a `requestId` and send a normal request to your API server, which commits to Postgres inside `withRequestId`. When that committed diff arrives over the WebSocket, SQLite clears the overlay atomically.
 
 ## Benchmarks
@@ -107,6 +107,7 @@ await client.mutateOptimistic('req-1', 'workspace:ws1', [
 ]);
 ```
 
+- **Schema & slices:** [`@warpsync/schema`](packages/warpsync-schema) — `defineTable`, `fromDrizzleTable`, `defineWarpSync`, `toServerConfig`, and typed `InferRow` / `upsert` / `patch`.
 - **API server:** [`@warpsync/server-sdk`](packages/warpsync-server-sdk) — `signIdentityJwt`, `withRequestId`, `revokeSlice`.
 - **Rust:** [`warpsync-client`](https://crates.io/crates/warpsync-client) — the same engine as a crate.
 - **iOS & Android:** [`WarpSyncFFI.xcframework` & Android JNI](docs/MOBILE.md).
@@ -126,6 +127,7 @@ await client.mutateOptimistic('req-1', 'workspace:ws1', [
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+(cd packages/warpsync-schema && npm test)
 (cd packages/warpsync-server-sdk && npm test)
 (cd packages/warpsync-yjs && npm test)
 ```

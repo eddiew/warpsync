@@ -1,0 +1,176 @@
+import {
+  col,
+  defineTable,
+  defineWarpSync,
+  fromDrizzleTable,
+  type DrizzleTableLike,
+  type InferPatchRow,
+  type InferRow,
+  type InferRows,
+  type InferSliceName,
+  type InferWriteRow,
+} from './index.js';
+import type { SchemaDef as NodeSchemaDef } from '../../bindings/node/index.js';
+
+const tasks = defineTable({
+  table: 'tasks',
+  columns: {
+    workspaceId: col.text().from('workspace_id'),
+    title: col.text(),
+    done: col.boolean().default('0'),
+    priority: col.integer().default('0'),
+    status: col.text().ts<'todo' | 'doing' | 'done'>().default("'todo'"),
+    meta: col.json<{ tags: string[] }>().nullable(),
+  },
+  indexes: [
+    { name: 'idx_tasks_ws_done', columns: ['workspaceId', 'done'] },
+    { name: 'idx_tasks_id', columns: ['id'], unique: true },
+  ],
+});
+
+const itemContents = defineTable({
+  table: 'items',
+  targetTable: 'item_contents',
+  columns: {
+    body: col.text(),
+  },
+});
+
+const sync = defineWarpSync({
+  tables: { tasks, itemContents },
+  slices: {
+    workspace: {
+      authSql: 'SELECT 1 FROM workspace_members WHERE user_id = $1 AND workspace_id = $2',
+      tables: [{ table: 'tasks', sliceColumn: 'workspace_id' }],
+    },
+    'catalog:global': {
+      authSql: 'SELECT true',
+      tables: [{ table: 'itemContents' }],
+    },
+  },
+});
+
+// Verify inferred SQLite read row type
+type TaskRow = InferRow<typeof sync, 'tasks'>;
+const row: TaskRow = {
+  id: 't1',
+  workspaceId: 'ws1',
+  title: 'Hello',
+  done: 0,
+  priority: 1,
+  status: 'todo',
+  meta: '{"tags":["a"]}',
+};
+const nullableMetaRow: TaskRow = {
+  ...row,
+  meta: null,
+};
+void nullableMetaRow;
+
+// @ts-expect-error invalid status literal union
+const badStatus: TaskRow['status'] = 'archived';
+void badStatus;
+
+// Verify InferRows & InferSliceName
+type AllRows = InferRows<typeof sync>;
+const contentRow: AllRows['itemContents'] = { id: 'i1', body: 'hi' };
+void contentRow;
+
+const validSliceName: InferSliceName<typeof sync> = 'workspace';
+const validExactSliceName: InferSliceName<typeof sync> = 'catalog:global';
+void validSliceName;
+void validExactSliceName;
+
+// Verify InferWriteRow: required fields vs defaulted/nullable optional fields
+type TaskWrite = InferWriteRow<typeof sync, 'tasks'>;
+const minimalWrite: TaskWrite = {
+  workspaceId: 'ws1',
+  title: 'Only required fields',
+};
+void minimalWrite;
+
+// @ts-expect-error missing required `title`
+const missingTitle: TaskWrite = { workspaceId: 'ws1' };
+void missingTitle;
+
+// Verify typed mutation builders
+sync.upsert('tasks', 't1', {
+  workspaceId: 'ws1',
+  title: 'Ship',
+  done: true,
+  meta: { tags: ['v1'] },
+});
+
+sync.patch('tasks', 't1', {
+  done: false,
+  status: 'done',
+});
+
+sync.del('itemContents', 'i1');
+
+// @ts-expect-error unknown table key
+sync.del('nonexistent', 'id1');
+
+// @ts-expect-error unknown column key
+sync.patch('tasks', 't1', { unknownCol: 'nope' });
+
+// Verify typed sliceId builder
+const s1: `workspace:${string}` = sync.sliceId('workspace', 'ws1');
+const s2: 'catalog:global' = sync.sliceId('catalog:global');
+void s1;
+void s2;
+
+// @ts-expect-error prefix slice requires suffix part
+sync.sliceId('workspace');
+
+// @ts-expect-error exact slice takes no suffix parts
+sync.sliceId('catalog:global', 'extra');
+
+// Verify InferPatchRow
+type TaskPatch = InferPatchRow<typeof sync, 'tasks'>;
+const patchVal: TaskPatch = { priority: 2 };
+void patchVal;
+
+// Verify SchemaDef & sliceTables compatibility with @warpsync/node
+const nodeSchema: NodeSchemaDef = sync.schema;
+const nodeSliceTables: Record<string, string[]> = sync.sliceTables;
+const serverCfg = sync.toServerConfig({ bindAddr: '127.0.0.1:4040' });
+void nodeSchema;
+void nodeSliceTables;
+void serverCfg;
+
+// Verify Drizzle structural type inference via $inferSelect
+declare const drizzleNotes: DrizzleTableLike<{
+  id: string;
+  title: string;
+  pinned: boolean;
+  tags: { list: string[] } | null;
+  createdAt: Date;
+  deletedAt: Date | null;
+}>;
+const notes = fromDrizzleTable(drizzleNotes, {
+  omit: ['deletedAt'],
+  extraColumns: {
+    preview: col.text().nullable(),
+  },
+});
+const drizzleSync = defineWarpSync({
+  tables: { notes },
+  slices: {
+    workspace: { tables: [{ table: 'notes', sliceColumn: 'workspace_id' }] },
+  },
+});
+type NoteRow = InferRow<typeof drizzleSync, 'notes'>;
+const noteRow: NoteRow = {
+  id: 'n1',
+  title: 'Hi',
+  pinned: 1,
+  tags: '{"list":["a"]}',
+  createdAt: 1700000000000,
+  preview: null,
+};
+void noteRow;
+
+// @ts-expect-error deletedAt was omitted
+const badNote: NoteRow = { ...noteRow, deletedAt: null };
+void badNote;
