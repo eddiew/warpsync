@@ -160,17 +160,70 @@ void nodeSchema;
 void nodeSliceTables;
 void serverCfg;
 
-// Verify Drizzle structural type inference via $inferSelect
-declare const drizzleNotes: DrizzleTableLike<{
-  id: string;
-  title: string;
-  pinned: boolean;
-  tags: { list: string[] } | null;
-  createdAt: Date;
-  deletedAt: Date | null;
-}>;
+// Verify compile-time sliceColumn checking against Postgres wire columns
+defineWarpSync({
+  tables: { tasks, itemContents },
+  slices: {
+    workspace: {
+      tables: [
+        // @ts-expect-error typo in Postgres sliceColumn name
+        { table: 'tasks', sliceColumn: 'workspce_id' },
+      ],
+    },
+  },
+});
+
+defineWarpSync({
+  tables: { tasks, itemContents },
+  slices: {
+    workspace: {
+      tables: [
+        // @ts-expect-error camelCase local SQLite name is not the Postgres column name (`workspace_id`)
+        { table: 'tasks', sliceColumn: 'workspaceId' },
+      ],
+    },
+  },
+});
+
+const unsyncedSliceTable = defineTable({
+  table: 'messages',
+  pgSliceColumns: ['workspace_id'],
+  columns: {
+    body: col.text(),
+  },
+});
+defineWarpSync({
+  tables: { unsyncedSliceTable },
+  slices: {
+    workspace: {
+      tables: [{ table: 'unsyncedSliceTable', sliceColumn: 'workspace_id' }],
+    },
+  },
+});
+
+// Verify Drizzle structural type inference via $inferSelect + _.columns Postgres names
+declare const drizzleNotes: DrizzleTableLike<
+  {
+    id: string;
+    workspaceId: string;
+    title: string;
+    pinned: boolean;
+    tags: { list: string[] } | null;
+    createdAt: Date;
+    deletedAt: Date | null;
+  },
+  {
+    id: { readonly _: { readonly name: 'id' } };
+    workspaceId: { readonly _: { readonly name: 'workspace_id' } };
+    title: { readonly _: { readonly name: 'title' } };
+    pinned: { readonly _: { readonly name: 'pinned' } };
+    tags: { readonly _: { readonly name: 'tags' } };
+    createdAt: { readonly _: { readonly name: 'created_at' } };
+    deletedAt: { readonly _: { readonly name: 'deleted_at' } };
+  }
+>;
 const notes = fromDrizzleTable(drizzleNotes, {
-  omit: ['deletedAt'],
+  omit: ['deletedAt', 'workspaceId'],
   extraColumns: {
     preview: col.text().nullable(),
   },
@@ -179,6 +232,13 @@ const drizzleSync = defineWarpSync({
   tables: { notes },
   slices: {
     workspace: { tables: [{ table: 'notes', sliceColumn: 'workspace_id' }] },
+  },
+});
+defineWarpSync({
+  tables: { notes },
+  slices: {
+    // @ts-expect-error bogus_col is not a Postgres column on drizzleNotes
+    workspace: { tables: [{ table: 'notes', sliceColumn: 'bogus_col' }] },
   },
 });
 type NoteRow = InferRow<typeof drizzleSync, 'notes'>;

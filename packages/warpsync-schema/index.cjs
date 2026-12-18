@@ -139,6 +139,15 @@ function defineTable(spec) {
     assertValidIdentifier(idCol, `table ${spec.table} idColumn`);
   }
 
+  if (spec.pgSliceColumns != null) {
+    if (!Array.isArray(spec.pgSliceColumns)) {
+      throw new Error(`table ${JSON.stringify(spec.table)} pgSliceColumns must be an array`);
+    }
+    for (const pgCol of spec.pgSliceColumns) {
+      assertValidIdentifier(pgCol, `table ${spec.table} pgSliceColumns`);
+    }
+  }
+
   if (!spec.columns || typeof spec.columns !== 'object' || Array.isArray(spec.columns)) {
     throw new Error(`table ${JSON.stringify(spec.table)} requires a columns object`);
   }
