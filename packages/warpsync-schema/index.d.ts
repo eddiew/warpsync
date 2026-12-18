@@ -408,7 +408,7 @@ export interface WarpSyncSchema<
    */
   subset<K extends Extract<keyof TTables, string>>(
     tableKeys: ReadonlyArray<K>,
-  ): WarpSyncSchema<Pick<TTables, K>, Record<string, SliceSpec<K>>>;
+  ): WarpSyncSchema<Pick<TTables, K>, Record<Extract<keyof TSlices, string>, SliceSpec<K>>>;
   /** Builds a validated slice ID (`sliceId('workspace', wsId)` -> `'workspace:ws1'`). */
   sliceId<K extends Extract<keyof TSlices, string>>(
     name: K,

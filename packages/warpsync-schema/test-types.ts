@@ -150,8 +150,12 @@ const serverCfg = sync.toServerConfig({
 });
 const sub = sync.subset(['tasks']);
 sub.del('tasks', 't1');
+const subSlice: `workspace:${string}` = sub.sliceId('workspace', 'ws1');
+void subSlice;
 // @ts-expect-error itemContents was excluded from subset
 sub.del('itemContents', 'i1');
+// @ts-expect-error unknown slice key still rejected on subset
+sub.sliceId('unknown_slice', 'x');
 void nodeSchema;
 void nodeSliceTables;
 void serverCfg;

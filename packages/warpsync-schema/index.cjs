@@ -8,6 +8,7 @@ const HAS_OWN = Object.prototype.hasOwnProperty;
 
 const DRIZZLE_NAME_SYM = Symbol.for('drizzle:Name');
 const DRIZZLE_COLUMNS_SYM = Symbol.for('drizzle:Columns');
+const DRIZZLE_ENTITY_KIND_SYM = Symbol.for('drizzle:entityKind');
 const DRIZZLE_EXTRA_CONFIG_BUILDER_SYM = Symbol.for('drizzle:ExtraConfigBuilder');
 const DRIZZLE_EXTRA_CONFIG_COLUMNS_SYM = Symbol.for('drizzle:ExtraConfigColumns');
 
@@ -350,15 +351,16 @@ function extractDrizzleCompositePk(drizzleTable, rawCols) {
   if (!extra || typeof extra !== 'object') return [];
   const items = Array.isArray(extra) ? extra : Object.values(extra);
   for (const item of items) {
-    if (
-      item &&
-      typeof item === 'object' &&
-      item.constructor &&
-      item.constructor.name === 'PrimaryKeyBuilder' &&
-      Array.isArray(item.columns) &&
-      item.columns.length > 0
-    ) {
-      const names = item.columns.map((c) => c && c.name).filter((n) => typeof n === 'string' && n.length > 0);
+    if (!item || typeof item !== 'object' || !item.constructor) continue;
+    const entityKind = item.constructor[DRIZZLE_ENTITY_KIND_SYM];
+    const isPkBuilder =
+      entityKind === 'PgPrimaryKeyBuilder' ||
+      entityKind === 'PrimaryKeyBuilder' ||
+      item.constructor.name === 'PrimaryKeyBuilder';
+    if (isPkBuilder && Array.isArray(item.columns) && item.columns.length > 0) {
+      const names = item.columns
+        .map((c) => c && c.name)
+        .filter((n) => typeof n === 'string' && n.length > 0);
       if (names.length === item.columns.length) return names;
     }
   }
@@ -698,6 +700,8 @@ function defineWarpSync(definition) {
   const sliceAuthSql = {};
   const sliceTables = {};
   const sliceModes = Object.create(null);
+  const snapshotSlices = [];
+  let snapshotExtraAuthSql = null;
 
   for (const [sliceKey, sliceDef] of Object.entries(definition.slices)) {
     if (!sliceKey || typeof sliceKey !== 'string') {
@@ -713,6 +717,7 @@ function defineWarpSync(definition) {
     }
 
     const resolvedEntries = [];
+    const clonedEntries = [];
     const pgTables = [];
     const ownedTables = [];
     const ownedSet = new Set();
@@ -720,6 +725,14 @@ function defineWarpSync(definition) {
     for (const entry of sliceDef.tables) {
       const resolved = resolveSliceEntry(sliceKey, kind, entry, tablesMap);
       resolvedEntries.push(resolved);
+      clonedEntries.push(
+        typeof entry === 'string'
+          ? { table: entry }
+          : {
+              ...entry,
+              ...(Array.isArray(entry.sliceColumns) ? { sliceColumns: [...entry.sliceColumns] } : {}),
+            },
+      );
       pgTables.push(resolved.pgConfig);
       if (!ownedSet.has(resolved.targetTable)) {
         ownedSet.add(resolved.targetTable);
@@ -739,12 +752,21 @@ function defineWarpSync(definition) {
       assertSafeSqlExpr(sliceDef.authSql, `slice ${sliceKey} authSql`);
       sliceAuthSql[sliceKey] = sliceDef.authSql;
     }
+
+    snapshotSlices.push({
+      sliceKey,
+      kind,
+      authSql: sliceDef.authSql ?? null,
+      entries: clonedEntries,
+    });
   }
 
   if (definition.extraAuthSql && typeof definition.extraAuthSql === 'object') {
+    snapshotExtraAuthSql = {};
     for (const [k, sql] of Object.entries(definition.extraAuthSql)) {
       assertSafeSqlExpr(sql, `extraAuthSql[${JSON.stringify(k)}]`);
       sliceAuthSql[k] = sql;
+      snapshotExtraAuthSql[k] = sql;
     }
   }
 
@@ -906,17 +928,19 @@ function defineWarpSync(definition) {
     }
 
     const pickedSlices = {};
-    for (const [sliceKey, sliceDef] of Object.entries(definition.slices)) {
+    for (let i = 0; i < snapshotSlices.length; i++) {
+      const s = snapshotSlices[i];
       const keptEntries = [];
-      for (const entry of sliceDef.tables) {
-        const entryKey = typeof entry === 'string' ? entry : entry.table;
-        if (pickedSet.has(entryKey)) {
+      for (let j = 0; j < s.entries.length; j++) {
+        const entry = s.entries[j];
+        if (pickedSet.has(entry.table)) {
           keptEntries.push(entry);
         }
       }
       if (keptEntries.length > 0) {
-        pickedSlices[sliceKey] = {
-          ...sliceDef,
+        pickedSlices[s.sliceKey] = {
+          kind: s.kind,
+          ...(s.authSql != null ? { authSql: s.authSql } : {}),
           tables: keptEntries,
         };
       }
@@ -925,7 +949,7 @@ function defineWarpSync(definition) {
     return defineWarpSync({
       tables: pickedTables,
       slices: pickedSlices,
-      ...(definition.extraAuthSql ? { extraAuthSql: { ...definition.extraAuthSql } } : {}),
+      ...(snapshotExtraAuthSql ? { extraAuthSql: { ...snapshotExtraAuthSql } } : {}),
     });
   }
 

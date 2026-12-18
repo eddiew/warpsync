@@ -312,6 +312,12 @@ test('defineWarpSync derives SchemaDef, sliceTables, warpsync.json, sliceId, and
   assert.throws(() => sub.del('releases', 'r1'), /Unknown WarpSync table key/);
   assert.throws(() => sync.subset([]), /non-empty array/);
   assert.throws(() => sync.subset(['nonexistent']), /Unknown WarpSync table key/);
+
+  // subset() is immune to later mutation of the caller's original definition object
+  const mutableSlices = { workspace: { tables: [{ table: 'tasks', sliceColumn: 'workspace_id' }] } };
+  const immSync = defineWarpSync({ tables: { tasks }, slices: mutableSlices });
+  mutableSlices.workspace.tables.length = 0;
+  assert.deepEqual(immSync.subset(['tasks']).sliceTables, { workspace: ['tasks'] });
 });
 
 test('fromDrizzleTable maps Drizzle pgTable metadata without requiring drizzle-orm', () => {
@@ -371,8 +377,9 @@ test('fromDrizzleTable maps Drizzle pgTable metadata without requiring drizzle-o
     },
   });
 
-  // Composite PK defined via Drizzle's ExtraConfigBuilder (primaryKey({ columns: [...] }))
-  class PrimaryKeyBuilder {
+  // Composite PK defined via Drizzle's ExtraConfigBuilder (works even when class name is minified via drizzle:entityKind)
+  class MinifiedPk {
+    static [Symbol.for('drizzle:entityKind')] = 'PgPrimaryKeyBuilder';
     constructor(columns) {
       this.columns = columns;
     }
@@ -385,7 +392,7 @@ test('fromDrizzleTable maps Drizzle pgTable metadata without requiring drizzle-o
   const mockCompositeDrizzle = {
     [Symbol.for('drizzle:Name')]: 'thread_reads',
     [Symbol.for('drizzle:Columns')]: compCols,
-    [Symbol.for('drizzle:ExtraConfigBuilder')]: (tbl) => [new PrimaryKeyBuilder([tbl.threadId, tbl.userId])],
+    [Symbol.for('drizzle:ExtraConfigBuilder')]: (tbl) => [new MinifiedPk([tbl.threadId, tbl.userId])],
   };
   const threadReads = fromDrizzleTable(mockCompositeDrizzle);
   assert.deepEqual(threadReads.idColumns, ['thread_id', 'user_id']);
