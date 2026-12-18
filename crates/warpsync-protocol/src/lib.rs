@@ -6,7 +6,9 @@ use std::pin::Pin;
 use thiserror::Error;
 
 /// Current WarpSync wire protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 added [`ServerFrame::CaughtUp`]. Client and server must match exactly.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Boxed `Send` future alias used by `AsyncChangeSource` without requiring runtime crates.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -301,6 +303,12 @@ pub enum ServerFrame {
         settled_request_ids: Vec<RequestId>,
     },
     Tx(CommittedTx),
+    /// Everything the server had seen for `slice` when the client subscribed has been sent.
+    /// `cursor` is the server's position at that moment. Later frames for `slice` are live.
+    CaughtUp {
+        slice: SliceId,
+        cursor: Cursor,
+    },
     SliceRevoked {
         slice: SliceId,
     },
@@ -360,6 +368,12 @@ struct SnapshotEndWire {
     cursor: Cursor,
     #[serde(default)]
     settled_request_ids: Vec<RequestId>,
+}
+
+#[derive(Deserialize)]
+struct CaughtUpWire {
+    slice: SliceId,
+    cursor: Cursor,
 }
 
 #[derive(Deserialize)]
@@ -499,6 +513,13 @@ pub fn deserialize_server_frame(text: &str) -> Result<ServerFrame, serde_json::E
             Ok(ServerFrame::Ready {
                 slices_granted: w.slices_granted,
                 expires_at_ms: w.expires_at_ms,
+            })
+        }
+        Some("caught_up") => {
+            let w: CaughtUpWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::CaughtUp {
+                slice: w.slice,
+                cursor: w.cursor,
             })
         }
         Some("slice_revoked") => {
@@ -712,6 +733,10 @@ mod tests {
                 request_id: None,
                 ops: vec![],
             }),
+            ServerFrame::CaughtUp {
+                slice: SliceId::new("workspace:w1"),
+                cursor: 45,
+            },
             ServerFrame::SliceRevoked {
                 slice: SliceId::new("workspace:w1"),
             },

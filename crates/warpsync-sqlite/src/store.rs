@@ -984,7 +984,8 @@ impl SqliteClientStore {
             ServerFrame::Tx(tx) => self.apply_tx(tx),
             ServerFrame::SliceRevoked { slice } => self.evict_slice(&slice),
             ServerFrame::ResyncRequired { slice } => self.apply_resync_required(slice),
-            ServerFrame::ChannelJoined { .. }
+            ServerFrame::CaughtUp { .. }
+            | ServerFrame::ChannelJoined { .. }
             | ServerFrame::ChannelRevoked { .. }
             | ServerFrame::ChannelError { .. }
             | ServerFrame::Error { .. } => Ok(ApplyOutcome::default()),

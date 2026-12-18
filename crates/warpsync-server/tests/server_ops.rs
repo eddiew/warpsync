@@ -547,6 +547,10 @@ async fn standalone_runner_postgres_metrics_rs256_pruning_and_graceful_shutdown(
         }
     }
     assert!(saw_seed, "expected seeded row t-1 in snapshot");
+    assert!(matches!(
+        recv_server_frame(&mut ws).await,
+        ServerFrame::CaughtUp { slice: ref s, .. } if s == &slice
+    ));
 
     // Commit a live tx and wake up via /internal/wakeup.
     let xid2 = commit_task(

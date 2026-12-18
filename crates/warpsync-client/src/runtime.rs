@@ -1726,7 +1726,10 @@ enum SlicePhase {
     AwaitingSnapshot,
     /// Actively buffering `SnapshotBegin` + `SnapshotChunk` frames until `SnapshotEnd`.
     StreamingSnapshot(Vec<ServerFrame>),
-    /// Authorized and caught up on live deltas.
+    /// Authorized with local rows, still applying the backlog the server sends after a
+    /// resume or a snapshot. Ends when `CaughtUp` arrives.
+    CatchingUp,
+    /// The server said `CaughtUp`: every later frame for the slice is live.
     Synced,
 }
 
@@ -1778,7 +1781,7 @@ impl SessionState {
     fn mark_subscribed(&mut self, sub: &SliceSubscription) {
         let phase = if self.grants.contains(&sub.slice) {
             if sub.cursor.is_some() {
-                SlicePhase::Synced
+                SlicePhase::CatchingUp
             } else {
                 SlicePhase::AwaitingSnapshot
             }
@@ -1858,6 +1861,14 @@ impl SessionState {
 
     fn on_snapshot_end(&mut self, slice: &SliceId) {
         if let Some(phase) = self.slices.get_mut(slice) {
+            *phase = SlicePhase::CatchingUp;
+        }
+    }
+
+    /// The server finished sending the backlog for `slice`. A slice still waiting for
+    /// authorization or a snapshot stays where it is.
+    fn on_caught_up(&mut self, slice: &SliceId) {
+        if let Some(phase @ SlicePhase::CatchingUp) = self.slices.get_mut(slice) {
             *phase = SlicePhase::Synced;
         }
     }
@@ -1884,7 +1895,7 @@ impl SessionState {
             } = *phase
             {
                 *phase = if resumed_from_cursor {
-                    SlicePhase::Synced
+                    SlicePhase::CatchingUp
                 } else {
                     SlicePhase::AwaitingSnapshot
                 };
@@ -4268,6 +4279,13 @@ async fn handle_server_frame(
             );
             None
         }
+        ServerFrame::CaughtUp { slice, .. } => {
+            // Earlier frames were applied in order before this one was read, so local SQLite
+            // already holds the whole backlog. Nothing to store; only the phase changes.
+            state.on_caught_up(&slice);
+            publish_connected_status(status_tx, state, None, None, false);
+            None
+        }
         other => {
             enum PostAction {
                 None,
@@ -4842,6 +4860,25 @@ mod tests {
         )
         .await
         .is_none());
+        // The snapshot is applied, but the slice is not synced until the server says so.
+        assert!(matches!(
+            state.slices.get(&slice_a),
+            Some(SlicePhase::CatchingUp)
+        ));
+        assert!(!state.synced_slices().contains(&slice_a));
+
+        assert!(handle_server_frame(
+            ServerFrame::CaughtUp {
+                slice: slice_a.clone(),
+                cursor: 10,
+            },
+            &actor_tx,
+            &status_tx,
+            None,
+            &mut state,
+        )
+        .await
+        .is_none());
         assert!(matches!(state.slices.get(&slice_a), Some(SlicePhase::Synced)));
         assert!(state.synced_slices().contains(&slice_a));
 
@@ -5005,19 +5042,32 @@ mod tests {
         // Server grants `s_resumed` and `s_cold`, omitting `s_denied`.
         state.on_ready(vec![s_resumed.clone(), s_cold.clone()]);
         assert!(!state.is_subscribed(&s_denied));
+        // A resumed slice has local rows but is still behind until `CaughtUp`.
         assert!(matches!(
             state.slices.get(&s_resumed),
-            Some(SlicePhase::Synced)
+            Some(SlicePhase::CatchingUp)
         ));
         assert!(matches!(
             state.slices.get(&s_cold),
             Some(SlicePhase::AwaitingSnapshot)
         ));
         assert!(!state.all_synced());
+        assert!(state.synced_slices().is_empty());
+
+        // `CaughtUp` for a slice still waiting on its snapshot changes nothing.
+        state.on_caught_up(&s_cold);
+        assert!(matches!(
+            state.slices.get(&s_cold),
+            Some(SlicePhase::AwaitingSnapshot)
+        ));
+
+        state.on_caught_up(&s_resumed);
         assert_eq!(state.synced_slices(), vec![s_resumed.clone()]);
 
-        // Snapshot completion transitions `s_cold` -> Synced, making the whole session Synced.
+        // Snapshot completion alone is not enough; `CaughtUp` makes the whole session Synced.
         state.on_snapshot_end(&s_cold);
+        assert!(!state.all_synced());
+        state.on_caught_up(&s_cold);
         assert!(state.all_synced());
 
         // Eviction + re-subscribe detection works cleanly.

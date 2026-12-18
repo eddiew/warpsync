@@ -219,6 +219,34 @@ impl HubState {
 
     /// Sends `frame` to `client_id` without blocking. If the client's bounded channel is full or
     /// closed, removes the client immediately so a slow consumer never causes unbounded buffering.
+    /// Completes a subscribe: registers `slice` for live fan-out, sends the `backlog`, then
+    /// tells the client it is caught up to the hub's watermark.
+    ///
+    /// Callers hold `pump_lock`, so no live `Tx` can land between the backlog and `CaughtUp`.
+    fn finish_subscribe(
+        &mut self,
+        counters: &HubCounters,
+        client_id: &str,
+        slice: &SliceId,
+        backlog: Vec<CommittedTx>,
+    ) {
+        self.add_subscription(client_id, slice.clone());
+        for tx in backlog {
+            if !self.try_send(counters, client_id, ServerFrame::Tx(tx)) {
+                return;
+            }
+        }
+        let cursor = self.watermark;
+        self.try_send(
+            counters,
+            client_id,
+            ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor,
+            },
+        );
+    }
+
     fn try_send(&mut self, counters: &HubCounters, client_id: &str, frame: ServerFrame) -> bool {
         let Some(handle) = self.clients.get(client_id) else {
             return false;
@@ -997,13 +1025,7 @@ impl AsyncSyncHub {
         if !eligible {
             return;
         }
-        state.add_subscription(client_id, slice.clone());
-
-        for tx in post_txs {
-            if !state.try_send(&self.counters, client_id, ServerFrame::Tx(tx)) {
-                return;
-            }
-        }
+        state.finish_subscribe(&self.counters, client_id, slice, post_txs);
     }
 
     async fn subscribe_with_cursor(&self, client_id: &str, slice: &SliceId, cursor: Cursor) {
@@ -1026,12 +1048,7 @@ impl AsyncSyncHub {
             if !eligible {
                 return;
             }
-            state.add_subscription(client_id, slice.clone());
-            for tx in txs {
-                if !state.try_send(&self.counters, client_id, ServerFrame::Tx(tx)) {
-                    return;
-                }
-            }
+            state.finish_subscribe(&self.counters, client_id, slice, txs);
             return;
         }
 
@@ -1047,12 +1064,7 @@ impl AsyncSyncHub {
                 if !eligible {
                     return;
                 }
-                state.add_subscription(client_id, slice.clone());
-                for tx in txs {
-                    if !state.try_send(&self.counters, client_id, ServerFrame::Tx(tx)) {
-                        return;
-                    }
-                }
+                state.finish_subscribe(&self.counters, client_id, slice, txs);
             }
             Err(SourceError::CursorExpired { .. }) => {
                 // Release `pump_lock` and delegate to `subscribe_with_snapshot(..., true)` so
@@ -1292,6 +1304,16 @@ impl AsyncSyncHub {
                                     &cid,
                                     snap,
                                     self.config.snapshot_chunk_size,
+                                );
+                                // The snapshot was read after the watermark moved, so the
+                                // client is caught up as soon as it has applied it.
+                                state.try_send(
+                                    &self.counters,
+                                    &cid,
+                                    ServerFrame::CaughtUp {
+                                        slice: slice.clone(),
+                                        cursor: snap.cursor,
+                                    },
                                 );
                             }
                             Some(Err(err)) => {
@@ -1745,6 +1767,14 @@ mod tests {
             vec![SliceSubscription::new(slice.clone(), Some(0))],
         )
         .await;
+        // Both were already up to date, so each subscribe ends with `CaughtUp` straight away.
+        assert_eq!(
+            fast_conn.rx.recv().await,
+            Some(ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor: 0
+            })
+        );
 
         // Commit 5 transactions one by one while `fast` drains each tx and `slow` never drains.
         for i in 1..=5 {
@@ -1818,6 +1848,15 @@ mod tests {
         }
         adapter.write().prune_before(2);
 
+        // The subscribe itself found nothing to send.
+        assert_eq!(
+            conn.rx.recv().await,
+            Some(ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor: 0
+            })
+        );
+
         hub.pump_once().await.unwrap();
 
         assert_eq!(
@@ -1839,6 +1878,14 @@ mod tests {
             }
         }
         assert_eq!(rows_seen, 3);
+        // A forced resync ends with `CaughtUp` too, at the snapshot's cursor.
+        assert_eq!(
+            conn.rx.recv().await,
+            Some(ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor: 3
+            })
+        );
         let m = hub.metrics();
         assert_eq!(m.resyncs_triggered_total, 1);
         assert_eq!(m.snapshots_served_total, 1);
@@ -1921,6 +1968,15 @@ mod tests {
             vec![SliceSubscription::new(s1.clone(), Some(0))],
         )
         .await;
+        // Drain the `CaughtUp` for each of c1's and c2's two slices; c3 stays undrained.
+        for conn in [&mut c1, &mut c2] {
+            for _ in 0..2 {
+                assert!(matches!(
+                    conn.rx.recv().await,
+                    Some(OutboundFrame::Frame(ServerFrame::CaughtUp { .. }))
+                ));
+            }
+        }
         assert_index_consistent(&hub);
         assert_eq!(hub.metrics().active_subscriptions, 5);
 
@@ -1942,9 +1998,14 @@ mod tests {
             vec![SliceSubscription::new(s1.clone(), Some(0))],
         )
         .await;
+        assert!(matches!(
+            c1_new.rx.recv().await,
+            Some(OutboundFrame::Frame(ServerFrame::CaughtUp { .. }))
+        ));
         assert_index_consistent(&hub);
 
-        // 3. Slow consumer eviction (`c3` never drained Ready, capacity=2 -> 2 txs evict it).
+        // 3. Slow consumer eviction (`c3` never drained Ready or CaughtUp, capacity=2 -> the
+        //    next tx evicts it).
         for i in 1..=2 {
             adapter.write().commit_immediate(
                 s1.clone(),
@@ -2027,6 +2088,10 @@ mod tests {
                 vec![SliceSubscription::new(hot_slice.clone(), Some(0))],
             )
             .await;
+            assert!(matches!(
+                conn.rx.recv().await,
+                Some(OutboundFrame::Frame(ServerFrame::CaughtUp { .. }))
+            ));
             hot_conns.push(conn);
         }
 
@@ -2043,6 +2108,10 @@ mod tests {
                 vec![SliceSubscription::new(cold_slice.clone(), Some(0))],
             )
             .await;
+            assert!(matches!(
+                conn.rx.recv().await,
+                Some(OutboundFrame::Frame(ServerFrame::CaughtUp { .. }))
+            ));
             cold_conns.push(conn);
         }
 
@@ -2198,6 +2267,14 @@ mod tests {
             conn.rx.recv().await,
             Some(ServerFrame::Tx(tx)) if tx.cursor == 1
         ));
+        // The backlog is followed by `CaughtUp` at the hub's watermark.
+        assert_eq!(
+            conn.rx.recv().await,
+            Some(ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor: 1
+            })
+        );
         assert_eq!(
             tail_calls.load(Ordering::SeqCst),
             1,

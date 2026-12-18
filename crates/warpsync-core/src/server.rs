@@ -110,12 +110,14 @@ impl<S: ChangeSource> SyncHub<S> {
                         for tx in txs {
                             self.push_frame(client_id, ServerFrame::Tx(tx));
                         }
+                        self.push_caught_up(client_id, &sub.slice, self.watermark);
                     } else {
                         match self.source.read_changes(&sub.slice, cursor, 10_000) {
                             Ok(txs) => {
                                 for tx in txs {
                                     self.push_frame(client_id, ServerFrame::Tx(tx));
                                 }
+                                self.push_caught_up(client_id, &sub.slice, self.watermark);
                             }
                             Err(SourceError::CursorExpired { .. }) => {
                                 self.push_frame(
@@ -266,6 +268,7 @@ impl<S: ChangeSource> SyncHub<S> {
                         settled_request_ids: snapshot.settled_request_ids,
                     },
                 );
+                self.push_caught_up(client_id, slice, snapshot.cursor);
             }
             Err(err) => {
                 self.push_frame(
@@ -294,6 +297,17 @@ impl<S: ChangeSource> SyncHub<S> {
             .cloned()
             .collect();
         Some(txs)
+    }
+
+    /// Marks the end of a subscription's backlog: later frames for `slice` are live.
+    fn push_caught_up(&mut self, client_id: &str, slice: &SliceId, cursor: Cursor) {
+        self.push_frame(
+            client_id,
+            ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor,
+            },
+        );
     }
 
     fn push_frame(&mut self, client_id: &str, frame: ServerFrame) {

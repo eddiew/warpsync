@@ -2577,3 +2577,86 @@ async fn concurrent_wal_torture_stress_test_preserves_sqlite_integrity() {
     client.shutdown().await.unwrap();
     server.shutdown(&["client-torture"]).await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// A resumed slice is not "synced" until the server's backlog has been applied.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wait_synced_after_reconnect_waits_for_the_backlog() {
+    const BACKLOG: usize = 400;
+
+    let dir = TempDir::new().unwrap();
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(dir.path().join("catch_up.sqlite")),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap();
+
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new("workspace:catch-up");
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "seed".into(),
+            row: task_row("seed", "Seed", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start("127.0.0.1:0".parse().unwrap(), adapter.clone(), auth.clone())
+        .await;
+    let token = auth
+        .sign_for_duration("user-catch-up", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let mut sync_cfg = SyncSessionConfig::new(
+        server.ws_url(),
+        "client-catch-up",
+        Arc::new(StaticTokenProvider::new(token, vec![slice.clone()])),
+    );
+    sync_cfg.initial_slices = vec![slice.clone()];
+
+    let count_tasks = |client: WarpSyncClient| async move {
+        client
+            .query_raw("SELECT COUNT(*) FROM tasks", &[])
+            .await
+            .unwrap()
+            .rows[0][0]
+            .as_i64()
+            .unwrap()
+    };
+
+    // Cold sync: one row.
+    client.connect_sync(sync_cfg.clone()).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(count_tasks(client.clone()).await, 1);
+
+    // Go offline and let the server move well ahead.
+    client.disconnect_sync().await.unwrap();
+    for i in 0..BACKLOG {
+        adapter.write().commit_immediate(
+            slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: format!("b{i}"),
+                row: task_row(&format!("b{i}"), "Backlog", false),
+            }],
+        );
+    }
+
+    // Reconnect. The slice resumes from its cursor, so no snapshot marks the end of catch-up.
+    // `wait_synced` must still hold until every missed change is in local SQLite.
+    client.connect_sync(sync_cfg).await.unwrap();
+    client.wait_synced(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(count_tasks(client.clone()).await, 1 + BACKLOG as i64);
+    assert_eq!(client.status().synced_slices, vec![slice.clone()]);
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-catch-up"]).await;
+}

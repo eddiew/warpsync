@@ -348,18 +348,20 @@ async fn trigger_listen_notify_wakes_server_without_http_wakeup_and_priority_ord
 
     let mut begin_order: Vec<SliceId> = Vec::new();
     let mut end_order: Vec<SliceId> = Vec::new();
-    let mut completed = 0usize;
-    while completed < 3 {
+    let mut caught_up_order: Vec<SliceId> = Vec::new();
+    while caught_up_order.len() < 3 {
         match recv_server_frame(&mut ws).await {
             ServerFrame::SnapshotBegin { slice, .. } => begin_order.push(slice),
             ServerFrame::SnapshotChunk { .. } => {}
-            ServerFrame::SnapshotEnd { slice, .. } => {
-                end_order.push(slice);
-                completed += 1;
-            }
+            ServerFrame::SnapshotEnd { slice, .. } => end_order.push(slice),
+            ServerFrame::CaughtUp { slice, .. } => caught_up_order.push(slice),
             other => panic!("unexpected frame during priority snapshots: {other:?}"),
         }
     }
+    assert_eq!(
+        caught_up_order, end_order,
+        "each snapshot is followed by its own CaughtUp before the next slice starts"
+    );
 
     assert_eq!(
         begin_order,

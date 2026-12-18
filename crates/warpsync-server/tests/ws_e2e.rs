@@ -375,6 +375,13 @@ async fn cold_snapshot_chunking_and_fast_wakeup_live_delivery() {
     }
     assert_eq!(chunk_sizes, vec![2, 2, 1]);
     assert_eq!(total_rows, 5);
+    assert_eq!(
+        recv_frame(&mut ws).await,
+        ServerFrame::CaughtUp {
+            slice: slice.clone(),
+            cursor: seed_cursor,
+        }
+    );
 
     // Perform a live commit and nudge via POST /internal/wakeup; assert < 200ms delivery.
     let live_cursor = server.adapter.write().commit_immediate(
@@ -628,6 +635,15 @@ async fn internal_revoke_delivers_slice_revoked_immediately() {
             },
         )
         .await;
+        for slice in [&ws1, &ws2] {
+            assert_eq!(
+                recv_frame(ws).await,
+                ServerFrame::CaughtUp {
+                    slice: slice.clone(),
+                    cursor: 0,
+                }
+            );
+        }
     }
 
     // Give subscribe a brief moment to register on server before revoking.
@@ -832,7 +848,13 @@ async fn cached_authorizer_concurrent_multi_slice_and_revoke_cache_invalidation(
 
     // Expected frames: Ready (with s1..s4), SliceRevoked(s_denied_cursor), Error(auth_error),
     // 4x (SnapshotBegin + SnapshotEnd), and Error(forbidden_slice for s_denied_cold).
-    while !(saw_ready && saw_revoked_cursor && saw_auth_error && saw_forbidden_cold && snap_ends == 4)
+    let mut caught_ups = 0;
+    while !(saw_ready
+        && saw_revoked_cursor
+        && saw_auth_error
+        && saw_forbidden_cold
+        && snap_ends == 4
+        && caught_ups == 4)
     {
         match recv_frame(&mut ws).await {
             ServerFrame::Ready { slices_granted, .. } => {
@@ -851,6 +873,9 @@ async fn cached_authorizer_concurrent_multi_slice_and_revoke_cache_invalidation(
             ServerFrame::SnapshotBegin { .. } => {}
             ServerFrame::SnapshotEnd { .. } => {
                 snap_ends += 1;
+            }
+            ServerFrame::CaughtUp { .. } => {
+                caught_ups += 1;
             }
             other => panic!("unexpected frame: {other:?}"),
         }
@@ -895,6 +920,13 @@ async fn cached_authorizer_concurrent_multi_slice_and_revoke_cache_invalidation(
         ServerFrame::Ready { slices_granted, .. } => assert_eq!(slices_granted, vec![s1.clone()]),
         other => panic!("expected cached Ready for s1, got {other:?}"),
     }
+    assert_eq!(
+        recv_frame(&mut ws2).await,
+        ServerFrame::CaughtUp {
+            slice: s1.clone(),
+            cursor: 0,
+        }
+    );
     assert_eq!(
         inner.calls.load(Ordering::SeqCst),
         7,

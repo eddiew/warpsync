@@ -440,6 +440,9 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
             break;
         }
     }
+    let caught_up = recv_server_frame(&mut ws).await;
+    assert!(matches!(caught_up, ServerFrame::CaughtUp { ref slice, .. } if slice == &ws_slice));
+    client.apply_frame(caught_up).unwrap();
     assert!(chunk_count >= 8, "expected >=8 chunks, got {chunk_count}");
     assert_eq!(client.read_all_rows().unwrap().len(), 15);
     // Reactive query fired with the 7 open (odd-indexed) tasks!
@@ -637,6 +640,9 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
             break;
         }
     }
+    let caught_up2 = recv_server_frame(&mut ws2).await;
+    assert!(matches!(caught_up2, ServerFrame::CaughtUp { ref slice, .. } if slice == &ws_slice));
+    client2.apply_frame(caught_up2).unwrap();
     assert!(saw_resync, "expected ResyncRequired after outbox prune");
     // Even though `sync_outbox` was pruned past `offline_xid`, `sync_settled_requests` kept
     // `offline_rid`, so `SnapshotEnd` cleared `_sync_pending` atomically and revealed the
