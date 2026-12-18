@@ -13,7 +13,7 @@
 2. **Postgres → SQLite table mapping.** Server and client each own their half of the mapping:
    - **Server (`warpsync.json`):** Declares which Postgres tables, columns, SQL expressions, and `filter_sql` rows belong to each slice. Managed statement-level triggers capture committed changes into `sync_outbox` and emit rows under `target_table` (defaults to the Postgres table name; use it to rename or vertically split one Postgres table into multiple logical tables).
    - **Client (`SchemaDef`):** Declares the local typed SQLite tables (matching `target_table` 1:1), column types, secondary indexes, optional `source_name` column aliases (e.g. `snake_case` → `camelCase`), and `sliceTables`. Keeping this schema explicit on the client enables offline cold start (`openLocal`) and safe expand/contract rollouts where older clients ignore newly added server columns.
-3. **Reads are local; writes stay in your API.** Clients read directly from local SQLite. To write, the client records an optimistic overlay tagged with a `requestId` and calls your normal API endpoint. Your API validates and commits to Postgres with `withRequestId`, triggers append the committed transaction to `sync_outbox`, `warpsync-server` streams it over WebSocket, and the client atomically settles the overlay.
+3. **Reads are local; writes stay in your API.** Clients read directly from local SQLite. To write, the client applies the edit locally, tagged with a `requestId`, and queues it; your send handler calls your normal API endpoint. Your API validates and commits to Postgres with `withRequestId`, triggers append the committed transaction to `sync_outbox`, `warpsync-server` streams it over WebSocket, and the client atomically settles the overlay.
 
 ## Install
 
@@ -261,37 +261,84 @@ export function useQuery<Q extends CompilableKyselyQuery<any>>(
 }
 ```
 
-## 6. Optimistic Writes
+## 6. Writes
+
+A write has two halves. `mutate` applies the edit to local SQLite at once and puts it in a queue. Your `onSend` handler takes edits from the queue and sends them to your API.
+
+Register the handler once, at startup:
+
+```ts
+client.onSend(async (mutation) => {
+  const res = await fetch('https://api.example.com/commands', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ requestId: mutation.request_id, ...mutation.payload }),
+  });
+  if (res.status >= 400 && res.status < 500) return 'rejected'; // rolled back locally
+  if (!res.ok) return 'retry'; // tried again later; so is a thrown network error
+});
+```
+
+Then make edits anywhere:
 
 ```ts
 import { randomUUID } from 'node:crypto';
 import { sync } from './sync-schema';
 
-const requestId = randomUUID();
 const taskId = randomUUID();
 
-await client.mutateOptimistic(requestId, sync.sliceId('workspace', 'ws1'), [
-  sync.upsert('tasks', taskId, {
-    workspaceId: 'ws1',
-    title: 'Ship WarpSync docs',
-    done: false,
-    priority: 1,
-  }),
-]);
-
-const res = await fetch('https://api.example.com/tasks', {
-  method: 'POST',
-  headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ requestId, id: taskId, workspaceId: 'ws1', title: 'Ship WarpSync docs' }),
+await client.mutate({
+  slice: sync.sliceId('workspace', 'ws1'),
+  ops: [
+    sync.upsert('tasks', taskId, {
+      workspaceId: 'ws1',
+      title: 'Ship WarpSync docs',
+      done: false,
+      priority: 1,
+    }),
+  ],
+  payload: { type: 'createTask', id: taskId, workspaceId: 'ws1', title: 'Ship WarpSync docs' },
 });
-
-// Roll back on 4xx. Keep pending on network errors so a retry can settle it.
-if (res.status >= 400 && res.status < 500) {
-  await client.rejectMutation(requestId);
-}
 ```
 
-When the committed transaction carrying `request_id` arrives (or a snapshot lists it in `settled_request_ids`), SQLite clears the overlay and rebases remaining in-flight writes atomically.
+`ops` is what the user sees now. `payload` is what your API needs. `mutate` returns the request ID.
+
+What the queue does:
+
+- **It survives restarts.** Edits made offline are sent when the app is next online.
+- **It waits for the slice to catch up.** An edit is handed to `onSend` only while its slice is connected and has every change the server had. A slice that is behind does not hold back the others.
+- **It sends one edit at a time, oldest first.** Failed sends are retried, from half a second apart up to thirty.
+- **It may send an edit twice** if the app quits mid-send. Have your API treat a repeated `requestId` as already done.
+
+An accepted edit stays visible until the committed transaction carrying its `request_id` syncs back (or a snapshot lists it in `settled_request_ids`). So the API must commit with `withRequestId`. `client.pendingMutations()` lists what has not settled.
+
+### Conflicts
+
+Two people can edit the same row while one of them is offline. WarpSync does not pick a winner. It gives your handler what it needs to decide, and your API has the final say.
+
+Each mutation carries `before`: for each op, the values the user saw for the fields that op changes. The handler also gets `current`: the server's values for the same fields now. If they differ, someone else changed the row in the meantime.
+
+```ts
+client.onSend(async (mutation) => {
+  const stale =
+    mutation.current && JSON.stringify(mutation.current) !== JSON.stringify(mutation.before);
+  if (stale && mutation.payload.type === 'renameTask') return 'rejected'; // keep their edit
+  // ...send as above, passing mutation.before along
+});
+```
+
+That check saves a round trip, but it cannot be the last word: two devices can both be caught up and send at the same moment. Close the gap in the API with the same `before` values:
+
+```sql
+UPDATE tasks SET title = $new WHERE id = $id AND title = $before;
+-- zero rows updated: someone got there first. Answer 409 and the edit is rolled back.
+```
+
+Without such a check, the last write to reach Postgres wins.
+
+`current` is `null` when an earlier edit still in the queue touches the same row, since the server's copy cannot include that edit yet. Field names in `before` and `current` are the local column names.
+
+`mutateOptimistic(requestId, slice, ops)` and `rejectMutation(requestId)` still work if you would rather send writes yourself. If an `onSend` handler is registered, those edits reach it too, with a `null` payload; return nothing for them.
 
 ## 7. Offline Startup, Local Tables, and Transactions
 

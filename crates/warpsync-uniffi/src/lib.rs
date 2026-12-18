@@ -1,6 +1,7 @@
 //! UniFFI mobile bindings (Swift/iOS & Kotlin/Android) for WarpSync.
 
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -10,9 +11,9 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    ChannelEvent, ChannelHandle, ClientError, LocalClientConfig, LocalWriteResult, ReadTxHandle,
-    SliceHandle, SliceOptions, StaticTokenProvider, SyncSessionConfig, WarpSyncClient,
-    WarpSyncClientConfig, WriteTxHandle, DEFAULT_READ_POOL_SIZE,
+    ChannelEvent, ChannelHandle, ClientError, LocalClientConfig, LocalWriteResult, MutationOutcome,
+    ReadTxHandle, SliceHandle, SliceOptions, StaticTokenProvider, SyncSessionConfig,
+    WarpSyncClient, WarpSyncClientConfig, WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
 use warpsync_protocol::{RequestId, RowOp, SliceId};
 use warpsync_sqlite::{SchemaDef, SchemaDiffReport, SqlValue};
@@ -28,6 +29,17 @@ pub enum MobileSyncError {
     Client { msg: String },
     #[error("client is closed")]
     Closed,
+}
+
+/// What happened when the app sent a mutation to its server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobileMutationOutcome {
+    /// The server took the write. The local edit stays until the change syncs back.
+    Accepted,
+    /// The server refused the write. The local edit is rolled back.
+    Rejected,
+    /// The server could not be reached, or failed. The mutation is handed out again later.
+    Retry,
 }
 
 /// Connection and runtime configuration passed from Swift or Kotlin into
@@ -1380,24 +1392,99 @@ impl WarpSyncMobileClient {
         }
     }
 
-    /// Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
+    /// Applies the ops to local SQLite at once and queues the mutation, with no payload.
     pub fn mutate_optimistic(
         &self,
         request_id: String,
         slice: String,
         ops_json: String,
     ) -> Result<(), MobileSyncError> {
+        self.mutate(request_id, slice, ops_json, None)
+    }
+
+    /// Applies the ops to local SQLite at once and queues the mutation for sending.
+    ///
+    /// `payload_json` is whatever the app's sender needs to make the real write. It comes back
+    /// from [`Self::next_mutation`].
+    pub fn mutate(
+        &self,
+        request_id: String,
+        slice: String,
+        ops_json: String,
+        payload_json: Option<String>,
+    ) -> Result<(), MobileSyncError> {
         let row_ops: Vec<RowOp> = serde_json::from_str(&ops_json).map_err(|err| {
             MobileSyncError::InvalidInput {
                 msg: format!("invalid ops_json: {err}"),
             }
         })?;
-        self.block_on(self.client.mutate_optimistic(
+        let payload: Option<JsonValue> = payload_json
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|err| MobileSyncError::InvalidInput {
+                msg: format!("invalid payload_json: {err}"),
+            })?
+            .filter(|value: &JsonValue| !value.is_null());
+        self.block_on(self.client.mutate(
             RequestId::new(request_id),
             SliceId::new(slice),
             row_ops,
+            payload,
         ))
         .map_err(client_err)
+    }
+
+    /// Every mutation that has not settled yet, oldest first, as a JSON array.
+    pub fn pending_mutations(&self) -> Result<String, MobileSyncError> {
+        let pending = self
+            .block_on(self.client.pending_mutations())
+            .map_err(client_err)?;
+        serde_json::to_string(&pending).map_err(|err| MobileSyncError::Client {
+            msg: format!("failed to serialize pending mutations: {err}"),
+        })
+    }
+
+    /// Blocks until there is a mutation to send, and returns it as JSON: the oldest one whose
+    /// slice is caught up. Returns `None` when [`Self::stop_sending`] is called while waiting.
+    ///
+    /// Call this in a loop on a background thread. Send the mutation to your server, then
+    /// report the result with [`Self::complete_mutation`] to let the next one out.
+    pub fn next_mutation(&self) -> Result<Option<String>, MobileSyncError> {
+        let Some(next) = self
+            .block_on(self.client.next_mutation())
+            .map_err(client_err)?
+        else {
+            return Ok(None);
+        };
+        serde_json::to_string(&next)
+            .map(Some)
+            .map_err(|err| MobileSyncError::Client {
+                msg: format!("failed to serialize mutation: {err}"),
+            })
+    }
+
+    /// Reports what happened to a mutation from [`Self::next_mutation`].
+    pub fn complete_mutation(
+        &self,
+        request_id: String,
+        outcome: MobileMutationOutcome,
+    ) -> Result<(), MobileSyncError> {
+        let outcome = match outcome {
+            MobileMutationOutcome::Accepted => MutationOutcome::Accepted,
+            MobileMutationOutcome::Rejected => MutationOutcome::Rejected,
+            MobileMutationOutcome::Retry => MutationOutcome::Retry,
+        };
+        self.block_on(
+            self.client
+                .complete_mutation(&RequestId::new(request_id), outcome),
+        )
+        .map_err(client_err)
+    }
+
+    /// Releases a blocked [`Self::next_mutation`] and returns an uncompleted mutation to the
+    /// queue.
+    pub fn stop_sending(&self) {
+        self.client.stop_sending();
     }
 
     /// Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
@@ -1727,6 +1814,52 @@ mod tests {
         client
             .reject_mutation("req-1".to_string())
             .expect("reject_mutation");
+        assert_eq!(client.pending_count().unwrap(), 0);
+
+        // `mutate` queues the payload with the edit, and the queue is readable as JSON.
+        let ops = serde_json::json!([{
+            "op": "patch",
+            "table": "tasks",
+            "id": "t1",
+            "fields": { "title": "Queued" }
+        }])
+        .to_string();
+        assert!(matches!(
+            client.mutate(
+                "req-bad-payload".to_string(),
+                "workspace:ws1".to_string(),
+                ops.clone(),
+                Some("not-json".to_string())
+            ),
+            Err(MobileSyncError::InvalidInput { .. })
+        ));
+        client
+            .mutate(
+                "req-2".to_string(),
+                "workspace:ws1".to_string(),
+                ops,
+                Some(r#"{"kind":"rename"}"#.to_string()),
+            )
+            .expect("mutate");
+        let pending: serde_json::Value =
+            serde_json::from_str(&client.pending_mutations().unwrap()).unwrap();
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        assert_eq!(pending[0]["request_id"], "req-2");
+        assert_eq!(pending[0]["payload"]["kind"], "rename");
+        assert_eq!(pending[0]["acked"], false);
+
+        // Offline, nothing is handed out: `next_mutation` blocks until `stop_sending`.
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| client.next_mutation());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!waiter.is_finished());
+            client.stop_sending();
+            assert_eq!(waiter.join().unwrap().unwrap(), None);
+        });
+
+        client
+            .complete_mutation("req-2".to_string(), MobileMutationOutcome::Rejected)
+            .expect("complete_mutation");
         assert_eq!(client.pending_count().unwrap(), 0);
 
         // Idempotent schema apply and slice helpers.

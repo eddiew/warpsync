@@ -10,8 +10,8 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use warpsync_client::{
     AuthSession, ClientError, ConnectionState, FnTokenProvider, LocalClientConfig,
-    QuerySubscription, SliceOptions, StaticTokenProvider, SyncSessionConfig, TableChangeEvent,
-    WarpSyncClient, WarpSyncClientConfig,
+    MutationOutcome, QuerySubscription, SliceOptions, StaticTokenProvider, SyncSessionConfig,
+    TableChangeEvent, WarpSyncClient, WarpSyncClientConfig,
 };
 use warpsync_protocol::{
     AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RequestId, RowMap, RowOp, SliceId,
@@ -2659,4 +2659,257 @@ async fn wait_synced_after_reconnect_waits_for_the_backlog() {
 
     client.shutdown().await.unwrap();
     server.shutdown(&["client-catch-up"]).await;
+}
+
+/// A local client, a server holding one seeded task, and the config that connects them.
+async fn send_queue_fixture(
+    name: &str,
+) -> (
+    TempDir,
+    WarpSyncClient,
+    InMemorySourceAdapter,
+    TestServer,
+    SyncSessionConfig,
+    SliceId,
+) {
+    let dir = TempDir::new().unwrap();
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(dir.path().join("send_queue.sqlite")),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap();
+
+    let adapter = SyncSourceAdapter::in_memory();
+    let slice = SliceId::new(format!("workspace:{name}"));
+    adapter.write().commit_immediate(
+        slice.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "seed".into(),
+            row: task_row("seed", "Seed", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start("127.0.0.1:0".parse().unwrap(), adapter.clone(), auth.clone())
+        .await;
+    let token = auth
+        .sign_for_duration(name, std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let mut sync_cfg = SyncSessionConfig::new(
+        server.ws_url(),
+        name,
+        Arc::new(StaticTokenProvider::new(token, vec![slice.clone()])),
+    );
+    sync_cfg.initial_slices = vec![slice.clone()];
+    (dir, client, adapter, server, sync_cfg, slice)
+}
+
+fn rename(id: &str, title: &str) -> Vec<RowOp> {
+    let mut fields = RowMap::new();
+    fields.insert("title".into(), json!(title));
+    vec![RowOp::Patch {
+        table: "tasks".into(),
+        id: id.into(),
+        fields,
+    }]
+}
+
+async fn title_of(client: &WarpSyncClient, id: &str) -> serde_json::Value {
+    client
+        .query_raw("SELECT title FROM tasks WHERE id = ?1", &[json!(id)])
+        .await
+        .unwrap()
+        .rows[0][0]
+        .clone()
+}
+
+#[tokio::test]
+async fn offline_mutation_is_sent_only_after_the_slice_catches_up() {
+    const BACKLOG: usize = 300;
+    let (_dir, client, adapter, server, sync_cfg, slice) = send_queue_fixture("send-offline").await;
+
+    client.connect_sync(sync_cfg.clone()).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    client.disconnect_sync().await.unwrap();
+
+    // Offline, the user renames the task. Meanwhile someone else renames it on the server,
+    // followed by a long run of other changes.
+    client
+        .mutate(
+            RequestId::new("rename-1"),
+            slice.clone(),
+            rename("seed", "Mine"),
+            Some(json!({"op": "rename", "to": "Mine"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(title_of(&client, "seed").await, json!("Mine"));
+    adapter
+        .write()
+        .commit_immediate(slice.clone(), None, rename("seed", "Theirs"));
+    for i in 0..BACKLOG {
+        adapter.write().commit_immediate(
+            slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: format!("b{i}"),
+                row: task_row(&format!("b{i}"), "Backlog", false),
+            }],
+        );
+    }
+
+    // Nothing is handed out while offline.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), client.next_mutation())
+            .await
+            .is_err()
+    );
+
+    client.connect_sync(sync_cfg).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(10), client.next_mutation())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // By the time the mutation comes out, every missed change is already local.
+    let count = client
+        .query_raw("SELECT COUNT(*) FROM tasks", &[])
+        .await
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    assert_eq!(count, 1 + BACKLOG as i64);
+
+    assert_eq!(out.mutation.request_id, RequestId::new("rename-1"));
+    assert_eq!(out.mutation.payload, Some(json!({"op": "rename", "to": "Mine"})));
+    let title = |value: &str| {
+        let mut fields = RowMap::new();
+        fields.insert("title".into(), json!(value));
+        Some(vec![Some(fields)])
+    };
+    // The sender can see the conflict: the user edited "Seed", the server now says "Theirs".
+    assert_eq!(out.mutation.before, title("Seed"));
+    assert_eq!(out.current, title("Theirs"));
+    // The user's own edit is still what they see.
+    assert_eq!(title_of(&client, "seed").await, json!("Mine"));
+
+    // The app's server refuses the stale write, and the edit is rolled back.
+    client
+        .complete_mutation(&out.mutation.request_id, MutationOutcome::Rejected)
+        .await
+        .unwrap();
+    assert_eq!(title_of(&client, "seed").await, json!("Theirs"));
+    assert_eq!(client.status().pending_mutations, 0);
+    assert!(client.pending_mutations().await.unwrap().is_empty());
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["send-offline"]).await;
+}
+
+#[tokio::test]
+async fn send_queue_hands_out_one_at_a_time_retries_and_settles() {
+    let (_dir, client, adapter, server, sync_cfg, slice) = send_queue_fixture("send-order").await;
+    client.connect_sync(sync_cfg).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    let first = RequestId::new("first");
+    let second = RequestId::new("second");
+    client
+        .mutate(first.clone(), slice.clone(), rename("seed", "One"), Some(json!(1)))
+        .await
+        .unwrap();
+    client
+        .mutate(second.clone(), slice.clone(), rename("seed", "Two"), Some(json!(2)))
+        .await
+        .unwrap();
+
+    let next = |client: WarpSyncClient| async move {
+        tokio::time::timeout(Duration::from_secs(5), client.next_mutation())
+            .await
+            .expect("timed out waiting for the next mutation")
+            .unwrap()
+    };
+    let held_back = |client: WarpSyncClient| async move {
+        tokio::time::timeout(Duration::from_millis(150), client.next_mutation())
+            .await
+            .is_err()
+    };
+
+    let out = next(client.clone()).await.unwrap();
+    assert_eq!(out.mutation.request_id, first);
+    // The second waits until the first is completed.
+    assert!(held_back(client.clone()).await);
+
+    // The send fails. The same mutation comes out again, after a pause.
+    let started = Instant::now();
+    client
+        .complete_mutation(&first, MutationOutcome::Retry)
+        .await
+        .unwrap();
+    let out = next(client.clone()).await.unwrap();
+    assert_eq!(out.mutation.request_id, first);
+    assert!(started.elapsed() >= Duration::from_millis(450));
+
+    // The server takes it. The edit stays visible and pending, but is not sent again.
+    client
+        .complete_mutation(&first, MutationOutcome::Accepted)
+        .await
+        .unwrap();
+    let pending = client.pending_mutations().await.unwrap();
+    assert_eq!(
+        pending.iter().map(|m| m.acked).collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert_eq!(client.status().pending_mutations, 2);
+
+    let out = next(client.clone()).await.unwrap();
+    assert_eq!(out.mutation.request_id, second);
+    // It edits the row the first one edited, so the server's copy is not known yet.
+    assert_eq!(out.current, None);
+
+    // Both writes sync back. The second settles before the app reports on it, which is fine.
+    adapter
+        .write()
+        .commit_immediate(slice.clone(), Some(first.clone()), rename("seed", "One"));
+    adapter
+        .write()
+        .commit_immediate(slice.clone(), Some(second.clone()), rename("seed", "Two"));
+    let status_client = client.clone();
+    wait_until(Duration::from_secs(5), move || {
+        status_client.status().pending_mutations == 0
+    })
+    .await;
+    client
+        .complete_mutation(&second, MutationOutcome::Accepted)
+        .await
+        .unwrap();
+    assert_eq!(title_of(&client, "seed").await, json!("Two"));
+
+    // The queue is empty. A waiting sender is released by `stop_sending`.
+    let waiter = tokio::spawn({
+        let client = client.clone();
+        async move { client.next_mutation().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    client.stop_sending();
+    assert!(waiter.await.unwrap().unwrap().is_none());
+
+    // A waiting sender also ends when the client shuts down.
+    let waiter = tokio::spawn({
+        let client = client.clone();
+        async move { client.next_mutation().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.shutdown().await.unwrap();
+    assert!(matches!(waiter.await.unwrap(), Err(ClientError::Closed)));
+    server.shutdown(&["send-order"]).await;
 }

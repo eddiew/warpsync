@@ -74,6 +74,54 @@ export interface SyncStatus {
   last_error: string | null;
 }
 
+/** A local edit that has not settled yet. */
+export interface PendingMutation<P = unknown> {
+  request_id: string;
+  slice: string;
+  ops: RowOp[];
+  /** What `mutate` was given, or `null`. */
+  payload: P | null;
+  created_at_ms: number;
+  /** `true` once the server took the write. The edit stays until the change syncs back. */
+  acked: boolean;
+  /**
+   * What the user saw when they made the edit: for each op, the old values of the fields it
+   * changes (`null` if the row did not exist; the whole row for a delete). `null` if the
+   * mutation was made before its slice had synced.
+   */
+  before: Array<RowMap | null> | null;
+}
+
+/** A mutation handed to the `onSend` handler. */
+export interface OutgoingMutation<P = unknown> extends PendingMutation<P> {
+  /**
+   * The server's values for the same fields as `before`, as of now. Where they differ from
+   * `before`, someone else changed the row since the user made the edit. `null` when an
+   * earlier pending mutation touches the same row, so the server's copy is not yet known.
+   */
+  current: Array<RowMap | null> | null;
+}
+
+export type SendResult = 'accepted' | 'rejected' | 'retry';
+
+export type SendHandler<P = unknown> = (
+  mutation: OutgoingMutation<P>,
+) => SendResult | void | Promise<SendResult | void>;
+
+export interface OnSendOptions {
+  /** Called when the handler throws. The mutation is retried. Defaults to `console.error`. */
+  onError?: (error: unknown, mutation: OutgoingMutation) => void;
+}
+
+export interface MutateOptions {
+  slice: string;
+  ops: RowOp[];
+  /** Whatever the `onSend` handler needs to make the real write. Must be JSON. */
+  payload?: unknown;
+  /** Defaults to a new UUID. Tag the server's transaction with it so the edit can settle. */
+  requestId?: string;
+}
+
 export type SqlParam = string | number | boolean | null | undefined;
 
 export interface ConnectOptions {
@@ -260,6 +308,11 @@ export declare class NativeWarpSyncClient {
   beginWriteTx(): Promise<NativeWriteTx>;
   beginReadTx(): Promise<NativeReadTx>;
   mutateOptimistic(requestId: string, slice: string, ops: RowOp[]): Promise<void>;
+  mutate(requestId: string, slice: string, ops: RowOp[], payload?: unknown): Promise<void>;
+  pendingMutations(): Promise<PendingMutation[]>;
+  nextMutation(): Promise<OutgoingMutation | null>;
+  completeMutation(requestId: string, outcome: SendResult): Promise<void>;
+  stopSending(): void;
   rejectMutation(requestId: string): Promise<void>;
   setSlices(slices: string[]): Promise<void>;
   applySchema(schema: SchemaDef): Promise<SchemaDiffReport>;
@@ -322,7 +375,22 @@ export declare class WarpSyncClient {
   executeUncheckedMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
   beginWriteTx(): Promise<WriteTransactionHandle>;
   beginReadTx(): Promise<ReadTransactionHandle>;
+  /**
+   * Applies `ops` locally at once and queues the mutation for the `onSend` handler.
+   * Resolves to its request ID.
+   */
+  mutate(options: MutateOptions): Promise<string>;
+  /** Same as `mutate` with no payload and a request ID chosen by the caller. */
   mutateOptimistic(requestId: string, slice: string, ops: RowOp[]): Promise<void>;
+  /**
+   * Registers the function that sends queued mutations to your server. It gets one mutation
+   * at a time, oldest first, and only while the mutation's slice is connected and caught up.
+   * Return nothing or `'accepted'` when the server took the write, `'rejected'` to roll the
+   * edit back, `'retry'` (or throw) to try again later. Returns a function that removes it.
+   */
+  onSend<P = unknown>(handler: SendHandler<P>, options?: OnSendOptions): () => void;
+  /** Every mutation that has not settled yet, oldest first. */
+  pendingMutations(): Promise<PendingMutation[]>;
   rejectMutation(requestId: string): Promise<void>;
   setSlices(slices: string[]): Promise<void>;
   applySchema(schema: SchemaDef): Promise<SchemaDiffReport>;

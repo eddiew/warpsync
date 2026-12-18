@@ -42,13 +42,15 @@ const SQL_STILL_OWNED: &str =
 const SQL_SELECT_SLICE_ROWS: &str =
     "SELECT table_name, row_id FROM _sync_slice_rows WHERE slice = ?1";
 const SQL_DELETE_SLICE_ROWS_ALL: &str = "DELETE FROM _sync_slice_rows WHERE slice = ?1";
-const SQL_PENDING_INSERT: &str =
-    "INSERT INTO _sync_pending (request_id, slice, ops_json, created_at) VALUES (?1, ?2, ?3, ?4)";
+const SQL_PENDING_INSERT: &str = "INSERT INTO _sync_pending
+     (request_id, slice, ops_json, created_at, payload_json, before_json)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const SQL_PENDING_MARK_ACKED: &str = "UPDATE _sync_pending SET acked = 1 WHERE request_id = ?1";
 const SQL_PENDING_DELETE_BY_REQ: &str = "DELETE FROM _sync_pending WHERE request_id = ?1";
 const SQL_PENDING_DELETE_BY_SLICE_REQ: &str =
     "DELETE FROM _sync_pending WHERE slice = ?1 AND request_id = ?2";
-const SQL_PENDING_SELECT_ALL_ORDERED: &str =
-    "SELECT seq, request_id, slice, ops_json FROM _sync_pending ORDER BY seq ASC";
+const SQL_PENDING_SELECT_ALL_ORDERED: &str = "SELECT seq, request_id, slice, ops_json, created_at,
+     payload_json, before_json, acked FROM _sync_pending ORDER BY seq ASC";
 const SQL_PENDING_DELETE_BY_SLICE: &str = "DELETE FROM _sync_pending WHERE slice = ?1";
 const SQL_BACKUP_INSERT: &str =
     "INSERT INTO _sync_base_backup (table_name, row_id, row_json) VALUES (?1, ?2, ?3)";
@@ -249,6 +251,59 @@ struct PendingEntry {
     seq: i64,
     slice: String,
     ops: Vec<RowOp>,
+    created_at_ms: i64,
+    payload: Option<JsonValue>,
+    before: Option<Vec<Option<RowMap>>>,
+    acked: bool,
+}
+
+impl PendingEntry {
+    fn to_public(&self, request_id: &str) -> PendingMutation {
+        PendingMutation {
+            request_id: RequestId::new(request_id),
+            slice: SliceId::new(self.slice.clone()),
+            ops: self.ops.clone(),
+            payload: self.payload.clone(),
+            created_at_ms: self.created_at_ms,
+            acked: self.acked,
+            before: self.before.clone(),
+        }
+    }
+}
+
+/// A locally applied mutation the server has not confirmed yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingMutation {
+    pub request_id: RequestId,
+    pub slice: SliceId,
+    /// The predicted row changes, as applied locally.
+    pub ops: Vec<RowOp>,
+    /// Whatever the app attached when it made the mutation, returned untouched. Usually what
+    /// the app needs to send the real write: an endpoint and a body.
+    pub payload: Option<JsonValue>,
+    /// When the mutation was made, by this device's clock.
+    pub created_at_ms: i64,
+    /// The app's sender reported the write as accepted. The mutation stays pending until the
+    /// commit carrying its request ID syncs back.
+    pub acked: bool,
+    /// One entry per op: the values the user saw, just before the mutation, for the fields
+    /// that op changes (`None` when the row did not exist). For a delete it is the whole row.
+    ///
+    /// `None` as a whole when the slice was not active locally, so nothing was visible.
+    pub before: Option<Vec<Option<RowMap>>>,
+}
+
+/// A pending mutation that is ready to be sent to the app's server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutgoingMutation {
+    #[serde(flatten)]
+    pub mutation: PendingMutation,
+    /// Same shape as [`PendingMutation::before`], read now from the server's copy of each row.
+    /// It differs from `before` when someone else changed those fields in the meantime.
+    ///
+    /// `None` when an earlier pending mutation touches one of the same rows: the server's
+    /// copy does not yet include that earlier edit, so comparing would mislead.
+    pub current: Option<Vec<Option<RowMap>>>,
 }
 
 enum BackupEntry {
@@ -575,6 +630,14 @@ impl OverlayState {
         }
     }
 
+    fn mark_acked(&mut self, rid: &str) {
+        if let Self::Active { pending, .. } = self {
+            if let Some(entry) = pending.get_mut(rid) {
+                entry.acked = true;
+            }
+        }
+    }
+
     fn remove_without_rebase(&mut self, rid: &str) {
         let became_empty = match self {
             Self::Clean => return,
@@ -793,16 +856,30 @@ impl SqliteClientStore {
         &self.conn
     }
 
-    /// Enqueues a Zero-style optimistic mutation atomically.
+    /// Enqueues a Zero-style optimistic mutation atomically, with no payload.
     ///
-    /// Persists the mutation in `_sync_pending` and, if `slice` is currently active,
-    /// immediately overlays `ops` onto the typed tables while backing up pre-overlay base
-    /// rows into `_sync_base_backup`.
+    /// See [`Self::mutate`].
     pub fn mutate_optimistic(
         &mut self,
         request_id: RequestId,
         slice: SliceId,
         ops: Vec<RowOp>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        self.mutate(request_id, slice, ops, None)
+    }
+
+    /// Enqueues an optimistic mutation atomically.
+    ///
+    /// Persists the mutation in `_sync_pending` with its `payload` and, if `slice` is currently
+    /// active, immediately overlays `ops` onto the typed tables while backing up pre-overlay
+    /// base rows into `_sync_base_backup`. The values the ops replace are saved with it, so a
+    /// sender can later tell the server what the user was looking at.
+    pub fn mutate(
+        &mut self,
+        request_id: RequestId,
+        slice: SliceId,
+        ops: Vec<RowOp>,
+        payload: Option<JsonValue>,
     ) -> Result<ApplyOutcome, SqliteError> {
         if self.overlay.contains_request(&request_id.0) {
             return Err(SqliteError::DuplicateRequestId(request_id.0));
@@ -817,21 +894,46 @@ impl SqliteClientStore {
         };
 
         let ops_json = serde_json::to_string(&ops)?;
+        let payload_json = payload.as_ref().map(serde_json::to_string).transpose()?;
         let now = now_ms();
+        let slice_active = self.active_slices.contains(&slice.0);
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // What the user is looking at right now, before any of `ops` is applied.
+        let before: Option<Vec<Option<RowMap>>> = if slice_active {
+            let mut seen = Vec::with_capacity(ops.len());
+            for op in &ops {
+                let row = match self.table_stmts.get(op.table()) {
+                    Some(cache) => read_row_local(&tx, cache, op.id())?,
+                    None => None,
+                };
+                seen.push(row.map(|row| project_onto_op(row, op)));
+            }
+            Some(seen)
+        } else {
+            None
+        };
+        let before_json = before.as_ref().map(serde_json::to_string).transpose()?;
+
         {
             let mut insert_stmt = tx.prepare_cached(SQL_PENDING_INSERT)?;
-            insert_stmt.execute(params![&request_id.0, &slice.0, &ops_json, now])?;
+            insert_stmt.execute(params![
+                &request_id.0,
+                &slice.0,
+                &ops_json,
+                now,
+                &payload_json,
+                &before_json
+            ])?;
         }
         let seq = tx.last_insert_rowid();
 
         let mut new_backups: Vec<(String, String, BackupEntry)> = Vec::new();
         let mut dirty_tables = BTreeSet::new();
-        if self.active_slices.contains(&slice.0) {
+        if slice_active {
             for op in &ops {
                 if let Some(cache) = self.table_stmts.get(op.table()) {
                     let already_backed_up = self
@@ -867,6 +969,10 @@ impl SqliteClientStore {
                 seq,
                 slice: slice.0,
                 ops,
+                created_at_ms: now,
+                payload,
+                before,
+                acked: false,
             },
             new_backups,
         );
@@ -874,6 +980,107 @@ impl SqliteClientStore {
             dirty_tables,
             changed: true,
         })
+    }
+
+    /// Every pending mutation, oldest first.
+    pub fn pending_mutations(&self) -> Vec<PendingMutation> {
+        let Some(pending) = self.overlay.pending_map() else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(&String, &PendingEntry)> = pending.iter().collect();
+        entries.sort_unstable_by_key(|(_, e)| e.seq);
+        entries
+            .into_iter()
+            .map(|(rid, entry)| entry.to_public(rid))
+            .collect()
+    }
+
+    /// The oldest mutation that has not been acknowledged and whose slice is in `synced`,
+    /// or `None` when there is nothing to send.
+    ///
+    /// Mutations go out in the order they were made. One whose slice is not caught up is
+    /// skipped, so a slice that is offline or revoked never holds back the others.
+    pub fn next_sendable(
+        &self,
+        synced: &[SliceId],
+    ) -> Result<Option<OutgoingMutation>, SqliteError> {
+        let Some(pending) = self.overlay.pending_map() else {
+            return Ok(None);
+        };
+        let next = pending
+            .iter()
+            .filter(|(_, e)| {
+                !e.acked
+                    && self.active_slices.contains(&e.slice)
+                    && synced.iter().any(|s| s.0 == e.slice)
+            })
+            .min_by_key(|(_, e)| e.seq);
+        let Some((rid, entry)) = next else {
+            return Ok(None);
+        };
+        let current = self.server_rows_for(entry, pending)?;
+        Ok(Some(OutgoingMutation {
+            mutation: entry.to_public(rid),
+            current,
+        }))
+    }
+
+    /// Records that the app's sender got the write accepted. Returns `false` when the mutation
+    /// is no longer pending (already settled, rejected, or dropped with its slice).
+    pub fn ack_mutation(&mut self, request_id: &RequestId) -> Result<bool, SqliteError> {
+        if !self.overlay.contains_request(&request_id.0) {
+            return Ok(false);
+        }
+        self.conn
+            .prepare_cached(SQL_PENDING_MARK_ACKED)?
+            .execute(params![&request_id.0])?;
+        self.overlay.mark_acked(&request_id.0);
+        Ok(true)
+    }
+
+    /// The server's copy of the fields each op of `entry` changes: the rows as they would be
+    /// with no pending mutation applied. `None` when an earlier pending mutation touches one of
+    /// the same rows, because the server's copy cannot include that edit yet.
+    fn server_rows_for(
+        &self,
+        entry: &PendingEntry,
+        pending: &HashMap<String, PendingEntry>,
+    ) -> Result<Option<Vec<Option<RowMap>>>, SqliteError> {
+        let touched_earlier = pending.values().any(|other| {
+            other.seq < entry.seq
+                && self.active_slices.contains(&other.slice)
+                && other.ops.iter().any(|theirs| {
+                    entry
+                        .ops
+                        .iter()
+                        .any(|ours| ours.table() == theirs.table() && ours.id() == theirs.id())
+                })
+        });
+        if touched_earlier {
+            return Ok(None);
+        }
+
+        let mut rows = Vec::with_capacity(entry.ops.len());
+        for op in &entry.ops {
+            let Some(cache) = self.table_stmts.get(op.table()) else {
+                rows.push(None);
+                continue;
+            };
+            let backed_up = self
+                .overlay
+                .base_backup()
+                .and_then(|b| b.get(&cache.name))
+                .and_then(|m| m.get(op.id()));
+            let base = match backed_up {
+                Some(BackupEntry::Missing) => None,
+                Some(BackupEntry::RawRow(vals)) => Some(raw_backup_to_row(cache, op.id(), vals)?),
+                Some(BackupEntry::JsonRow(map)) => Some(map.clone()),
+                // Not overlaid, so the typed table still holds the server's row.
+                None => read_row_local(&self.conn, cache, op.id())?,
+            };
+            rows.push(base.map(|row| project_onto_op(row, op)));
+        }
+        Ok(Some(rows))
     }
 
     /// Permanently rolls back a rejected optimistic mutation (e.g. 4xx server error).
@@ -2323,13 +2530,35 @@ fn load_state_from_db(conn: &Connection) -> Result<LoadedDbState, SqliteError> {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?;
         let mut map = HashMap::new();
         for item in iter {
-            let (seq, rid, slice, ops_json) = item?;
+            let (seq, rid, slice, ops_json, created_at_ms, payload_json, before_json, acked) =
+                item?;
             let ops: Vec<RowOp> = serde_json::from_str(&ops_json)?;
-            map.insert(rid, PendingEntry { seq, slice, ops });
+            let payload = payload_json
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?;
+            let before = before_json
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?;
+            map.insert(
+                rid,
+                PendingEntry {
+                    seq,
+                    slice,
+                    ops,
+                    created_at_ms,
+                    payload,
+                    before,
+                    acked: acked != 0,
+                },
+            );
         }
         map
     };
@@ -2712,6 +2941,59 @@ fn apply_row_op(
             Ok(())
         }
         RowOp::Delete { id, .. } => delete_row(tx, cache, id),
+    }
+}
+
+/// Reads one row of a synced table as it is visible now, keyed by local column name.
+fn read_row_local(
+    conn: &Connection,
+    cache: &TableStmtCache,
+    id: &str,
+) -> Result<Option<RowMap>, SqliteError> {
+    let mut stmt = conn.prepare_cached(&cache.select_row_sql)?;
+    let mut rows = stmt.query(params![id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let mut map = RowMap::new();
+    if cache.includes_id {
+        map.insert("id".to_string(), JsonValue::String(id.to_string()));
+    }
+    for (i, col) in cache.data_cols.iter().enumerate() {
+        map.insert(
+            col.name.clone(),
+            sqlite_to_json_typed(col.col_type, row.get_ref(i + 1)?)?,
+        );
+    }
+    Ok(Some(map))
+}
+
+/// Decodes an in-memory base backup (`[id, data_cols...]`) the same way [`read_row_local`]
+/// decodes a live row, so the two compare equal when nothing changed.
+fn raw_backup_to_row(
+    cache: &TableStmtCache,
+    id: &str,
+    vals: &[RusqliteValue],
+) -> Result<RowMap, SqliteError> {
+    let mut map = RowMap::new();
+    if cache.includes_id {
+        map.insert("id".to_string(), JsonValue::String(id.to_string()));
+    }
+    for (i, col) in cache.data_cols.iter().enumerate() {
+        let value = vals.get(i + 1).map(ValueRef::from).unwrap_or(ValueRef::Null);
+        map.insert(col.name.clone(), sqlite_to_json_typed(col.col_type, value)?);
+    }
+    Ok(map)
+}
+
+/// Keeps only the fields `op` changes. A delete changes the whole row, so it keeps everything.
+fn project_onto_op(mut row: RowMap, op: &RowOp) -> RowMap {
+    match op {
+        RowOp::Upsert { row: fields, .. } | RowOp::Patch { fields, .. } => {
+            row.retain(|name, _| fields.contains_key(name));
+            row
+        }
+        RowOp::Delete { .. } => row,
     }
 }
 

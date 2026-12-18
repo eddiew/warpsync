@@ -6,6 +6,7 @@ const {
   NativeReadTx,
   SliceSubscriptionHandle,
 } = require('./loader.cjs');
+const { randomUUID } = require('node:crypto');
 
 /**
  * Normalizes a JS SQL parameter array so any `undefined` entries become `null`
@@ -598,7 +599,20 @@ class WarpSyncClient {
   }
 
   /**
-   * Enqueues an optimistic mutation locally in SQLite and updates reactive queries immediately.
+   * Applies `ops` to local SQLite at once, so queries show the edit, and queues the mutation
+   * for the `onSend` handler. `payload` is whatever that handler needs to make the real write.
+   * Resolves to the mutation's request ID (a new UUID unless `requestId` is given).
+   * @param {import('./index.d.ts').MutateOptions} options
+   * @returns {Promise<string>}
+   */
+  async mutate(options) {
+    const { slice, ops, payload, requestId = randomUUID() } = options;
+    await this._native.mutate(requestId, slice, ops, payload ?? null);
+    return requestId;
+  }
+
+  /**
+   * Same as `mutate` with no payload and a request ID chosen by the caller.
    * @param {string} requestId
    * @param {string} slice
    * @param {Array<import('./index.d.ts').RowOp>} ops
@@ -606,6 +620,86 @@ class WarpSyncClient {
    */
   mutateOptimistic(requestId, slice, ops) {
     return this._native.mutateOptimistic(requestId, slice, ops);
+  }
+
+  /**
+   * Registers the function that sends queued mutations to your server.
+   *
+   * It is called with one mutation at a time, oldest first, and only while the mutation's
+   * slice is connected and caught up. Return nothing (or `'accepted'`) when the server took
+   * the write, `'rejected'` to roll the local edit back, or `'retry'` to try again later.
+   * A thrown error also means retry. Retries back off from half a second to thirty seconds.
+   *
+   * Only one handler can be registered at a time. Returns a function that removes it.
+   * @param {import('./index.d.ts').SendHandler} handler
+   * @param {import('./index.d.ts').OnSendOptions} [options]
+   * @returns {() => void}
+   */
+  onSend(handler, options = {}) {
+    if (typeof handler !== 'function') {
+      throw new TypeError('onSend handler must be a function');
+    }
+    if (this._sendLoop) {
+      throw new Error('onSend handler is already registered; remove it first');
+    }
+    const native = this._native;
+    const onError =
+      options.onError ??
+      ((err) => console.error('[warpsync] onSend handler failed; will retry', err));
+    const loop = { active: true };
+    this._sendLoop = loop;
+
+    (async () => {
+      while (loop.active) {
+        let mutation;
+        try {
+          mutation = await native.nextMutation();
+        } catch {
+          break; // The client is closed.
+        }
+        if (!mutation || !loop.active) {
+          continue;
+        }
+        let outcome = 'retry';
+        try {
+          const result = await handler(mutation);
+          outcome = result === 'rejected' || result === 'retry' ? result : 'accepted';
+        } catch (err) {
+          try {
+            onError(err, mutation);
+          } catch {
+            // A failing error handler must not stop the queue.
+          }
+        }
+        try {
+          await native.completeMutation(mutation.request_id, outcome);
+        } catch {
+          break;
+        }
+      }
+      if (this._sendLoop === loop) {
+        this._sendLoop = null;
+      }
+    })();
+
+    return () => {
+      if (!loop.active) {
+        return;
+      }
+      loop.active = false;
+      if (this._sendLoop === loop) {
+        this._sendLoop = null;
+      }
+      native.stopSending();
+    };
+  }
+
+  /**
+   * Every mutation that has not settled yet, oldest first.
+   * @returns {Promise<Array<import('./index.d.ts').PendingMutation>>}
+   */
+  pendingMutations() {
+    return this._native.pendingMutations();
   }
 
   /**
@@ -674,6 +768,10 @@ class WarpSyncClient {
    */
   shutdown() {
     this._hasDirectReader = false;
+    if (this._sendLoop) {
+      this._sendLoop.active = false;
+      this._sendLoop = null;
+    }
     return this._native.shutdown();
   }
 }

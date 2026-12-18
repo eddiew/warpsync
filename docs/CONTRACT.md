@@ -30,7 +30,7 @@ A local-first, database-agnostic sync engine in Rust verified with deterministic
 All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
 
 **Client → Server:**
-- `Hello { token, client_id, protocol_version }`
+- `Hello { token, client_id, protocol_version }` — `protocol_version` must equal the server's (currently `2`), or the server answers `Error { code: "unsupported_protocol" }`.
 - `Subscribe { slices: [{ slice, cursor?, priority? }] }` — requests live sync (and catch-up or snapshot) for one or more slices. Lower `priority` syncs first (`0` is highest). No per-slice `grant_token` is passed on the wire.
 - `Unsubscribe { slices }` — stops live delivery for the listed slices.
 
@@ -38,6 +38,7 @@ All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
 - `Ready { slices_granted, expires_at_ms }`
 - `SnapshotBegin { slice, cursor }` / `SnapshotChunk { slice, table, rows }` / `SnapshotEnd { slice, cursor, settled_request_ids? }`
 - `Tx { slice, cursor, tx_id, request_id?, ops }`
+- `CaughtUp { slice, cursor }` — sent once per subscribe, after the snapshot or the backlog of missed `Tx` frames: everything the server had for `slice` when the client subscribed has now been sent. Only then does the client count the slice as synced. Later frames for `slice` are live.
 - `SliceRevoked { slice }` — access lost; the client drops local rows, cursor, and pending optimistic ops for `slice` (keeping any row still owned by another active slice).
 - `ResyncRequired { slice }` — client cursor fell behind outbox retention; the client requests a fresh snapshot.
 - `Error { code, message }`
@@ -97,6 +98,16 @@ WarpSync splits projection cleanly between server and client so each side does o
 1. The client stores `request_id`, `slice`, and local ops in `_sync_pending`, backs up overwritten base rows in `_sync_base_backup`, and overlays them directly on the typed tables.
 2. When the committed server transaction carrying `request_id` arrives (or a snapshot lists `request_id` in `settled_request_ids`), the client applies authoritative rows, removes `_sync_pending[request_id]`, and rebases remaining in-flight mutations in one atomic SQLite transaction.
 3. On permanent server rejection, the client removes `_sync_pending[request_id]` and rolls back its overlay cleanly.
+
+### Send Queue
+
+Every pending mutation is also an item in a durable send queue. `_sync_pending` keeps, with each mutation, an optional application `payload`, the values the user saw for the fields each op changes (`before`), and whether the application's server has accepted it.
+
+- **Pull, then report.** The application takes the next mutation (`next_mutation`; `onSend` in Node), sends it to its own API, and reports `Accepted`, `Rejected` or `Retry` (`complete_mutation`). The sync server never sees writes.
+- **Only caught-up slices.** A mutation is handed out only while its slice is connected and has received `CaughtUp` on this connection, so the application sends it knowing the latest server state. With it comes `current`: the server's values for the same fields as `before`, or nothing when an earlier pending mutation touches the same row.
+- **In order, one at a time.** Mutations come out oldest first, and the next waits for the report on the previous. A slice that is not caught up is skipped, so it never blocks other slices.
+- **At least once.** `Accepted` is recorded durably and the mutation is not handed out again; it stays overlaid until step 2 above settles it. `Rejected` runs step 3. `Retry` hands it out again after a delay that doubles from 0.5 s to 30 s. A mutation handed out but never reported on, because the process died, is handed out again, so the application's API should treat a repeated `request_id` as already done.
+- **Conflicts are the application's call.** WarpSync supplies `before` and `current`; the application's API decides, for example with a compare-and-set `UPDATE ... WHERE col = $before`.
 
 ## 10. Verification
 

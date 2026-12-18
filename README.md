@@ -102,9 +102,19 @@ const unsubscribe = await client.subscribeQuery(
   (openTasks) => console.log(openTasks),
 );
 
-await client.mutateOptimistic('req-1', 'workspace:ws1', [
-  upsert('tasks', 't-new', { workspace_id: 'ws1', title: 'Ship v0.3', done: false }),
-]);
+// Edits show up locally at once and wait in a queue that survives restarts.
+await client.mutate({
+  slice: 'workspace:ws1',
+  ops: [upsert('tasks', 't-new', { workspace_id: 'ws1', title: 'Ship v0.3', done: false })],
+  payload: { type: 'createTask', id: 't-new', title: 'Ship v0.3' },
+});
+
+// Your handler sends them to your API, once the slice has caught up with the server.
+client.onSend(async ({ request_id, payload }) => {
+  const res = await fetch('/api/commands', { method: 'POST', body: JSON.stringify({ request_id, ...payload }) });
+  if (res.status >= 400 && res.status < 500) return 'rejected'; // rolled back locally
+  if (!res.ok) return 'retry';
+});
 ```
 
 - **Schema & slices:** [`@warpsync/schema`](packages/warpsync-schema) — `defineTable`, `fromDrizzleTable`, `defineWarpSync`, `toServerConfig`, and typed `InferRow` / `upsert` / `patch`.

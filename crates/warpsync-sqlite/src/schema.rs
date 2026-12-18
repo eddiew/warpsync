@@ -337,7 +337,10 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
             request_id TEXT UNIQUE NOT NULL,
             slice TEXT NOT NULL,
             ops_json TEXT NOT NULL,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            payload_json TEXT,
+            before_json TEXT,
+            acked INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS _sync_base_backup (
@@ -353,6 +356,29 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
         );
         "#,
     )?;
+    add_missing_pending_columns(conn)?;
+    Ok(())
+}
+
+/// Databases created before the send queue lack its `_sync_pending` columns. Add them in place
+/// so mutations queued by an older build survive the upgrade.
+fn add_missing_pending_columns(conn: &Connection) -> Result<(), SqliteError> {
+    let existing: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('_sync_pending')")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        names.collect::<Result<_, _>>()?
+    };
+    for (name, definition) in [
+        ("payload_json", "TEXT"),
+        ("before_json", "TEXT"),
+        ("acked", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !existing.iter().any(|c| c == name) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE _sync_pending ADD COLUMN {name} {definition};"
+            ))?;
+        }
+    }
     Ok(())
 }
 

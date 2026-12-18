@@ -83,11 +83,22 @@ let handle = try client.subscribeSlice(
 try client.waitForSlice(slice: "item:doc-1", timeoutMs: 10_000)
 handle.unsubscribe()
 
-try client.mutateOptimistic(
+// Apply an edit locally and queue it for sending.
+try client.mutate(
     requestId: "req-1",
     slice: "workspace:ws1",
-    opsJson: #"[{"op":"upsert","table":"tasks","id":"t1","row":{"workspace_id":"ws1","title":"Edit","done":false}}]"#
+    opsJson: #"[{"op":"upsert","table":"tasks","id":"t1","row":{"workspace_id":"ws1","title":"Edit","done":false}}]"#,
+    payloadJson: #"{"type":"createTask","id":"t1","title":"Edit"}"#
 )
+
+// Send queued edits from a background thread. `nextMutation` blocks until an edit's slice
+// has caught up with the server, and returns nil after `stopSending()`.
+Thread.detachNewThread {
+    while let json = try? client.nextMutation() {
+        let outcome: MobileMutationOutcome = sendToYourAPI(json) // .accepted, .rejected or .retry
+        try? client.completeMutation(requestId: requestId(from: json), outcome: outcome)
+    }
+}
 
 _ = client.unsubscribeQuery(subscriptionId: subId)
 try client.disconnectSync()

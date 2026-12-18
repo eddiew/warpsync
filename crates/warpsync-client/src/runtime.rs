@@ -1,4 +1,5 @@
 use crate::error::ClientError;
+use crate::send_queue::{Begin, Gate, MutationOutcome, SendQueue};
 use crate::status::{ConnectionState, SyncStatus};
 use crate::token::TokenProvider;
 use bytes::Bytes;
@@ -23,8 +24,9 @@ use warpsync_protocol::{
 use warpsync_sqlite::rusqlite::Connection as SqliteConnection;
 use warpsync_sqlite::{
     open_readonly_connection, query_raw_on_conn, query_rows_on_conn, query_rows_sql_on_conn,
-    LocalWriteResult, RawQueryResult, ReactiveSqliteClient, SchemaDef, SchemaDiffReport, SqlValue,
-    SqliteClientStore, SubscriptionId, TableChangeEvent, TableSubscriptionId,
+    LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult, ReactiveSqliteClient,
+    SchemaDef, SchemaDiffReport, SqlValue, SqliteClientStore, SubscriptionId, TableChangeEvent,
+    TableSubscriptionId,
 };
 
 const MAX_TIMER_CHUNK_MS: u64 = 86_400_000; // 24h chunk to avoid Instant overflow
@@ -911,11 +913,23 @@ enum ActorCmd {
         tx_cmd_rx: mpsc::UnboundedReceiver<ReadTxCmd>,
         reply: oneshot::Sender<Result<(), ClientError>>,
     },
-    MutateOptimistic {
+    Mutate {
         request_id: RequestId,
         slice: SliceId,
         ops: Vec<RowOp>,
+        payload: Option<JsonValue>,
         reply: oneshot::Sender<Result<usize, ClientError>>,
+    },
+    PendingMutations {
+        reply: oneshot::Sender<Vec<PendingMutation>>,
+    },
+    NextSendable {
+        synced: Vec<SliceId>,
+        reply: oneshot::Sender<Result<Option<OutgoingMutation>, ClientError>>,
+    },
+    AckMutation {
+        request_id: RequestId,
+        reply: oneshot::Sender<Result<bool, ClientError>>,
     },
     RejectMutation {
         request_id: RequestId,
@@ -1583,16 +1597,34 @@ impl SqliteActor {
                         let _ = self.reactive.rollback_tx();
                     }
                 }
-                ActorCmd::MutateOptimistic {
+                ActorCmd::Mutate {
                     request_id,
                     slice,
                     ops,
+                    payload,
                     reply,
                 } => {
                     let res = self
                         .reactive
-                        .mutate_optimistic(request_id, slice, ops)
+                        .mutate(request_id, slice, ops, payload)
                         .and_then(|_| self.reactive.pending_count())
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::PendingMutations { reply } => {
+                    let _ = reply.send(self.reactive.pending_mutations());
+                }
+                ActorCmd::NextSendable { synced, reply } => {
+                    let res = self
+                        .reactive
+                        .next_sendable(&synced)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::AckMutation { request_id, reply } => {
+                    let res = self
+                        .reactive
+                        .ack_mutation(&request_id)
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
                 }
@@ -2250,6 +2282,7 @@ struct ClientInner {
     runtime_handle: tokio::runtime::Handle,
     status_tx: watch::Sender<SyncStatus>,
     shutdown_tx: watch::Sender<bool>,
+    send_queue: SendQueue,
     supervisor: AsyncMutex<Option<ActiveSupervisor>>,
     actor_handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
     is_shutdown: AtomicBool,
@@ -2406,6 +2439,7 @@ impl WarpSyncClient {
                 runtime_handle,
                 status_tx,
                 shutdown_tx,
+                send_queue: SendQueue::new(),
                 supervisor: AsyncMutex::new(None),
                 actor_handle: StdMutex::new(Some(actor_join)),
                 is_shutdown: AtomicBool::new(false),
@@ -2879,29 +2913,43 @@ impl WarpSyncClient {
         })
     }
 
-    /// Enqueues a Zero-style optimistic mutation locally in SQLite and updates reactive queries immediately.
+    /// Applies `ops` to local SQLite at once and queues the mutation, with no payload.
+    ///
+    /// See [`Self::mutate`].
     pub async fn mutate_optimistic(
         &self,
         request_id: RequestId,
         slice: SliceId,
         ops: Vec<RowOp>,
     ) -> Result<(), ClientError> {
+        self.mutate(request_id, slice, ops, None).await
+    }
+
+    /// Applies `ops` to local SQLite at once, so reactive queries show the edit, and queues the
+    /// mutation for sending.
+    ///
+    /// `payload` is whatever the app's sender needs to make the real write, such as the body of
+    /// an API call. The queue survives restarts. [`Self::next_mutation`] hands the mutation out
+    /// once `slice` has caught up with the server. The edit stays visible until the server's
+    /// change tagged with `request_id` syncs back, or until the mutation is rejected.
+    pub async fn mutate(
+        &self,
+        request_id: RequestId,
+        slice: SliceId,
+        ops: Vec<RowOp>,
+        payload: Option<JsonValue>,
+    ) -> Result<(), ClientError> {
         let (reply, rx) = oneshot::channel();
-        self.send_actor(ActorCmd::MutateOptimistic {
+        self.send_actor(ActorCmd::Mutate {
             request_id,
             slice,
             ops,
+            payload,
             reply,
         })?;
         let pending = rx.await.map_err(|_| ClientError::Closed)??;
-        self.inner.status_tx.send_if_modified(|s| {
-            if s.pending_mutations != pending {
-                s.pending_mutations = pending;
-                true
-            } else {
-                false
-            }
-        });
+        self.publish_pending_count(pending);
+        self.inner.send_queue.changed.notify_waiters();
         Ok(())
     }
 
@@ -2913,6 +2961,14 @@ impl WarpSyncClient {
             reply,
         })?;
         let pending = rx.await.map_err(|_| ClientError::Closed)??;
+        self.publish_pending_count(pending);
+        self.inner
+            .send_queue
+            .finish(request_id, MutationOutcome::Rejected, Instant::now());
+        Ok(())
+    }
+
+    fn publish_pending_count(&self, pending: usize) {
         self.inner.status_tx.send_if_modified(|s| {
             if s.pending_mutations != pending {
                 s.pending_mutations = pending;
@@ -2921,7 +2977,125 @@ impl WarpSyncClient {
                 false
             }
         });
+    }
+
+    /// Every mutation that has not settled yet, oldest first.
+    pub async fn pending_mutations(&self) -> Result<Vec<PendingMutation>, ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::PendingMutations { reply })?;
+        rx.await.map_err(|_| ClientError::Closed)
+    }
+
+    /// Waits for the next mutation the app should send to its server.
+    ///
+    /// Mutations come out oldest first, one at a time: the next is held back until the app
+    /// reports on this one with [`Self::complete_mutation`]. A mutation is only handed out
+    /// while its slice is connected and caught up, so the app sends it knowing the latest
+    /// server state. A slice that is behind does not hold back the others.
+    ///
+    /// A mutation that is handed out and never completed, because the app quit, is handed out
+    /// again on the next run. The server should treat a repeated `request_id` as already done.
+    ///
+    /// Returns `None` when [`Self::stop_sending`] is called while waiting.
+    pub async fn next_mutation(&self) -> Result<Option<OutgoingMutation>, ClientError> {
+        let queue = &self.inner.send_queue;
+        let mut status_rx = self.subscribe_status();
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let stop_epoch = queue.stop_epoch();
+        loop {
+            // Register for wake-ups before looking, so a change in between is not missed.
+            let changed = queue.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+
+            if *shutdown_rx.borrow() || self.inner.is_shutdown.load(Ordering::Acquire) {
+                return Err(ClientError::Closed);
+            }
+            if queue.stop_epoch() != stop_epoch {
+                return Ok(None);
+            }
+
+            let (connected, synced) = {
+                let status = status_rx.borrow_and_update();
+                (status.connected, status.synced_slices.clone())
+            };
+            let mut retry_at = None;
+            if !connected {
+                queue.clear_backoff();
+            } else if !synced.is_empty() {
+                match queue.gate(Instant::now()) {
+                    Gate::Busy => {}
+                    Gate::Backoff(at) => retry_at = Some(at),
+                    Gate::Open => {
+                        let (reply, rx) = oneshot::channel();
+                        self.send_actor(ActorCmd::NextSendable { synced, reply })?;
+                        if let Some(next) = rx.await.map_err(|_| ClientError::Closed)?? {
+                            match queue.try_begin(&next.mutation.request_id, stop_epoch) {
+                                Begin::Started => return Ok(Some(next)),
+                                Begin::Stopped => return Ok(None),
+                                // Another caller took it first. Wait for it to finish.
+                                Begin::Busy => continue,
+                            }
+                        }
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = &mut changed => {}
+                res = status_rx.changed() => {
+                    if res.is_err() {
+                        return Err(ClientError::Closed);
+                    }
+                }
+                _ = shutdown_rx.changed() => return Err(ClientError::Closed),
+                _ = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    /// Reports what happened to a mutation from [`Self::next_mutation`], and lets the next one out.
+    ///
+    /// - [`MutationOutcome::Accepted`]: it is not sent again. The local edit stays until the
+    ///   server's change syncs back.
+    /// - [`MutationOutcome::Rejected`]: the local edit is rolled back.
+    /// - [`MutationOutcome::Retry`]: it is handed out again after a delay that doubles from
+    ///   half a second up to thirty seconds.
+    pub async fn complete_mutation(
+        &self,
+        request_id: &RequestId,
+        outcome: MutationOutcome,
+    ) -> Result<(), ClientError> {
+        match outcome {
+            MutationOutcome::Accepted => {
+                let (reply, rx) = oneshot::channel();
+                self.send_actor(ActorCmd::AckMutation {
+                    request_id: request_id.clone(),
+                    reply,
+                })?;
+                // `false` means it settled or was dropped in the meantime, which is fine.
+                rx.await.map_err(|_| ClientError::Closed)??;
+            }
+            // `reject_mutation` also releases the queue.
+            MutationOutcome::Rejected => return self.reject_mutation(request_id).await,
+            MutationOutcome::Retry => {}
+        }
+        self.inner
+            .send_queue
+            .finish(request_id, outcome, Instant::now());
         Ok(())
+    }
+
+    /// Tells the current sender to stop: a waiting [`Self::next_mutation`] returns `None`, and
+    /// a mutation that was handed out but not completed goes back in the queue. Sending starts
+    /// again with the next call to [`Self::next_mutation`].
+    pub fn stop_sending(&self) {
+        self.inner.send_queue.stop();
     }
 
     /// Updates the client's pinned desired slices (priority 0) and notifies the active WebSocket

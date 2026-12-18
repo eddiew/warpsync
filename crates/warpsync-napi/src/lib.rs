@@ -18,9 +18,9 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use warpsync_client::{
-    ChannelEvent, ChannelHandle, LocalClientConfig, LocalWriteResult, ReadTxHandle, SliceHandle,
-    SliceOptions, StaticTokenProvider, SyncSessionConfig, WarpSyncClient, WarpSyncClientConfig,
-    WriteTxHandle, DEFAULT_READ_POOL_SIZE,
+    ChannelEvent, ChannelHandle, LocalClientConfig, LocalWriteResult, MutationOutcome,
+    ReadTxHandle, SliceHandle, SliceOptions, StaticTokenProvider, SyncSessionConfig,
+    WarpSyncClient, WarpSyncClientConfig, WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
 use warpsync_protocol::{RequestId, RowMap, RowOp, SliceId};
 use warpsync_sqlite::codec::base64_encode;
@@ -1603,7 +1603,7 @@ impl NativeWarpSyncClient {
         })
     }
 
-    /// Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
+    /// Applies `ops` to local SQLite at once and queues the mutation, with no payload.
     #[napi]
     pub async fn mutate_optimistic(
         &self,
@@ -1611,12 +1611,72 @@ impl NativeWarpSyncClient {
         slice: String,
         ops: serde_json::Value,
     ) -> napi::Result<()> {
+        self.mutate(request_id, slice, ops, None).await
+    }
+
+    /// Applies `ops` to local SQLite at once and queues the mutation, with `payload`, for sending.
+    #[napi]
+    pub async fn mutate(
+        &self,
+        request_id: String,
+        slice: String,
+        ops: serde_json::Value,
+        payload: Option<serde_json::Value>,
+    ) -> napi::Result<()> {
         let row_ops: Vec<RowOp> = serde_json::from_value(ops)
             .map_err(|err| napi::Error::from_reason(format!("invalid row ops: {err}")))?;
+        let payload = payload.filter(|value| !value.is_null());
         self.client
-            .mutate_optimistic(RequestId::new(request_id), SliceId::new(slice), row_ops)
+            .mutate(RequestId::new(request_id), SliceId::new(slice), row_ops, payload)
             .await
             .map_err(client_err)
+    }
+
+    /// Every mutation that has not settled yet, oldest first.
+    #[napi]
+    pub async fn pending_mutations(&self) -> napi::Result<serde_json::Value> {
+        let pending = self.client.pending_mutations().await.map_err(client_err)?;
+        serde_json::to_value(&pending).map_err(|err| {
+            napi::Error::from_reason(format!("failed to serialize pending mutations: {err}"))
+        })
+    }
+
+    /// Waits for the next mutation to send: the oldest one whose slice is caught up. Resolves
+    /// to `null` when `stopSending` is called while waiting.
+    #[napi]
+    pub async fn next_mutation(&self) -> napi::Result<Option<serde_json::Value>> {
+        let Some(next) = self.client.next_mutation().await.map_err(client_err)? else {
+            return Ok(None);
+        };
+        serde_json::to_value(&next).map(Some).map_err(|err| {
+            napi::Error::from_reason(format!("failed to serialize mutation: {err}"))
+        })
+    }
+
+    /// Reports what happened to a mutation from `nextMutation`: `"accepted"`, `"rejected"`
+    /// or `"retry"`.
+    #[napi]
+    pub async fn complete_mutation(&self, request_id: String, outcome: String) -> napi::Result<()> {
+        let outcome = match outcome.as_str() {
+            "accepted" => MutationOutcome::Accepted,
+            "rejected" => MutationOutcome::Rejected,
+            "retry" => MutationOutcome::Retry,
+            other => {
+                return Err(napi::Error::from_reason(format!(
+                    "invalid mutation outcome {other:?}: expected \"accepted\", \"rejected\" or \"retry\""
+                )))
+            }
+        };
+        self.client
+            .complete_mutation(&RequestId::new(request_id), outcome)
+            .await
+            .map_err(client_err)
+    }
+
+    /// Releases a waiting `nextMutation` and returns an uncompleted mutation to the queue.
+    #[napi]
+    pub fn stop_sending(&self) {
+        self.client.stop_sending();
     }
 
     /// Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.

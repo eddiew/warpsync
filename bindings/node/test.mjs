@@ -105,6 +105,16 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function waitFor(condition, label, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${label}`);
+    }
+    await sleep(15);
+  }
+}
+
 async function waitForReady(url, serverProc, stderrChunks, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = '';
@@ -660,6 +670,98 @@ async function main() {
       ['t-opt', 't1', 't3'],
     );
     console.log('[e2e] Optimistic mutation rollback via rejectMutation verified');
+
+    // 10b. Send queue: mutate() applies the edit and queues it with a payload; the onSend
+    //      handler gets one mutation at a time and decides accepted / rejected / retry.
+    const attempts = [];
+    const sendErrors = [];
+    const stopSending = client.onSend(
+      async (mutation) => {
+        attempts.push(mutation);
+        if (mutation.payload?.kind === 'forbidden') {
+          return 'rejected';
+        }
+        if (attempts.length === 1) {
+          throw new Error('server unreachable');
+        }
+        return undefined;
+      },
+      { onError: (err) => sendErrors.push(err) },
+    );
+    assert.throws(() => client.onSend(() => {}), /already registered/);
+
+    const renameId = await client.mutate({
+      slice: 'workspace:ws1',
+      ops: [patch('tasks', 't1', { title: 'Queued rename', priority: 7 })],
+      payload: { kind: 'rename', title: 'Queued rename' },
+    });
+    assert.match(renameId, /^[0-9a-f-]{36}$/);
+    assert.equal(
+      client.querySync('SELECT title FROM tasks WHERE id = ?1', ['t1'])[0].title,
+      'Queued rename',
+    );
+
+    // The first attempt throws, so the same mutation comes back after the first backoff.
+    await waitFor(() => attempts.length >= 2, 'send retry');
+    assert.equal(sendErrors.length, 1);
+    assert.equal(attempts[0].request_id, renameId);
+    assert.equal(attempts[1].request_id, renameId);
+    assert.equal(attempts[1].slice, 'workspace:ws1');
+    assert.deepEqual(attempts[1].payload, { kind: 'rename', title: 'Queued rename' });
+    assert.deepEqual(attempts[1].before, [{ title: 'Design protocol', priority: 1 }]);
+    assert.deepEqual(attempts[1].current, attempts[1].before);
+
+    // Accepted: it stays pending and visible, marked as acknowledged, and is not sent again.
+    await waitFor(
+      async () =>
+        (await client.pendingMutations()).some((m) => m.request_id === renameId && m.acked),
+      'accepted mutation marked acked',
+    );
+    assert.equal(await client.pendingCount(), 1);
+
+    // Rejected by the handler: rolled back locally.
+    const forbiddenId = await client.mutate({
+      slice: 'workspace:ws1',
+      ops: [patch('tasks', 't3', { title: 'Not allowed' })],
+      payload: { kind: 'forbidden' },
+      requestId: 'req-node-forbidden',
+    });
+    assert.equal(forbiddenId, 'req-node-forbidden');
+    await waitFor(
+      async () => attempts.length === 3 && (await client.pendingCount()) === 1,
+      'rejected mutation rolled back',
+    );
+    assert.equal(attempts[2].request_id, 'req-node-forbidden');
+    assert.equal(
+      client.querySync('SELECT title FROM tasks WHERE id = ?1', ['t3'])[0].title,
+      'Ship N-API bindings',
+    );
+
+    // With the handler removed, a new mutation waits in the queue.
+    stopSending();
+    stopSending(); // idempotent
+    await client.mutate({
+      slice: 'workspace:ws1',
+      ops: [patch('tasks', 't3', { priority: 4 })],
+      requestId: 'req-node-waiting',
+    });
+    await sleep(150);
+    assert.equal(attempts.length, 3);
+    assert.deepEqual(
+      (await client.pendingMutations()).map((m) => [m.request_id, m.acked]),
+      [
+        [renameId, true],
+        ['req-node-waiting', false],
+      ],
+    );
+    await client.rejectMutation('req-node-waiting');
+    await client.rejectMutation(renameId);
+    assert.equal(await client.pendingCount(), 0);
+    assert.equal(
+      client.querySync('SELECT title FROM tasks WHERE id = ?1', ['t1'])[0].title,
+      'Design protocol',
+    );
+    console.log('[e2e] Send queue: retry, accept, reject and handler removal verified');
 
     // 11. Slice revocation via POST /internal/revoke wipes local rows and emits [].
     const beforeRevoke = recorder.mark();

@@ -2,7 +2,8 @@ use crate::codec::SqlValue;
 use crate::error::SqliteError;
 use crate::schema::{SchemaDef, SchemaDiffReport};
 use crate::store::{
-    ApplyOutcome, LocalWriteResult, RawCell, RawQueryResult, SqliteClientStore,
+    ApplyOutcome, LocalWriteResult, OutgoingMutation, PendingMutation, RawCell, RawQueryResult,
+    SqliteClientStore,
 };
 use rusqlite::Transaction;
 use serde_json::Value as JsonValue;
@@ -218,11 +219,39 @@ impl ReactiveSqliteClient {
         slice: SliceId,
         ops: Vec<RowOp>,
     ) -> Result<ApplyOutcome, SqliteError> {
-        let outcome = self.store.mutate_optimistic(request_id, slice, ops)?;
+        self.mutate(request_id, slice, ops, None)
+    }
+
+    /// See [`SqliteClientStore::mutate`].
+    pub fn mutate(
+        &mut self,
+        request_id: RequestId,
+        slice: SliceId,
+        ops: Vec<RowOp>,
+        payload: Option<JsonValue>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        let outcome = self.store.mutate(request_id, slice, ops, payload)?;
         if !outcome.dirty_tables.is_empty() {
             self.notify_dirty(&outcome.dirty_tables)?;
         }
         Ok(outcome)
+    }
+
+    pub fn pending_mutations(&self) -> Vec<PendingMutation> {
+        self.store.pending_mutations()
+    }
+
+    /// See [`SqliteClientStore::next_sendable`].
+    pub fn next_sendable(
+        &self,
+        synced: &[SliceId],
+    ) -> Result<Option<OutgoingMutation>, SqliteError> {
+        self.store.next_sendable(synced)
+    }
+
+    /// See [`SqliteClientStore::ack_mutation`].
+    pub fn ack_mutation(&mut self, request_id: &RequestId) -> Result<bool, SqliteError> {
+        self.store.ack_mutation(request_id)
     }
 
     pub fn reject_mutation(&mut self, request_id: &RequestId) -> Result<ApplyOutcome, SqliteError> {

@@ -950,6 +950,16 @@ internal open class UniffiVTableCallbackInterfaceTableChangeObserver(
 
 
 
+
+
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1055,6 +1065,8 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_write_tx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_complete_mutation(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_connect_sync(`ptr`: Pointer,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_cursor(`ptr`: Pointer,`slice`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1075,10 +1087,16 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_join_channel(`ptr`: Pointer,`channel`: RustBuffer.ByValue,`metaJson`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`slice`: RustBuffer.ByValue,`opsJson`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate_optimistic(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`slice`: RustBuffer.ByValue,`opsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_next_mutation(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_count(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_mutations(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_raw_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1095,6 +1113,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_status_json(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_stop_sending(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_query(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,`watchedTables`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1283,6 +1303,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_complete_mutation(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_cursor(
@@ -1303,9 +1325,15 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_next_mutation(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_mutations(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json(
     ): Short
@@ -1322,6 +1350,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_shutdown(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_status_json(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_stop_sending(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_query(
     ): Short
@@ -1453,6 +1483,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx() != 53459.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_complete_mutation() != 10092.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync() != 34041.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1483,10 +1516,19 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel() != 41191.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 16168.toShort()) {
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate() != 11925.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 51634.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_next_mutation() != 36273.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count() != 34134.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_mutations() != 3663.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json() != 61915.toShort()) {
@@ -1511,6 +1553,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_status_json() != 2667.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_stop_sending() != 39817.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_query() != 42805.toShort()) {
@@ -3810,6 +3855,11 @@ public interface WarpSyncMobileClientInterface {
     fun `beginWriteTx`(): MobileWriteTx
     
     /**
+     * Reports what happened to a mutation from [`Self::next_mutation`].
+     */
+    fun `completeMutation`(`requestId`: kotlin.String, `outcome`: MobileMutationOutcome)
+    
+    /**
      * Attaches (or replaces) the background WebSocket sync session against the open local
      * SQLite database.
      */
@@ -3870,14 +3920,36 @@ public interface WarpSyncMobileClientInterface {
     fun `joinChannel`(`channel`: kotlin.String, `metaJson`: kotlin.String?, `observer`: ChannelObserver): MobileChannelHandle
     
     /**
-     * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
+     * Applies the ops to local SQLite at once and queues the mutation for sending.
+     *
+     * `payload_json` is whatever the app's sender needs to make the real write. It comes back
+     * from [`Self::next_mutation`].
+     */
+    fun `mutate`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String, `payloadJson`: kotlin.String?)
+    
+    /**
+     * Applies the ops to local SQLite at once and queues the mutation, with no payload.
      */
     fun `mutateOptimistic`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String)
+    
+    /**
+     * Blocks until there is a mutation to send, and returns it as JSON: the oldest one whose
+     * slice is caught up. Returns `None` when [`Self::stop_sending`] is called while waiting.
+     *
+     * Call this in a loop on a background thread. Send the mutation to your server, then
+     * report the result with [`Self::complete_mutation`] to let the next one out.
+     */
+    fun `nextMutation`(): kotlin.String?
     
     /**
      * Returns the number of currently pending optimistic mutations in SQLite.
      */
     fun `pendingCount`(): kotlin.ULong
+    
+    /**
+     * Every mutation that has not settled yet, oldest first, as a JSON array.
+     */
+    fun `pendingMutations`(): kotlin.String
     
     /**
      * Executes a typed parameterized SQL query against the local SQLite database and returns
@@ -3921,6 +3993,12 @@ public interface WarpSyncMobileClientInterface {
      * Returns a JSON snapshot of the current connection and sync status.
      */
     fun `statusJson`(): kotlin.String
+    
+    /**
+     * Releases a blocked [`Self::next_mutation`] and returns an uncompleted mutation to the
+     * queue.
+     */
+    fun `stopSending`()
     
     /**
      * Registers a reactive SQL query subscription and invokes `observer.on_rows(rows_json)`
@@ -4125,6 +4203,21 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Reports what happened to a mutation from [`Self::next_mutation`].
+     */
+    @Throws(MobileSyncException::class)override fun `completeMutation`(`requestId`: kotlin.String, `outcome`: MobileMutationOutcome)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_complete_mutation(
+        it, FfiConverterString.lower(`requestId`),FfiConverterTypeMobileMutationOutcome.lower(`outcome`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Attaches (or replaces) the background WebSocket sync session against the open local
      * SQLite database.
      */
@@ -4292,7 +4385,25 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
-     * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
+     * Applies the ops to local SQLite at once and queues the mutation for sending.
+     *
+     * `payload_json` is whatever the app's sender needs to make the real write. It comes back
+     * from [`Self::next_mutation`].
+     */
+    @Throws(MobileSyncException::class)override fun `mutate`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String, `payloadJson`: kotlin.String?)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate(
+        it, FfiConverterString.lower(`requestId`),FfiConverterString.lower(`slice`),FfiConverterString.lower(`opsJson`),FfiConverterOptionalString.lower(`payloadJson`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Applies the ops to local SQLite at once and queues the mutation, with no payload.
      */
     @Throws(MobileSyncException::class)override fun `mutateOptimistic`(`requestId`: kotlin.String, `slice`: kotlin.String, `opsJson`: kotlin.String)
         = 
@@ -4307,6 +4418,26 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Blocks until there is a mutation to send, and returns it as JSON: the oldest one whose
+     * slice is caught up. Returns `None` when [`Self::stop_sending`] is called while waiting.
+     *
+     * Call this in a loop on a background thread. Send the mutation to your server, then
+     * report the result with [`Self::complete_mutation`] to let the next one out.
+     */
+    @Throws(MobileSyncException::class)override fun `nextMutation`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_next_mutation(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Returns the number of currently pending optimistic mutations in SQLite.
      */
     @Throws(MobileSyncException::class)override fun `pendingCount`(): kotlin.ULong {
@@ -4314,6 +4445,22 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     callWithPointer {
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_count(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Every mutation that has not settled yet, oldest first, as a JSON array.
+     */
+    @Throws(MobileSyncException::class)override fun `pendingMutations`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_mutations(
         it, _status)
 }
     }
@@ -4446,6 +4593,21 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     }
     )
     }
+    
+
+    
+    /**
+     * Releases a blocked [`Self::next_mutation`] and returns an uncompleted mutation to the
+     * queue.
+     */override fun `stopSending`()
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_stop_sending(
+        it, _status)
+}
+    }
+    
     
 
     
@@ -4926,6 +5088,49 @@ public object FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer<M
             FfiConverterOptionalUInt.write(value.`connectTimeoutMs`, buf)
     }
 }
+
+
+
+/**
+ * What happened when the app sent a mutation to its server.
+ */
+
+enum class MobileMutationOutcome {
+    
+    /**
+     * The server took the write. The local edit stays until the change syncs back.
+     */
+    ACCEPTED,
+    /**
+     * The server refused the write. The local edit is rolled back.
+     */
+    REJECTED,
+    /**
+     * The server could not be reached, or failed. The mutation is handed out again later.
+     */
+    RETRY;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileMutationOutcome: FfiConverterRustBuffer<MobileMutationOutcome> {
+    override fun read(buf: ByteBuffer) = try {
+        MobileMutationOutcome.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: MobileMutationOutcome) = 4UL
+
+    override fun write(value: MobileMutationOutcome, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 

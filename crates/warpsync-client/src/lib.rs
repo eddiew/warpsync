@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod runtime;
+mod send_queue;
 pub mod status;
 pub mod token;
 
@@ -11,6 +12,9 @@ pub use runtime::{
     SliceOptions, SyncSessionConfig, TableChangeSubscription, WarpSyncClient,
     WarpSyncClientConfig, WriteTxHandle, DEFAULT_READ_POOL_SIZE,
 };
+pub use send_queue::MutationOutcome;
 pub use status::{ConnectionState, SyncStatus};
 pub use token::{AuthSession, FnTokenProvider, StaticTokenProvider, TokenProvider};
-pub use warpsync_sqlite::{LocalWriteResult, RawQueryResult, TableChangeEvent};
+pub use warpsync_sqlite::{
+    LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult, TableChangeEvent,
+};

@@ -1635,6 +1635,11 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func beginWriteTx() throws  -> MobileWriteTx
     
     /**
+     * Reports what happened to a mutation from [`Self::next_mutation`].
+     */
+    func completeMutation(requestId: String, outcome: MobileMutationOutcome) throws 
+    
+    /**
      * Attaches (or replaces) the background WebSocket sync session against the open local
      * SQLite database.
      */
@@ -1695,14 +1700,36 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func joinChannel(channel: String, metaJson: String?, observer: ChannelObserver) throws  -> MobileChannelHandle
     
     /**
-     * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
+     * Applies the ops to local SQLite at once and queues the mutation for sending.
+     *
+     * `payload_json` is whatever the app's sender needs to make the real write. It comes back
+     * from [`Self::next_mutation`].
+     */
+    func mutate(requestId: String, slice: String, opsJson: String, payloadJson: String?) throws 
+    
+    /**
+     * Applies the ops to local SQLite at once and queues the mutation, with no payload.
      */
     func mutateOptimistic(requestId: String, slice: String, opsJson: String) throws 
+    
+    /**
+     * Blocks until there is a mutation to send, and returns it as JSON: the oldest one whose
+     * slice is caught up. Returns `None` when [`Self::stop_sending`] is called while waiting.
+     *
+     * Call this in a loop on a background thread. Send the mutation to your server, then
+     * report the result with [`Self::complete_mutation`] to let the next one out.
+     */
+    func nextMutation() throws  -> String?
     
     /**
      * Returns the number of currently pending optimistic mutations in SQLite.
      */
     func pendingCount() throws  -> UInt64
+    
+    /**
+     * Every mutation that has not settled yet, oldest first, as a JSON array.
+     */
+    func pendingMutations() throws  -> String
     
     /**
      * Executes a typed parameterized SQL query against the local SQLite database and returns
@@ -1746,6 +1773,12 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
      * Returns a JSON snapshot of the current connection and sync status.
      */
     func statusJson() throws  -> String
+    
+    /**
+     * Releases a blocked [`Self::next_mutation`] and returns an uncompleted mutation to the
+     * queue.
+     */
+    func stopSending() 
     
     /**
      * Registers a reactive SQL query subscription and invokes `observer.on_rows(rows_json)`
@@ -1920,6 +1953,17 @@ open func beginWriteTx()throws  -> MobileWriteTx {
 }
     
     /**
+     * Reports what happened to a mutation from [`Self::next_mutation`].
+     */
+open func completeMutation(requestId: String, outcome: MobileMutationOutcome)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_complete_mutation(self.uniffiClonePointer(),
+        FfiConverterString.lower(requestId),
+        FfiConverterTypeMobileMutationOutcome.lower(outcome),$0
+    )
+}
+}
+    
+    /**
      * Attaches (or replaces) the background WebSocket sync session against the open local
      * SQLite database.
      */
@@ -2042,7 +2086,23 @@ open func joinChannel(channel: String, metaJson: String?, observer: ChannelObser
 }
     
     /**
-     * Enqueues an optimistic mutation locally in SQLite and immediately notifies reactive queries.
+     * Applies the ops to local SQLite at once and queues the mutation for sending.
+     *
+     * `payload_json` is whatever the app's sender needs to make the real write. It comes back
+     * from [`Self::next_mutation`].
+     */
+open func mutate(requestId: String, slice: String, opsJson: String, payloadJson: String?)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate(self.uniffiClonePointer(),
+        FfiConverterString.lower(requestId),
+        FfiConverterString.lower(slice),
+        FfiConverterString.lower(opsJson),
+        FfiConverterOptionString.lower(payloadJson),$0
+    )
+}
+}
+    
+    /**
+     * Applies the ops to local SQLite at once and queues the mutation, with no payload.
      */
 open func mutateOptimistic(requestId: String, slice: String, opsJson: String)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate_optimistic(self.uniffiClonePointer(),
@@ -2054,11 +2114,35 @@ open func mutateOptimistic(requestId: String, slice: String, opsJson: String)thr
 }
     
     /**
+     * Blocks until there is a mutation to send, and returns it as JSON: the oldest one whose
+     * slice is caught up. Returns `None` when [`Self::stop_sending`] is called while waiting.
+     *
+     * Call this in a loop on a background thread. Send the mutation to your server, then
+     * report the result with [`Self::complete_mutation`] to let the next one out.
+     */
+open func nextMutation()throws  -> String? {
+    return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_next_mutation(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * Returns the number of currently pending optimistic mutations in SQLite.
      */
 open func pendingCount()throws  -> UInt64 {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_count(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Every mutation that has not settled yet, oldest first, as a JSON array.
+     */
+open func pendingMutations()throws  -> String {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_pending_mutations(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2151,6 +2235,16 @@ open func statusJson()throws  -> String {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_status_json(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Releases a blocked [`Self::next_mutation`] and returns an uncompleted mutation to the
+     * queue.
+     */
+open func stopSending() {try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_stop_sending(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -2835,6 +2929,89 @@ public func FfiConverterTypeMobileSyncSessionOptions_lift(_ buf: RustBuffer) thr
 public func FfiConverterTypeMobileSyncSessionOptions_lower(_ value: MobileSyncSessionOptions) -> RustBuffer {
     return FfiConverterTypeMobileSyncSessionOptions.lower(value)
 }
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * What happened when the app sent a mutation to its server.
+ */
+
+public enum MobileMutationOutcome {
+    
+    /**
+     * The server took the write. The local edit stays until the change syncs back.
+     */
+    case accepted
+    /**
+     * The server refused the write. The local edit is rolled back.
+     */
+    case rejected
+    /**
+     * The server could not be reached, or failed. The mutation is handed out again later.
+     */
+    case retry
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileMutationOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = MobileMutationOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileMutationOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .accepted
+        
+        case 2: return .rejected
+        
+        case 3: return .retry
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MobileMutationOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .accepted:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .rejected:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .retry:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileMutationOutcome_lift(_ buf: RustBuffer) throws -> MobileMutationOutcome {
+    return try FfiConverterTypeMobileMutationOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileMutationOutcome_lower(_ value: MobileMutationOutcome) -> RustBuffer {
+    return FfiConverterTypeMobileMutationOutcome.lower(value)
+}
+
+
+
+extension MobileMutationOutcome: Equatable, Hashable {}
+
+
 
 
 /**
@@ -3709,6 +3886,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx() != 53459) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_complete_mutation() != 10092) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync() != 34041) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3739,10 +3919,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel() != 41191) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 16168) {
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate() != 11925) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate_optimistic() != 51634) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_next_mutation() != 36273) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_count() != 34134) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_pending_mutations() != 3663) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_json() != 61915) {
@@ -3767,6 +3956,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_status_json() != 2667) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_stop_sending() != 39817) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_query() != 42805) {
