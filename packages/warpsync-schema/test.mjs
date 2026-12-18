@@ -233,15 +233,27 @@ test('defineWarpSync derives SchemaDef, sliceTables, warpsync.json, sliceId, and
 
   assert.equal(cfg.slice_auth_sql.doc, 'SELECT 1 FROM items WHERE id = $2');
 
-  // 4. sliceId builder
+  // 4. sliceId builder (exact, single-part prefix, composite arity check, static prefix default)
   assert.equal(sync.sliceId('workspace', 'ws1'), 'workspace:ws1');
   assert.equal(sync.sliceId('thread_month', 't42', '2026-12'), 'thread_month:t42:2026-12');
+  assert.equal(sync.sliceId('catalog'), 'catalog:global');
+  assert.equal(sync.sliceId('catalog', 'global'), 'catalog:global');
   assert.equal(sync.sliceId('releases:all'), 'releases:all');
   assert.throws(() => sync.sliceId('workspace'), /requires at least one suffix part/);
+  assert.throws(() => sync.sliceId('thread_month', 't42'), /expects 2 suffix part/);
   assert.throws(() => sync.sliceId('workspace', 'a:b'), /Invalid slice part/);
   assert.throws(() => sync.sliceId('releases:all', 'extra'), /does not take suffix parts/);
 
-  // 5. Optimistic (local keys) vs manual outbox (wire keys) mutation ops
+  // 5. Optimistic (local keys) vs manual outbox (wire keys) mutation ops + composite-PK safety
+  assert.deepEqual(
+    sync.wireUpsert('threadReads', 't1:u1', { id: 't1:u1', threadId: 't1', userId: 'u1', month: '2026-12' }),
+    {
+      op: 'upsert',
+      table: 'thread_reads',
+      id: 't1:u1',
+      row: { thread_id: 't1', user_id: 'u1', month: '2026-12' },
+    },
+  );
   assert.deepEqual(
     sync.upsert('tasks', 't1', { workspaceId: 'ws1', title: 'Ship', done: false, priority: 1 }),
     {
@@ -385,6 +397,22 @@ test('strict validation rejects invalid SQL identifiers, reserved prefixes, and 
       }),
     /must contain ':'/,
   );
+  assert.throws(
+    () =>
+      defineWarpSync({
+        tables: { t },
+        slices: { workspace: { kind: 'typo', tables: ['t'] } },
+      }),
+    /invalid kind/,
+  );
+  const mockDrizzle = {
+    [Symbol.for('drizzle:Name')]: 'tasks',
+    [Symbol.for('drizzle:Columns')]: {
+      id: { name: 'id', columnType: 'PgText', dataType: 'string', notNull: true, primary: true },
+    },
+  };
+  assert.throws(() => fromDrizzleTable(mockDrizzle, { omit: ['missing'] }), /omit references unknown column/);
+  assert.throws(() => fromDrizzleTable(mockDrizzle, { columns: { missing: { nullable: true } } }), /columns override references unknown column/);
 });
 
 function findPostgresBinDir() {

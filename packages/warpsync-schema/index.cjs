@@ -3,9 +3,29 @@
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESERVED_TABLE_PREFIXES = ['_sync_', 'sqlite_'];
 const VALID_COL_TYPES = new Set(['Text', 'Integer', 'Real', 'Boolean', 'Json', 'Blob']);
+const HAS_OWN = Object.prototype.hasOwnProperty;
 
 const DRIZZLE_NAME_SYM = Symbol.for('drizzle:Name');
 const DRIZZLE_COLUMNS_SYM = Symbol.for('drizzle:Columns');
+
+const OPTIONAL_SERVER_CONFIG_FIELDS = [
+  ['databaseUrl', 'database_url'],
+  ['jwtSecret', 'jwt_secret'],
+  ['jwtPublicKeyPem', 'jwt_public_key_pem'],
+  ['internalSecret', 'internal_secret'],
+  ['ringCapacity', 'ring_capacity'],
+  ['snapshotChunkSize', 'snapshot_chunk_size'],
+  ['clientQueueCapacity', 'client_queue_capacity'],
+  ['fallbackPollMs', 'fallback_poll_ms'],
+  ['tailBatchLimit', 'tail_batch_limit'],
+  ['outboxRetentionSecs', 'outbox_retention_secs'],
+  ['settledRequestRetentionSecs', 'settled_request_retention_secs'],
+  ['pruneIntervalSecs', 'prune_interval_secs'],
+  ['authCacheTtlSecs', 'auth_cache_ttl_secs'],
+  ['authCacheMaxEntries', 'auth_cache_max_entries'],
+  ['channels', 'channels'],
+  ['yjs', 'yjs'],
+];
 
 function assertValidIdentifier(name, label) {
   if (typeof name !== 'string' || !IDENT_RE.test(name)) {
@@ -22,60 +42,62 @@ function assertSafeSqlExpr(sql, label) {
   }
 }
 
-function makeColumn(descriptor) {
-  const frozen = Object.freeze({
-    __warpsyncColumn: true,
-    colType: descriptor.colType,
-    isNullable: Boolean(descriptor.isNullable),
-    defaultSql: descriptor.defaultSql ?? null,
-    sourceName: descriptor.sourceName ?? null,
-    columnExpr: descriptor.columnExpr ?? null,
+// Shared prototype so chained col.*() builders allocate zero per-column method closures.
+const ColumnProto = Object.freeze({
+  nullable() {
+    return makeColumn(this.colType, true, this.defaultSql, this.sourceName, this.columnExpr);
+  },
+  notNull() {
+    return makeColumn(this.colType, false, this.defaultSql, this.sourceName, this.columnExpr);
+  },
+  default(sql) {
+    if (typeof sql !== 'string' || sql.trim().length === 0) {
+      throw new Error('col.default(sql) requires a non-empty SQL literal expression');
+    }
+    return makeColumn(this.colType, this.isNullable, sql, this.sourceName, this.columnExpr);
+  },
+  from(pgColumn) {
+    assertValidIdentifier(pgColumn, 'col.from(pgColumn)');
+    return makeColumn(this.colType, this.isNullable, this.defaultSql, pgColumn, this.columnExpr);
+  },
+  expr(pgSql) {
+    assertSafeSqlExpr(pgSql, 'col.expr(pgSql)');
+    return makeColumn(this.colType, this.isNullable, this.defaultSql, this.sourceName, pgSql);
+  },
+  ts() {
+    return makeColumn(this.colType, this.isNullable, this.defaultSql, this.sourceName, this.columnExpr);
+  },
+});
 
-    nullable() {
-      return makeColumn({ ...descriptor, isNullable: true });
-    },
-    notNull() {
-      return makeColumn({ ...descriptor, isNullable: false });
-    },
-    default(sql) {
-      if (typeof sql !== 'string' || sql.trim().length === 0) {
-        throw new Error('col.default(sql) requires a non-empty SQL literal expression');
-      }
-      return makeColumn({ ...descriptor, defaultSql: sql });
-    },
-    from(pgColumn) {
-      assertValidIdentifier(pgColumn, 'col.from(pgColumn)');
-      return makeColumn({ ...descriptor, sourceName: pgColumn });
-    },
-    expr(pgSql) {
-      assertSafeSqlExpr(pgSql, 'col.expr(pgSql)');
-      return makeColumn({ ...descriptor, columnExpr: pgSql });
-    },
-    ts() {
-      return makeColumn({ ...descriptor });
-    },
-  });
-  return frozen;
+function makeColumn(colType, isNullable, defaultSql, sourceName, columnExpr) {
+  const c = Object.create(ColumnProto);
+  c.__warpsyncColumn = true;
+  c.colType = colType;
+  c.isNullable = Boolean(isNullable);
+  c.defaultSql = defaultSql ?? null;
+  c.sourceName = sourceName ?? null;
+  c.columnExpr = columnExpr ?? null;
+  return Object.freeze(c);
 }
 
 const col = Object.freeze({
   text() {
-    return makeColumn({ colType: 'Text', isNullable: false });
+    return makeColumn('Text', false, null, null, null);
   },
   integer() {
-    return makeColumn({ colType: 'Integer', isNullable: false });
+    return makeColumn('Integer', false, null, null, null);
   },
   real() {
-    return makeColumn({ colType: 'Real', isNullable: false });
+    return makeColumn('Real', false, null, null, null);
   },
   boolean() {
-    return makeColumn({ colType: 'Boolean', isNullable: false });
+    return makeColumn('Boolean', false, null, null, null);
   },
   json() {
-    return makeColumn({ colType: 'Json', isNullable: false });
+    return makeColumn('Json', false, null, null, null);
   },
   blob() {
-    return makeColumn({ colType: 'Blob', isNullable: false });
+    return makeColumn('Blob', false, null, null, null);
   },
 });
 
@@ -117,7 +139,6 @@ function defineTable(spec) {
     throw new Error(`table ${JSON.stringify(spec.table)} requires a columns object`);
   }
 
-  const columnEntries = Object.entries(spec.columns);
   const seenLocal = new Set();
   const seenSource = new Set();
   const normalizedColumns = {};
@@ -134,7 +155,7 @@ function defineTable(spec) {
     }
   }
 
-  for (const [localName, rawCol] of columnEntries) {
+  for (const [localName, rawCol] of Object.entries(spec.columns)) {
     assertValidIdentifier(localName, `column on table ${targetTable}`);
     if (!rawCol || typeof rawCol !== 'object' || !rawCol.__warpsyncColumn) {
       throw new Error(
@@ -162,8 +183,7 @@ function defineTable(spec) {
     localToWire[localName] = wireName;
     normalizedColumns[localName] = rawCol;
 
-    // `id` is implicit in WarpSync SQLite (`id TEXT PRIMARY KEY NOT NULL`), so omit it from TableDef.columns
-    // unless explicitly needed, matching WarpSync's documented SQLite schema format.
+    // `id` is implicit in WarpSync SQLite (`id TEXT PRIMARY KEY NOT NULL`).
     if (lowerLocal !== 'id') {
       const colDef = {
         name: localName,
@@ -250,7 +270,10 @@ function mapDrizzleColumnToWarpSync(drizzleCol, overrides) {
 
   let base;
   if (overrides && overrides.colType) {
-    base = makeColumn({ colType: overrides.colType, isNullable: false });
+    if (!VALID_COL_TYPES.has(overrides.colType)) {
+      throw new Error(`unsupported override colType ${JSON.stringify(overrides.colType)}`);
+    }
+    base = makeColumn(overrides.colType, false, null, null, null);
   } else if (columnType === 'PgBoolean' || dataType === 'boolean') {
     base = col.boolean();
   } else if (
@@ -262,16 +285,16 @@ function mapDrizzleColumnToWarpSync(drizzleCol, overrides) {
     columnType === 'PgBigSerial53'
   ) {
     base = col.integer();
+  } else if (columnType === 'PgReal' || columnType === 'PgDoublePrecision') {
+    base = col.real();
   } else if (
-    columnType === 'PgReal' ||
-    columnType === 'PgDoublePrecision' ||
     columnType === 'PgTimestamp' ||
     columnType === 'PgTimestampString' ||
     columnType === 'PgDate' ||
     dataType === 'date'
   ) {
-    // WarpSync coerces ISO-8601 Postgres timestamps into epoch-ms numbers for Real/Integer columns.
-    base = columnType === 'PgReal' || columnType === 'PgDoublePrecision' ? col.real() : col.integer();
+    // WarpSync coerces ISO-8601 Postgres timestamps into epoch-ms numbers for Integer/Real columns.
+    base = col.integer();
   } else if (columnType === 'PgJson' || columnType === 'PgJsonb' || dataType === 'json') {
     base = col.json();
   } else if (columnType === 'PgBytea' || dataType === 'buffer') {
@@ -326,13 +349,25 @@ function fromDrizzleTable(drizzleTable, options = {}) {
   const pickSet = Array.isArray(options.pick) ? new Set(options.pick) : null;
   if (pickSet) {
     for (const k of pickSet) {
-      if (!(k in rawCols)) {
+      if (!HAS_OWN.call(rawCols, k)) {
         throw new Error(`fromDrizzleTable pick references unknown column ${JSON.stringify(k)} on table ${JSON.stringify(pgTableName)}`);
       }
     }
   }
   const omitSet = Array.isArray(options.omit) ? new Set(options.omit) : null;
+  if (omitSet) {
+    for (const k of omitSet) {
+      if (!HAS_OWN.call(rawCols, k)) {
+        throw new Error(`fromDrizzleTable omit references unknown column ${JSON.stringify(k)} on table ${JSON.stringify(pgTableName)}`);
+      }
+    }
+  }
   const colOverrides = options.columns || {};
+  for (const k of Object.keys(colOverrides)) {
+    if (!HAS_OWN.call(rawCols, k)) {
+      throw new Error(`fromDrizzleTable columns override references unknown column ${JSON.stringify(k)} on table ${JSON.stringify(pgTableName)}`);
+    }
+  }
   const extraColumns = options.extraColumns || {};
 
   const primaryPgCols = [];
@@ -349,7 +384,7 @@ function fromDrizzleTable(drizzleTable, options = {}) {
     if (override && override.__warpsyncColumn) {
       columns[propName] = override;
     } else {
-      columns[propName] = mapDrizzleColumnToWarpSync(dCol, override);
+      columns[propName] = mapDrizzleColumnToWarpSync(dCol || {}, override);
     }
   }
 
@@ -380,7 +415,26 @@ function fromDrizzleTable(drizzleTable, options = {}) {
   return defineTable(tableSpec);
 }
 
-function resolveSliceEntry(sliceKey, isExact, entry, tablesMap) {
+function resolveSliceKind(sliceKey, declaredKind) {
+  const hasColon = sliceKey.includes(':');
+  if (declaredKind == null) {
+    return hasColon ? 'exact' : 'prefix';
+  }
+  if (declaredKind !== 'exact' && declaredKind !== 'prefix') {
+    throw new Error(
+      `slice ${JSON.stringify(sliceKey)} has invalid kind ${JSON.stringify(declaredKind)} (expected "prefix" or "exact")`,
+    );
+  }
+  if (declaredKind === 'exact' && !hasColon) {
+    throw new Error(`exact slice ${JSON.stringify(sliceKey)} must contain ':' (e.g. "releases:all")`);
+  }
+  if (declaredKind === 'prefix' && hasColon) {
+    throw new Error(`prefix slice ${JSON.stringify(sliceKey)} must not contain ':'`);
+  }
+  return declaredKind;
+}
+
+function resolveSliceEntry(sliceKey, kind, entry, tablesMap) {
   const normalized = typeof entry === 'string' ? { table: entry } : entry;
   if (!normalized || typeof normalized !== 'object' || typeof normalized.table !== 'string') {
     throw new Error(`slice ${JSON.stringify(sliceKey)} has an invalid table entry`);
@@ -428,7 +482,7 @@ function resolveSliceEntry(sliceKey, isExact, entry, tablesMap) {
     if (typeof normalized.staticSliceValue !== 'string' || normalized.staticSliceValue.trim().length === 0) {
       throw new Error(`slice ${JSON.stringify(sliceKey)} staticSliceValue must be a non-empty string`);
     }
-    if (isExact) {
+    if (kind === 'exact') {
       throw new Error(`exact slice ${JSON.stringify(sliceKey)} cannot set staticSliceValue`);
     }
   }
@@ -448,7 +502,7 @@ function resolveSliceEntry(sliceKey, isExact, entry, tablesMap) {
 
   if (sliceColumns.length === 1) {
     pgConfig.slice_column = sliceColumns[0];
-  } else if (sliceColumns.length > 1 || (!isExact && sliceColumns.length === 0)) {
+  } else if (sliceColumns.length > 1 || (kind === 'prefix' && sliceColumns.length === 0)) {
     pgConfig.slice_columns = sliceColumns;
   }
 
@@ -466,8 +520,94 @@ function resolveSliceEntry(sliceKey, isExact, entry, tablesMap) {
   return {
     tableKey: normalized.table,
     targetTable: tableDef.targetTable,
+    sliceArity: sliceColumns.length,
+    staticSliceValue: normalized.staticSliceValue ?? null,
     pgConfig,
   };
+}
+
+function buildSliceMode(kind, resolvedEntries) {
+  if (kind === 'exact') {
+    return { kind: 'exact' };
+  }
+  let arity = null;
+  let allStatic = true;
+  let staticValue = null;
+  for (const r of resolvedEntries) {
+    if (r.sliceArity > 0) {
+      allStatic = false;
+      if (arity === null) {
+        arity = r.sliceArity;
+      } else if (arity !== r.sliceArity) {
+        arity = -1; // mixed arities within one prefix slice
+      }
+    } else if (staticValue === null) {
+      staticValue = r.staticSliceValue || 'global';
+    }
+  }
+  if (allStatic) {
+    return { kind: 'prefix_static', defaultValue: staticValue || 'global' };
+  }
+  return { kind: 'prefix_dynamic', arity: arity > 0 ? arity : null };
+}
+
+function cloneSliceMap(sliceMap) {
+  const out = {};
+  for (const [k, list] of Object.entries(sliceMap)) {
+    out[k] = list.map((t) => {
+      const copy = { ...t, columns: [...t.columns] };
+      if (t.id_columns) copy.id_columns = [...t.id_columns];
+      if (t.slice_columns) copy.slice_columns = [...t.slice_columns];
+      if (t.column_expressions) copy.column_expressions = { ...t.column_expressions };
+      return copy;
+    });
+  }
+  return out;
+}
+
+function copyLocalRow(tbl, fields, mode) {
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+    throw new Error(`${mode}(${JSON.stringify(tbl.targetTable)}, ...) expects a plain row object`);
+  }
+  const localToWire = tbl._localToWire;
+  const out = {};
+  for (const k in fields) {
+    if (!HAS_OWN.call(fields, k)) continue;
+    const v = fields[k];
+    if (v === undefined) continue;
+    if (k !== 'id' && !(k in localToWire)) {
+      throw new Error(`Unknown column ${JSON.stringify(k)} on table ${JSON.stringify(tbl.targetTable)}`);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function copyWireRow(tbl, fields, mode) {
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+    throw new Error(`${mode}(${JSON.stringify(tbl.targetTable)}, ...) expects a plain row object`);
+  }
+  const localToWire = tbl._localToWire;
+  const out = {};
+  for (const k in fields) {
+    if (!HAS_OWN.call(fields, k)) continue;
+    const v = fields[k];
+    if (v === undefined) continue;
+    if (k === 'id') {
+      if ('id' in localToWire) {
+        out[localToWire.id] = v;
+      } else if (tbl.idColumns.length === 1) {
+        out[tbl.idColumns[0]] = v;
+      }
+      continue;
+    }
+    const wireKey = localToWire[k];
+    if (wireKey === undefined) {
+      throw new Error(`Unknown column ${JSON.stringify(k)} on table ${JSON.stringify(tbl.targetTable)}`);
+    }
+    out[wireKey] = v;
+  }
+  return out;
 }
 
 function defineWarpSync(definition) {
@@ -516,7 +656,7 @@ function defineWarpSync(definition) {
   const exactSlices = {};
   const sliceAuthSql = {};
   const sliceTables = {};
-  const sliceMeta = Object.create(null);
+  const sliceModes = Object.create(null);
 
   for (const [sliceKey, sliceDef] of Object.entries(definition.slices)) {
     if (!sliceKey || typeof sliceKey !== 'string') {
@@ -525,25 +665,20 @@ function defineWarpSync(definition) {
     if (!sliceDef || typeof sliceDef !== 'object') {
       throw new Error(`slice ${JSON.stringify(sliceKey)} must be an object`);
     }
-    const hasColon = sliceKey.includes(':');
-    const isExact = sliceDef.kind != null ? sliceDef.kind === 'exact' : hasColon;
-    if (isExact && !hasColon) {
-      throw new Error(`exact slice ${JSON.stringify(sliceKey)} must contain ':' (e.g. "releases:all")`);
-    }
-    if (!isExact && hasColon) {
-      throw new Error(`prefix slice ${JSON.stringify(sliceKey)} must not contain ':'`);
-    }
+    const kind = resolveSliceKind(sliceKey, sliceDef.kind);
 
     if (!Array.isArray(sliceDef.tables) || sliceDef.tables.length === 0) {
       throw new Error(`slice ${JSON.stringify(sliceKey)} must list at least one table`);
     }
 
+    const resolvedEntries = [];
     const pgTables = [];
     const ownedTables = [];
     const ownedSet = new Set();
 
     for (const entry of sliceDef.tables) {
-      const resolved = resolveSliceEntry(sliceKey, isExact, entry, tablesMap);
+      const resolved = resolveSliceEntry(sliceKey, kind, entry, tablesMap);
+      resolvedEntries.push(resolved);
       pgTables.push(resolved.pgConfig);
       if (!ownedSet.has(resolved.targetTable)) {
         ownedSet.add(resolved.targetTable);
@@ -551,13 +686,13 @@ function defineWarpSync(definition) {
       }
     }
 
-    if (isExact) {
+    if (kind === 'exact') {
       exactSlices[sliceKey] = pgTables;
     } else {
       prefixSlices[sliceKey] = pgTables;
     }
     sliceTables[sliceKey] = ownedTables;
-    sliceMeta[sliceKey] = { isExact };
+    sliceModes[sliceKey] = buildSliceMode(kind, resolvedEntries);
 
     if (sliceDef.authSql != null) {
       assertSafeSqlExpr(sliceDef.authSql, `slice ${sliceKey} authSql`);
@@ -582,55 +717,44 @@ function defineWarpSync(definition) {
     return tbl;
   }
 
-  function validateRowFields(tbl, fields, mode) {
-    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
-      throw new Error(`${mode}(${JSON.stringify(tbl.targetTable)}, ...) expects a plain row object`);
-    }
-    const out = {};
-    for (const [k, v] of Object.entries(fields)) {
-      if (v === undefined) continue;
-      if (k !== 'id' && !(k in tbl._localToWire)) {
-        throw new Error(
-          `Unknown column ${JSON.stringify(k)} on table ${JSON.stringify(tbl.targetTable)}`,
-        );
-      }
-      out[k] = v;
-    }
-    return out;
-  }
-
-  function mapRowToWire(tbl, fields, mode) {
-    const validated = validateRowFields(tbl, fields, mode);
-    const out = {};
-    for (const [k, v] of Object.entries(validated)) {
-      const wireKey = k === 'id' ? tbl.idColumns[0] : tbl._localToWire[k];
-      out[wireKey] = v;
-    }
-    return out;
-  }
-
   function sliceId(name, ...parts) {
-    const meta = sliceMeta[name];
-    if (!meta) {
+    const mode = sliceModes[name];
+    if (!mode) {
       throw new Error(`Unknown WarpSync slice: ${JSON.stringify(name)}`);
     }
-    if (meta.isExact) {
+    if (mode.kind === 'exact') {
       if (parts.length > 0) {
         throw new Error(`Exact slice ${JSON.stringify(name)} does not take suffix parts`);
       }
       return name;
     }
+    if (mode.kind === 'prefix_static' && parts.length === 0) {
+      return `${name}:${mode.defaultValue}`;
+    }
     if (parts.length === 0) {
       throw new Error(`Prefix slice ${JSON.stringify(name)} requires at least one suffix part`);
     }
-    const strParts = parts.map((p) => {
-      const s = String(p);
+    if (mode.kind === 'prefix_dynamic' && mode.arity !== null && parts.length !== mode.arity) {
+      throw new Error(
+        `Prefix slice ${JSON.stringify(name)} expects ${mode.arity} suffix part(s), got ${parts.length}`,
+      );
+    }
+    if (parts.length === 1) {
+      const s = String(parts[0]);
       if (s.length === 0 || s.includes(':')) {
-        throw new Error(`Invalid slice part ${JSON.stringify(p)} for slice ${JSON.stringify(name)}`);
+        throw new Error(`Invalid slice part ${JSON.stringify(parts[0])} for slice ${JSON.stringify(name)}`);
       }
-      return s;
-    });
-    return `${name}:${strParts.join(':')}`;
+      return `${name}:${s}`;
+    }
+    let out = name;
+    for (let i = 0; i < parts.length; i++) {
+      const s = String(parts[i]);
+      if (s.length === 0 || s.includes(':')) {
+        throw new Error(`Invalid slice part ${JSON.stringify(parts[i])} for slice ${JSON.stringify(name)}`);
+      }
+      out += ':' + s;
+    }
+    return out;
   }
 
   function upsert(tableKey, id, row) {
@@ -642,7 +766,7 @@ function defineWarpSync(definition) {
       op: 'upsert',
       table: tbl.targetTable,
       id,
-      row: validateRowFields(tbl, row, 'upsert'),
+      row: copyLocalRow(tbl, row, 'upsert'),
     };
   }
 
@@ -655,7 +779,7 @@ function defineWarpSync(definition) {
       op: 'patch',
       table: tbl.targetTable,
       id,
-      fields: validateRowFields(tbl, fields, 'patch'),
+      fields: copyLocalRow(tbl, fields, 'patch'),
     };
   }
 
@@ -680,7 +804,7 @@ function defineWarpSync(definition) {
       op: 'upsert',
       table: tbl.targetTable,
       id,
-      row: mapRowToWire(tbl, row, 'wireUpsert'),
+      row: copyWireRow(tbl, row, 'wireUpsert'),
     };
   }
 
@@ -693,7 +817,7 @@ function defineWarpSync(definition) {
       op: 'patch',
       table: tbl.targetTable,
       id,
-      fields: mapRowToWire(tbl, fields, 'wirePatch'),
+      fields: copyWireRow(tbl, fields, 'wirePatch'),
     };
   }
 
@@ -707,26 +831,8 @@ function defineWarpSync(definition) {
       notify_on_write: options.notifyOnWrite ?? options.notify_on_write ?? true,
     };
 
-    const optionalFields = [
-      ['databaseUrl', 'database_url'],
-      ['jwtSecret', 'jwt_secret'],
-      ['jwtPublicKeyPem', 'jwt_public_key_pem'],
-      ['internalSecret', 'internal_secret'],
-      ['ringCapacity', 'ring_capacity'],
-      ['snapshotChunkSize', 'snapshot_chunk_size'],
-      ['clientQueueCapacity', 'client_queue_capacity'],
-      ['fallbackPollMs', 'fallback_poll_ms'],
-      ['tailBatchLimit', 'tail_batch_limit'],
-      ['outboxRetentionSecs', 'outbox_retention_secs'],
-      ['settledRequestRetentionSecs', 'settled_request_retention_secs'],
-      ['pruneIntervalSecs', 'prune_interval_secs'],
-      ['authCacheTtlSecs', 'auth_cache_ttl_secs'],
-      ['authCacheMaxEntries', 'auth_cache_max_entries'],
-      ['channels', 'channels'],
-      ['yjs', 'yjs'],
-    ];
-
-    for (const [camel, snake] of optionalFields) {
+    for (let i = 0; i < OPTIONAL_SERVER_CONFIG_FIELDS.length; i++) {
+      const [camel, snake] = OPTIONAL_SERVER_CONFIG_FIELDS[i];
       const val = options[camel] !== undefined ? options[camel] : options[snake];
       if (val !== undefined) {
         cfg[snake] = val;
@@ -734,10 +840,10 @@ function defineWarpSync(definition) {
     }
 
     if (Object.keys(prefixSlices).length > 0) {
-      cfg.prefix_slices = JSON.parse(JSON.stringify(prefixSlices));
+      cfg.prefix_slices = cloneSliceMap(prefixSlices);
     }
     if (Object.keys(exactSlices).length > 0) {
-      cfg.exact_slices = JSON.parse(JSON.stringify(exactSlices));
+      cfg.exact_slices = cloneSliceMap(exactSlices);
     }
     if (Object.keys(sliceAuthSql).length > 0) {
       cfg.slice_auth_sql = { ...sliceAuthSql };
