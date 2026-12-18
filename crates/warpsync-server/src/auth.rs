@@ -57,6 +57,7 @@ struct CacheEntry {
 struct CacheState {
     by_slice: HashMap<SliceId, HashMap<String, CacheEntry>>,
     total_entries: usize,
+    invalidation_epoch: u64,
 }
 
 /// Bounded in-memory TTL cache wrapping a [`SliceAuthorizer`].
@@ -93,6 +94,7 @@ impl CachedSliceAuthorizer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.by_slice.clear();
         state.total_entries = 0;
+        state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
     }
 
     /// Returns the current number of entries stored in the cache (including any not-yet-swept
@@ -110,7 +112,7 @@ impl CachedSliceAuthorizer {
         self.len() == 0
     }
 
-    fn insert(&self, subject: &str, slice: &SliceId, allowed: bool) {
+    fn insert_if_epoch(&self, subject: &str, slice: &SliceId, allowed: bool, expected_epoch: u64) {
         let now = Instant::now();
         let expires_at = now + self.ttl;
         let entry = CacheEntry {
@@ -121,6 +123,9 @@ impl CachedSliceAuthorizer {
             .state
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.invalidation_epoch != expected_epoch {
+            return;
+        }
 
         // Overwriting an existing entry needs zero key allocations and preserves `total_entries`.
         if let Some(existing) = state
@@ -201,7 +206,7 @@ impl SliceAuthorizer for CachedSliceAuthorizer {
             return self.inner.authorize(subject, slice);
         }
 
-        {
+        let epoch = {
             let now = Instant::now();
             let state = self
                 .state
@@ -216,11 +221,12 @@ impl SliceAuthorizer for CachedSliceAuthorizer {
                     return Box::pin(std::future::ready(Ok(entry.allowed)));
                 }
             }
-        }
+            state.invalidation_epoch
+        };
 
         Box::pin(async move {
             let allowed = self.inner.authorize(subject, slice).await?;
-            self.insert(subject, slice, allowed);
+            self.insert_if_epoch(subject, slice, allowed, epoch);
             Ok(allowed)
         })
     }
@@ -231,6 +237,7 @@ impl SliceAuthorizer for CachedSliceAuthorizer {
                 .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
             if let Some(removed) = state.by_slice.remove(slice) {
                 state.total_entries = state.total_entries.saturating_sub(removed.len());
             }
@@ -244,6 +251,7 @@ impl SliceAuthorizer for CachedSliceAuthorizer {
                 .state
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
             let mut removed = 0usize;
             state.by_slice.retain(|_, by_subject| {
                 if by_subject.remove(subject).is_some() {
@@ -646,7 +654,8 @@ mod tests {
         assert_cache_len_exact(&cache, 1);
 
         // Overwrite of existing entry keeps len exact.
-        cache.insert("alice", &ws1, true);
+        let epoch = cache.state.read().unwrap().invalidation_epoch;
+        cache.insert_if_epoch("alice", &ws1, true, epoch);
         assert_cache_len_exact(&cache, 1);
 
         // Different slice queries inner once.
@@ -747,5 +756,68 @@ mod tests {
         assert!(zero_cap.authorize("alice", &ws1).await.unwrap());
         assert_eq!(bypass_inner.calls.load(Ordering::SeqCst), 4);
         assert!(zero_cap.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cached_authorizer_does_not_cache_stale_true_across_inflight_invalidation() {
+        struct DelayedAuthorizer {
+            allow: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            delay_first: AtomicBool,
+        }
+
+        impl SliceAuthorizer for DelayedAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _subject: &'a str,
+                _slice: &'a SliceId,
+            ) -> warpsync_protocol::BoxFuture<'a, Result<bool, AuthError>> {
+                Box::pin(async move {
+                    let decision = self.allow.load(Ordering::SeqCst);
+                    if self.delay_first.swap(false, Ordering::SeqCst) {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    Ok(decision)
+                })
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let inner = Arc::new(DelayedAuthorizer {
+            allow: AtomicBool::new(true),
+            entered: entered.clone(),
+            release: release.clone(),
+            delay_first: AtomicBool::new(true),
+        });
+        let cache = Arc::new(CachedSliceAuthorizer::new(
+            inner.clone(),
+            Duration::from_secs(60),
+            100,
+        ));
+        let ws1 = SliceId::new("workspace:ws1");
+
+        // Start an authorization check that observes `allow = true` before revocation.
+        let cache_clone = cache.clone();
+        let ws1_clone = ws1.clone();
+        let inflight = tokio::spawn(async move { cache_clone.authorize("alice", &ws1_clone).await });
+
+        entered.notified().await;
+
+        // Revoke access and invalidate the slice while the first check is in flight.
+        inner.allow.store(false, Ordering::SeqCst);
+        cache.invalidate_slice(&ws1);
+
+        // Let the in-flight check finish.
+        release.notify_one();
+        let _ = inflight.await.unwrap().unwrap();
+
+        // A subsequent check MUST observe the revocation (`false`), NOT a stale cached `true`.
+        assert!(
+            !cache.authorize("alice", &ws1).await.unwrap(),
+            "stale `true` from in-flight authorize was written into cache after invalidate_slice"
+        );
     }
 }

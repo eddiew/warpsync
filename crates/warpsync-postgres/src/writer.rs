@@ -4,10 +4,11 @@ use warpsync_protocol::{RequestId, RowOp, SliceId};
 
 const WRITE_TX_SQL: &str = r#"
 WITH ins AS (
-    INSERT INTO sync_outbox (xid, slice, ops, request_id)
-    VALUES (pg_current_xact_id()::text::bigint, $1, $2, $3)
+    INSERT INTO sync_outbox (xid, slice, write_seq, ops, request_id)
+    VALUES (pg_current_xact_id()::text::bigint, $1, nextval('sync_outbox_write_seq'), $2, $3)
     ON CONFLICT (xid, slice) DO UPDATE
     SET ops = sync_outbox.ops || EXCLUDED.ops,
+        write_seq = nextval('sync_outbox_write_seq'),
         request_id = COALESCE(sync_outbox.request_id, EXCLUDED.request_id)
     RETURNING xid
 ),

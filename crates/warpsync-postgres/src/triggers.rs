@@ -8,7 +8,7 @@ pub const WAKEUP_CHANNEL: &str = "warpsync_wakeup";
 
 const META_KEY_SCHEMA_HASH: &str = "schema_hash";
 const META_KEY_MANAGED_TABLES: &str = "managed_tables";
-const TRIGGER_GENERATOR_VERSION: &str = "warpsync-triggers-v3";
+const TRIGGER_GENERATOR_VERSION: &str = "warpsync-triggers-v4";
 const PG_MAX_IDENT_LEN: usize = 63;
 
 /// Options controlling generated Postgres capture triggers.
@@ -195,10 +195,11 @@ fn generate_insert_fn(
         FROM new_rows AS r{where_clause}
     ),
     ins AS (
-        INSERT INTO sync_outbox (xid, slice, ops, request_id)
+        INSERT INTO sync_outbox (xid, slice, write_seq, ops, request_id)
         SELECT
             v_xid,
             slice,
+            nextval('sync_outbox_write_seq'),
             jsonb_agg(
                 jsonb_build_object(
                     'op', 'upsert',
@@ -213,6 +214,7 @@ fn generate_insert_fn(
         GROUP BY slice
         ON CONFLICT (xid, slice) DO UPDATE
         SET ops = sync_outbox.ops || EXCLUDED.ops,
+            write_seq = nextval('sync_outbox_write_seq'),
             request_id = COALESCE(sync_outbox.request_id, EXCLUDED.request_id)
         RETURNING slice
     ),
@@ -285,10 +287,11 @@ fn generate_delete_fn(
         FROM old_rows AS r{where_clause}
     ),
     ins AS (
-        INSERT INTO sync_outbox (xid, slice, ops, request_id)
+        INSERT INTO sync_outbox (xid, slice, write_seq, ops, request_id)
         SELECT
             v_xid,
             slice,
+            nextval('sync_outbox_write_seq'),
             jsonb_agg(
                 jsonb_build_object(
                     'op', 'delete',
@@ -302,6 +305,7 @@ fn generate_delete_fn(
         GROUP BY slice
         ON CONFLICT (xid, slice) DO UPDATE
         SET ops = sync_outbox.ops || EXCLUDED.ops,
+            write_seq = nextval('sync_outbox_write_seq'),
             request_id = COALESCE(sync_outbox.request_id, EXCLUDED.request_id)
         RETURNING slice
     ),
@@ -418,16 +422,18 @@ fn generate_update_fn(
         SELECT slice, sort_ord, id, op_obj FROM upserts
     ),
     ins AS (
-        INSERT INTO sync_outbox (xid, slice, ops, request_id)
+        INSERT INTO sync_outbox (xid, slice, write_seq, ops, request_id)
         SELECT
             v_xid,
             slice,
+            nextval('sync_outbox_write_seq'),
             jsonb_agg(op_obj ORDER BY sort_ord, id),
             v_req_id
         FROM combined
         GROUP BY slice
         ON CONFLICT (xid, slice) DO UPDATE
         SET ops = sync_outbox.ops || EXCLUDED.ops,
+            write_seq = nextval('sync_outbox_write_seq'),
             request_id = COALESCE(sync_outbox.request_id, EXCLUDED.request_id)
         RETURNING slice
     ),

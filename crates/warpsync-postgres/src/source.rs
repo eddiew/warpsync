@@ -7,64 +7,12 @@ use warpsync_protocol::{
 };
 
 const READ_CHANGES_SQL: &str = "\
-WITH snap AS ( \
-    SELECT \
-        COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) AS retention_floor, \
-        pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS xmin \
-), \
-matched AS ( \
-    SELECT o.xid, o.slice, o.ops, o.request_id \
-    FROM sync_outbox o \
-    CROSS JOIN snap s \
-    WHERE $2 >= s.retention_floor \
-      AND o.slice = $1 \
-      AND o.xid > $2 \
-      AND o.xid < s.xmin \
-    ORDER BY o.xid ASC \
-    LIMIT $3 \
-) \
-SELECT \
-    s.retention_floor, \
-    s.xmin, \
-    m.xid, \
-    m.slice, \
-    m.ops, \
-    m.request_id \
-FROM snap s \
-LEFT JOIN matched m ON TRUE \
-ORDER BY m.xid ASC NULLS LAST";
+SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
+FROM warpsync_read_changes($1, $2, $3)";
 
 const TAIL_COMMITTED_SQL: &str = "\
-WITH snap AS ( \
-    SELECT \
-        COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) AS retention_floor, \
-        pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS xmin \
-), \
-page_xids AS ( \
-    SELECT DISTINCT o.xid \
-    FROM sync_outbox o \
-    CROSS JOIN snap s \
-    WHERE $1 >= s.retention_floor \
-      AND o.xid > $1 \
-      AND o.xid < s.xmin \
-    ORDER BY o.xid ASC \
-    LIMIT $2 \
-), \
-matched AS ( \
-    SELECT o.xid, o.slice, o.ops, o.request_id \
-    FROM sync_outbox o \
-    INNER JOIN page_xids p ON o.xid = p.xid \
-) \
-SELECT \
-    s.retention_floor, \
-    s.xmin, \
-    m.xid, \
-    m.slice, \
-    m.ops, \
-    m.request_id \
-FROM snap s \
-LEFT JOIN matched m ON TRUE \
-ORDER BY m.xid ASC NULLS LAST, m.slice ASC NULLS LAST";
+SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
+FROM warpsync_tail_committed($1, $2)";
 
 /// Production Postgres `AsyncChangeSource` backed by `sync_outbox` and `pg_snapshot_xmin`.
 ///
@@ -128,22 +76,27 @@ impl PostgresChangeSource {
         Ok(i64_to_u64(row.get(0), "retention_floor")?)
     }
 
-    /// Atomically prunes `sync_outbox` entries up to `effective_floor = min(target_xid, xmin - 1)`
+    /// Atomically prunes `sync_outbox` entries up to `effective_floor = min(target_cursor, last_published_seq)`
     /// and advances `sync_outbox_meta.retention_floor`.
     ///
-    /// Clamping to `xmin - 1` guarantees that no in-flight or held-back transaction is ever pruned
-    /// before it becomes visible to tailers.
-    pub async fn prune_up_to(&self, target_xid: u64) -> Result<u64, SourceError> {
+    /// Publishing committable rows first and clamping to `last_published_seq` guarantees that no
+    /// in-flight or held-back transaction is ever pruned before it becomes visible to tailers.
+    pub async fn prune_up_to(&self, target_cursor: u64) -> Result<u64, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
         let tx = client
             .transaction()
             .await
             .map_err(PgSyncError::from)?;
 
-        // Serialize concurrent pruners on the singleton metadata row and read current xmin.
+        // Publish any committable rows behind current xmin before inspecting last_published_seq.
+        tx.query_one("SELECT warpsync_publish_outbox()", &[])
+            .await
+            .map_err(PgSyncError::from)?;
+
+        // Serialize concurrent pruners on the singleton metadata row.
         let meta_row = tx
             .query_one(
-                "SELECT retention_floor, pg_snapshot_xmin(pg_current_snapshot())::text::bigint \
+                "SELECT retention_floor, last_published_seq \
                  FROM sync_outbox_meta \
                  WHERE id = 1 \
                  FOR UPDATE",
@@ -153,13 +106,16 @@ impl PostgresChangeSource {
             .map_err(PgSyncError::from)?;
 
         let _current_floor = i64_to_u64(meta_row.get(0), "retention_floor")?;
-        let xmin = i64_to_u64(meta_row.get(1), "xmin")?;
-        let effective_floor = target_xid.min(xmin.saturating_sub(1));
+        let last_published = i64_to_u64(meta_row.get(1), "last_published_seq")?;
+        let effective_floor = target_cursor.min(last_published);
         let floor_i64 = u64_to_i64(effective_floor, "effective_floor")?;
 
-        tx.execute("DELETE FROM sync_outbox WHERE xid <= $1", &[&floor_i64])
-            .await
-            .map_err(PgSyncError::from)?;
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE published_seq IS NOT NULL AND published_seq <= $1",
+            &[&floor_i64],
+        )
+        .await
+        .map_err(PgSyncError::from)?;
 
         tx.execute(
             "UPDATE sync_outbox_meta \
@@ -176,26 +132,31 @@ impl PostgresChangeSource {
 
     /// Prunes `sync_outbox` entries whose `created_at` is older than `max_age_secs` seconds.
     ///
-    /// Finds the highest `xid` matching the age threshold and delegates to [`Self::prune_up_to`]
-    /// so `retention_floor` is updated atomically and clamped to `xmin - 1`. Returns `Ok(None)`
-    /// when no outbox rows qualify for pruning.
+    /// Finds the highest `published_seq` matching the age threshold and delegates to
+    /// [`Self::prune_up_to`] so `retention_floor` is updated atomically and never overtakes
+    /// unpublished or in-flight transactions. Returns `Ok(None)` when no outbox rows qualify.
     pub async fn prune_older_than(&self, max_age_secs: i64) -> Result<Option<u64>, SourceError> {
         let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        client
+            .query_one("SELECT warpsync_publish_outbox()", &[])
+            .await
+            .map_err(PgSyncError::from)?;
         let secs = max_age_secs as f64;
         let row = client
             .query_one(
-                "SELECT MAX(xid) \
+                "SELECT MAX(published_seq) \
                  FROM sync_outbox \
-                 WHERE created_at < now() - make_interval(secs => $1::double precision)",
+                 WHERE published_seq IS NOT NULL \
+                   AND created_at < now() - make_interval(secs => $1::double precision)",
                 &[&secs],
             )
             .await
             .map_err(PgSyncError::from)?;
-        let maybe_max_xid: Option<i64> = row.get(0);
-        match maybe_max_xid {
-            Some(max_xid) => {
-                let target_xid = i64_to_u64(max_xid, "target_xid")?;
-                let effective_floor = self.prune_up_to(target_xid).await?;
+        let maybe_max_seq: Option<i64> = row.get(0);
+        match maybe_max_seq {
+            Some(max_seq) => {
+                let target_cursor = i64_to_u64(max_seq, "target_cursor")?;
+                let effective_floor = self.prune_up_to(target_cursor).await?;
                 Ok(Some(effective_floor))
             }
             None => Ok(None),
@@ -312,7 +273,7 @@ impl PostgresChangeSource {
             ));
         };
         let retention_floor = i64_to_u64(first.get(0), "retention_floor")?;
-        let xmin = i64_to_u64(first.get(1), "xmin")?;
+        let last_published_seq = i64_to_u64(first.get(1), "last_published_seq")?;
         if after_watermark < retention_floor {
             return Err(SourceError::CursorExpired {
                 slice: SliceId::new("*"),
@@ -327,7 +288,7 @@ impl PostgresChangeSource {
         let txs = decode_cte_outbox_rows(rows)?;
         let next_watermark = match txs.last() {
             Some(last) => last.cursor,
-            None => after_watermark.max(xmin.saturating_sub(1)),
+            None => after_watermark.max(last_published_seq),
         };
 
         Ok((next_watermark, txs))
@@ -378,17 +339,21 @@ fn decode_cte_outbox_rows(rows: Vec<tokio_postgres::Row>) -> Result<Vec<Committe
 
     let mut txs = Vec::with_capacity(rows.len());
     for row in rows {
-        let Some(xid_i64): Option<i64> = row.get(2) else {
+        let Some(pseq_i64): Option<i64> = row.get(2) else {
             continue;
         };
+        let Some(xid_i64): Option<i64> = row.get(3) else {
+            continue;
+        };
+        let cursor = i64_to_u64(pseq_i64, "published_seq")?;
         let xid = i64_to_u64(xid_i64, "xid")?;
-        let slice_str: String = row.get(3);
-        let ops_val: serde_json::Value = row.get(4);
-        let request_id: Option<String> = row.get(5);
+        let slice_str: String = row.get(4);
+        let ops_val: serde_json::Value = row.get(5);
+        let request_id: Option<String> = row.get(6);
         let ops: Vec<RowOp> = serde_json::from_value(ops_val).map_err(PgSyncError::from)?;
         txs.push(CommittedTx {
             slice: SliceId::new(slice_str),
-            cursor: xid,
+            cursor,
             tx_id: xid,
             request_id: request_id.map(RequestId::new),
             ops,

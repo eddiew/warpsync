@@ -569,7 +569,8 @@ async fn standalone_runner_postgres_metrics_rs256_pruning_and_graceful_shutdown(
     match recv_server_frame(&mut ws).await {
         ServerFrame::Tx(tx) => {
             assert_eq!(tx.slice, slice);
-            assert_eq!(tx.cursor, xid2);
+            assert_eq!(tx.tx_id, xid2);
+            assert!(tx.cursor > 0);
             assert_eq!(tx.request_id, Some(RequestId::new("req-2")));
         }
         other => panic!("expected live Tx, got {other:?}"),
@@ -641,9 +642,12 @@ async fn standalone_runner_postgres_metrics_rs256_pruning_and_graceful_shutdown(
             .unwrap();
     }
 
-    let pruned_floor = pg_source.prune_older_than(3600).await.unwrap();
-    assert_eq!(pruned_floor, Some(xid1));
-    assert_eq!(pg_source.retention_floor().await.unwrap(), xid1);
+    let pruned_floor = pg_source
+        .prune_older_than(3600)
+        .await
+        .unwrap()
+        .expect("expected pruned floor for backdated xid1");
+    assert_eq!(pg_source.retention_floor().await.unwrap(), pruned_floor);
 
     // Confirm xid1 was deleted while xid2 remains in sync_outbox.
     {

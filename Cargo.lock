@@ -2977,8 +2977,10 @@ name = "warpsync-sim"
 version = "0.3.2"
 dependencies = [
  "serde_json",
+ "tempfile",
  "warpsync-core",
  "warpsync-protocol",
+ "warpsync-sqlite",
 ]
 
 [[package]]

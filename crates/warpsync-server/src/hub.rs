@@ -62,6 +62,7 @@ struct HubCounters {
     snapshots_served_total: AtomicU64,
     resyncs_triggered_total: AtomicU64,
     revocations_total: AtomicU64,
+    revocation_epoch: AtomicU64,
 }
 
 /// Outbound frame delivered to raw WebSocket connections.
@@ -651,9 +652,58 @@ impl AsyncSyncHub {
         true
     }
 
+    /// Atomically grants `slices` to `client_id` only if `revocation_epoch` still equals
+    /// `expected_epoch` under the hub write lock. Returns `Some(true)` if granted (or empty),
+    /// `Some(false)` if the client is gone, or `None` if a concurrent revocation changed the epoch.
+    pub fn grant_slices_if_epoch(
+        &self,
+        client_id: &str,
+        slices: &[SliceId],
+        expires_at_ms: u64,
+        expected_epoch: u64,
+    ) -> Option<bool> {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        if self.counters.revocation_epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        if slices.is_empty() {
+            return Some(true);
+        }
+        let Some(handle) = state.clients.get_mut(client_id) else {
+            return Some(false);
+        };
+        let mut added = false;
+        for slice in slices {
+            if handle.granted.insert(slice.clone()) {
+                added = true;
+            }
+        }
+        if added {
+            let slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
+            state.try_send(
+                &self.counters,
+                client_id,
+                ServerFrame::Ready {
+                    slices_granted,
+                    expires_at_ms,
+                },
+            );
+        }
+        Some(true)
+    }
+
+    /// Monotonic counter incremented on every revocation call, used by callers that perform async
+    /// authorization before granting slices to detect concurrent revocations.
+    pub fn revocation_epoch(&self) -> u64 {
+        self.counters.revocation_epoch.load(Ordering::Acquire)
+    }
+
     /// Immediately revokes `slice` for a single `client_id` and emits `ServerFrame::SliceRevoked`.
     pub fn revoke_slice(&self, client_id: &str, slice: &SliceId) -> bool {
         let mut state = self.state.write().expect("hub state lock poisoned");
+        self.counters
+            .revocation_epoch
+            .fetch_add(1, Ordering::Release);
         let Some(handle) = state.clients.get_mut(client_id) else {
             return false;
         };
@@ -676,6 +726,9 @@ impl AsyncSyncHub {
     /// Returns the number of clients notified.
     pub fn revoke_slice_all(&self, slice: &SliceId) -> usize {
         let mut state = self.state.write().expect("hub state lock poisoned");
+        self.counters
+            .revocation_epoch
+            .fetch_add(1, Ordering::Release);
         let targets: Vec<String> = state
             .clients
             .iter()

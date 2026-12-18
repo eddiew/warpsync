@@ -1,6 +1,6 @@
 # WarpSync Contract
 
-A local-first, database-agnostic sync engine in Rust with machine-checked Lean 4 protocol proofs and deterministic simulation testing.
+A local-first, database-agnostic sync engine in Rust verified with deterministic chaos simulation and Postgres/SQLite MVCC tests.
 
 ## 1. Boundaries
 
@@ -69,7 +69,7 @@ All server database access sits behind the DB-agnostic `ChangeSource` / `AsyncCh
 - **PgBouncer-safe request attribution:** Application transactions tag optimistic writes with `SET LOCAL warpsync.request_id` (`withRequestId` / `setRequestId` in `@warpsync/server-sdk`), and can mute triggers during bulk backfills with `SET LOCAL warpsync.suppress_outbox = '1'` (`suppressOutbox`).
 - **Wakeups:** Triggers call `pg_notify('warpsync_wakeup', '')` when `notify_on_write` is enabled, waking `LISTEN warpsync_wakeup` on `warpsync-server`. High-concurrency write clusters can disable `notify_on_write` and rely on `POST /internal/wakeup` or the fallback poll.
 - **Explicit writes:** Non-Postgres backends or services that prefer manual outbox writes can call `write_tx` (`writeSyncOutbox` / `TxOutboxCollector`) inside their transaction.
-- **Commit-order safety (`pg_snapshot_xmin`):** Tailers and slice readers only expose rows with `xid < pg_snapshot_xmin(pg_current_snapshot())`, so out-of-order commits can never be skipped.
+- **Commit-order safety (`pg_snapshot_xmin` + `published_seq`):** Capture triggers record a monotonic `write_seq` per statement (updated on conflict), and `warpsync_publish_outbox()` assigns monotonic `published_seq` cursors to committed transactions strictly below `pg_snapshot_xmin(pg_current_snapshot())` ordered by `MAX(write_seq)`. Out-of-order commits are never skipped and same-row concurrent updates always replay in Postgres's true commit order.
 
 ## 7. Table & Column Projection
 
@@ -100,5 +100,5 @@ WarpSync splits projection cleanly between server and client so each side does o
 
 ## 10. Verification
 
-- **Lean 4 proofs (`lean/WarpSync/`):** Zero-`sorry` proofs of `xmin` commit completeness, snapshot + delta convergence, optimistic `request_id` convergence, and slice revocation safety.
-- **Deterministic Simulation Testing (`crates/warpsync-sim`):** Seeded fuzzer injecting out-of-order commits, WebSocket drops, frame duplicates, outbox truncation, slice revocations, and optimistic collisions and rejections.
+- **Deterministic Simulation Testing (`crates/warpsync-sim`):** Seeded fuzzer driving both `ClientEngine` and disk-backed `SqliteClientStore` across out-of-order commits, WebSocket drops, frame duplicates, outbox truncation, shared-row slice moves, slice revocations, explicit evictions, disk restarts, and optimistic collisions/rejections.
+- **Real Postgres MVCC & E2E Tests (`crates/warpsync-postgres`, `crates/warpsync-server`):** Concurrent multi-connection Postgres 18 tests exercising same-row `READ COMMITTED` contention, `REPEATABLE READ` snapshots, capture triggers, pruning, and async `Subscribe` vs. `/internal/revoke` races.

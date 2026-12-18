@@ -1,6 +1,5 @@
 target/
 dist/
-/lean/.lake
 .DS_Store
 *.sqlite
 *.sqlite-wal

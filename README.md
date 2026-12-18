@@ -30,7 +30,7 @@ Local-first apps feel fast because they read and write locally. WarpSync handles
 - **Your existing Postgres.** Statement-level triggers + `sync_outbox`. No replication slots, no extra DB.
 - **Real local SQLite.** Typed tables, secondary indexes, local FTS5, and offline optimistic writes.
 - **One WebSocket.** Relational slices, Yjs/TipTap docs, and presence share one auth and `/internal/revoke` path.
-- **Verified core.** [Lean 4](lean/WarpSync/Theorems.lean) protocol proofs (17 theorems, 0 `sorry`), deterministic simulator (`warpsync-sim`), and one Rust engine for Node, iOS, and Android.
+- **Chaos-tested core.** Deterministic simulator (`warpsync-sim`) against real SQLite, concurrent Postgres 18 MVCC tests, and one Rust engine for Node, iOS, and Android.
 
 <p align="center">
   <picture>
@@ -111,7 +111,7 @@ await client.mutateOptimistic('req-1', 'workspace:ws1', [
 - [Slices and Auth](docs/SLICES_AND_AUTH.md) — Slice config, `slice_auth_sql`, eviction, and revocation.
 - [Yjs and TipTap](docs/YJS_AND_TIPTAP.md) — Collaborative docs with `SqliteYjsCache`.
 - [Mobile](docs/MOBILE.md) — iOS, Android, and Expo integration.
-- [Contract](docs/CONTRACT.md) — Wire protocol and formal guarantees.
+- [Contract](docs/CONTRACT.md) — Wire protocol and sync guarantees.
 - [Deploy](docs/DEPLOY.md) — Production config, env vars, and hosting.
 - [Benchmarks](docs/BENCHMARKS.md) — Full benchmark results.
 
@@ -120,7 +120,6 @@ await client.mutateOptimistic('req-1', 'workspace:ws1', [
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-(cd lean && lake build)
 (cd packages/warpsync-server-sdk && npm test)
 (cd packages/warpsync-yjs && npm test)
 ```

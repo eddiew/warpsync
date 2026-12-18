@@ -637,16 +637,58 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             }
                             drop(seen_to_check);
 
-                            let results = join_all(
-                                unique_to_check
-                                    .iter()
-                                    .map(|slice| authorizer.authorize(&claims.subject, slice)),
-                            )
-                            .await;
-                            let auth_map: HashMap<SliceId, Result<bool, AuthError>> =
-                                unique_to_check.into_iter().zip(results).collect();
+                            let mut auth_map: HashMap<SliceId, Result<bool, AuthError>> =
+                                HashMap::with_capacity(unique_to_check.len());
+                            let mut to_check = unique_to_check;
+                            for attempt in 0..4 {
+                                let epoch_before = state.hub.revocation_epoch();
+                                let results = join_all(
+                                    to_check
+                                        .iter()
+                                        .map(|slice| authorizer.authorize(&claims.subject, slice)),
+                                )
+                                .await;
+                                let mut batch_granted = Vec::new();
+                                for (slice, res) in to_check.into_iter().zip(results) {
+                                    if matches!(res, Ok(true)) {
+                                        batch_granted.push(slice);
+                                    } else {
+                                        auth_map.insert(slice, res);
+                                    }
+                                }
+                                if batch_granted.is_empty() {
+                                    break;
+                                }
+                                match state.hub.grant_slices_if_epoch(
+                                    &client_id,
+                                    &batch_granted,
+                                    expires_at_ms,
+                                    epoch_before,
+                                ) {
+                                    Some(_) => {
+                                        for slice in batch_granted {
+                                            auth_map.insert(slice, Ok(true));
+                                        }
+                                        break;
+                                    }
+                                    None => {
+                                        if attempt == 3 {
+                                            for slice in batch_granted {
+                                                auth_map.insert(
+                                                    slice,
+                                                    Err(AuthError::AuthorizerFailed(
+                                                        "concurrent revocation during authorization"
+                                                            .into(),
+                                                    )),
+                                                );
+                                            }
+                                            break;
+                                        }
+                                        to_check = batch_granted;
+                                    }
+                                }
+                            }
 
-                            let mut newly_granted = Vec::new();
                             let mut allowed_subs = Vec::with_capacity(slices.len());
                             let mut direct_frames: Vec<ServerFrame> = Vec::new();
 
@@ -658,9 +700,6 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 } else {
                                     match auth_map.get(&sub.slice) {
                                         Some(Ok(true)) => {
-                                            if !newly_granted.contains(&sub.slice) {
-                                                newly_granted.push(sub.slice.clone());
-                                            }
                                             allowed_subs.push(sub);
                                         }
                                         Some(Ok(false)) => {
@@ -686,14 +725,6 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                         }
                                     }
                                 }
-                            }
-
-                            if !newly_granted.is_empty() {
-                                state.hub.grant_slices(
-                                    &client_id,
-                                    &newly_granted,
-                                    expires_at_ms,
-                                );
                             }
 
                             for frame in direct_frames {
@@ -723,21 +754,41 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     let authorized = if already_granted {
                                         Ok(true)
                                     } else if let Some(ref authorizer) = state.slice_authorizer {
-                                        match authorizer
-                                            .authorize(&claims.subject, &auth_slice)
-                                            .await
-                                        {
-                                            Ok(true) => {
-                                                state.hub.grant_slices(
-                                                    &client_id,
-                                                    std::slice::from_ref(&auth_slice),
-                                                    expires_at_ms,
-                                                );
-                                                Ok(true)
+                                        let mut outcome = Err(
+                                            "concurrent revocation during authorization".to_string(),
+                                        );
+                                        for _attempt in 0..4 {
+                                            let epoch_before = state.hub.revocation_epoch();
+                                            match authorizer
+                                                .authorize(&claims.subject, &auth_slice)
+                                                .await
+                                            {
+                                                Ok(true) => {
+                                                    if state
+                                                        .hub
+                                                        .grant_slices_if_epoch(
+                                                            &client_id,
+                                                            std::slice::from_ref(&auth_slice),
+                                                            expires_at_ms,
+                                                            epoch_before,
+                                                        )
+                                                        .is_some()
+                                                    {
+                                                        outcome = Ok(true);
+                                                        break;
+                                                    }
+                                                }
+                                                Ok(false) => {
+                                                    outcome = Ok(false);
+                                                    break;
+                                                }
+                                                Err(err) => {
+                                                    outcome = Err(err.to_string());
+                                                    break;
+                                                }
                                             }
-                                            Ok(false) => Ok(false),
-                                            Err(err) => Err(err.to_string()),
                                         }
+                                        outcome
                                     } else {
                                         Ok(false)
                                     };

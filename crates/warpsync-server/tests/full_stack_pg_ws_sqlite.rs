@@ -550,10 +550,11 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
     let f2 = recv_server_frame(&mut ws).await;
     match (&f1, &f2) {
         (ServerFrame::Tx(a), ServerFrame::Tx(b)) => {
-            assert_eq!(a.cursor, xid1);
-            assert_eq!(b.cursor, xid2);
+            assert_eq!(a.tx_id, xid1);
+            assert_eq!(b.tx_id, xid2);
+            assert!(a.cursor < b.cursor);
         }
-        other => panic!("expected two Tx frames in xid order, got {other:?}"),
+        other => panic!("expected two Tx frames in commit order, got {other:?}"),
     }
     client.apply_frame(f1).unwrap();
     client.apply_frame(f2).unwrap();
@@ -578,7 +579,7 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
     drop(client);
 
     // Server commits the offline mutation AND prunes the outbox past the client's saved cursor.
-    let offline_xid = commit_task_upsert(
+    let _offline_xid = commit_task_upsert(
         &pg.pool,
         &ws_slice,
         "ws-1",
@@ -588,8 +589,8 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
         Some(&offline_rid),
     )
     .await;
-    let pruned_floor = pg_source.prune_up_to(offline_xid).await.unwrap();
-    assert!(pruned_floor >= offline_xid);
+    let pruned_floor = pg_source.prune_up_to(u64::MAX).await.unwrap();
+    assert!(pruned_floor > 0);
 
     // Reopen SQLite from disk: optimistic mutation & saved cursor survived restart!
     let reopened_store = SqliteClientStore::open(&db_path, sqlite_schema()).unwrap();

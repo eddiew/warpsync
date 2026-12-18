@@ -8,4 +8,6 @@ publish = false
 [dependencies]
 warpsync-protocol = { path = "../warpsync-protocol" }
 warpsync-core = { path = "../warpsync-core" }
+warpsync-sqlite = { path = "../warpsync-sqlite" }
 serde_json.workspace = true
+tempfile = "3"

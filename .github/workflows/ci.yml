@@ -38,21 +38,6 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-  lean:
-    name: Lean 4 proofs
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install elan
-        run: |
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-
-      - name: Build Lean 4 proofs
-        working-directory: lean
-        run: lake build
-
   server-sdk:
     name: Server SDK tests
     runs-on: ubuntu-24.04

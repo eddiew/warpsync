@@ -940,3 +940,133 @@ async fn cached_authorizer_concurrent_multi_slice_and_revoke_cache_invalidation(
     let _ = ws2.close(None).await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn inflight_subscribe_racing_with_internal_revoke_does_not_grant_revoked_slice() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct RacingAuthorizer {
+        allow: AtomicBool,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        pause_first: AtomicBool,
+    }
+
+    impl SliceAuthorizer for RacingAuthorizer {
+        fn authorize<'a>(
+            &'a self,
+            _subject: &'a str,
+            _slice: &'a SliceId,
+        ) -> warpsync_protocol::BoxFuture<'a, Result<bool, AuthError>> {
+            Box::pin(async move {
+                let decision = self.allow.load(Ordering::SeqCst);
+                if self.pause_first.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(decision)
+            })
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let inner = Arc::new(RacingAuthorizer {
+        allow: AtomicBool::new(true),
+        entered: entered.clone(),
+        release: release.clone(),
+        pause_first: AtomicBool::new(true),
+    });
+    let cached: Arc<dyn SliceAuthorizer> = Arc::new(CachedSliceAuthorizer::new(
+        inner.clone(),
+        Duration::from_secs(60),
+        100,
+    ));
+
+    let adapter = SyncSourceAdapter::new(InMemoryOutbox::new());
+    let hub = Arc::new(AsyncSyncHub::new(
+        Arc::new(adapter),
+        HubConfig {
+            fallback_poll_interval: Duration::from_secs(30),
+            ..HubConfig::default()
+        },
+    ));
+    let auth = Arc::new(Hs256JwtAuth::new("race-secret"));
+    let internal_secret = "race-internal".to_string();
+    let router = build_router_with_authorizer(
+        hub.clone(),
+        auth.clone(),
+        ServerConfig {
+            internal_secret: Some(internal_secret.clone()),
+        },
+        None,
+        Some(cached),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let slice = SliceId::new("workspace:secret");
+    let token = auth
+        .sign_identity("alice", Duration::from_secs(300))
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/sync/ws"))
+        .await
+        .unwrap();
+    send_frame(
+        &mut ws,
+        &ClientFrame::Hello {
+            token,
+            client_id: "c-race".into(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, ServerFrame::Ready { .. }));
+
+    // Client subscribes with a cached cursor while auth is about to be revoked mid-flight.
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(slice.clone(), Some(5))],
+        },
+    )
+    .await;
+
+    // Wait until the server's authorizer has already observed `allow = true` and paused.
+    entered.notified().await;
+
+    // Now revoke in the backing store and call POST /internal/revoke while Subscribe is in flight.
+    inner.allow.store(false, Ordering::SeqCst);
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth(&internal_secret)
+        .json(&json!({ "slice": "workspace:secret" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Unblock the paused authorize call: the server MUST detect the revocation epoch change,
+    // re-authorize against the backing store, and emit SliceRevoked (NEVER Ready/Snapshot).
+    release.notify_one();
+
+    match recv_frame(&mut ws).await {
+        ServerFrame::SliceRevoked { slice: s } => assert_eq!(s, slice),
+        other => panic!(
+            "in-flight Subscribe racing with /internal/revoke must return SliceRevoked, got {other:?}"
+        ),
+    }
+    assert!(
+        !hub.is_slice_granted("c-race", &slice),
+        "revoked slice must not be granted on the hub after in-flight race"
+    );
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}

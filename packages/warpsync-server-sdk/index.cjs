@@ -7,26 +7,83 @@ const crypto = require('node:crypto');
  * Matches `crates/warpsync-postgres/src/schema.rs` (`MIGRATION_SQL`).
  */
 const WARPSYNC_MIGRATION_SQL = `
+CREATE SEQUENCE IF NOT EXISTS sync_outbox_write_seq;
+
 CREATE TABLE IF NOT EXISTS sync_outbox (
     xid BIGINT NOT NULL,
     slice TEXT NOT NULL,
+    write_seq BIGINT NOT NULL DEFAULT nextval('sync_outbox_write_seq'),
+    published_seq BIGINT,
     ops JSONB NOT NULL,
     request_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (xid, slice)
 );
 
+ALTER TABLE sync_outbox
+    ADD COLUMN IF NOT EXISTS write_seq BIGINT NOT NULL DEFAULT nextval('sync_outbox_write_seq');
+
+ALTER TABLE sync_outbox
+    ADD COLUMN IF NOT EXISTS published_seq BIGINT;
+
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_slice_xid
     ON sync_outbox (slice, xid);
 
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_published_seq
+    ON sync_outbox (published_seq)
+    WHERE published_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_slice_published_seq
+    ON sync_outbox (slice, published_seq)
+    WHERE published_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_unpublished_xid
+    ON sync_outbox (xid)
+    WHERE published_seq IS NULL;
+
 CREATE TABLE IF NOT EXISTS sync_outbox_meta (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
-    retention_floor BIGINT NOT NULL DEFAULT 0
+    retention_floor BIGINT NOT NULL DEFAULT 0,
+    last_published_seq BIGINT NOT NULL DEFAULT 0
 );
 
-INSERT INTO sync_outbox_meta (id, retention_floor)
-VALUES (1, 0)
+ALTER TABLE sync_outbox_meta
+    ADD COLUMN IF NOT EXISTS last_published_seq BIGINT NOT NULL DEFAULT 0;
+
+INSERT INTO sync_outbox_meta (id, retention_floor, last_published_seq)
+VALUES (1, 0, 0)
 ON CONFLICT (id) DO NOTHING;
+
+DO $$
+DECLARE
+    v_floor BIGINT;
+    v_last BIGINT;
+    v_max_xid BIGINT;
+    v_xmin BIGINT;
+BEGIN
+    SELECT retention_floor, last_published_seq
+    INTO v_floor, v_last
+    FROM sync_outbox_meta
+    WHERE id = 1
+    FOR UPDATE;
+
+    IF v_last = 0 THEN
+        v_xmin := pg_snapshot_xmin(pg_current_snapshot())::text::bigint;
+        SELECT COALESCE(MAX(xid), 0) INTO v_max_xid
+        FROM sync_outbox
+        WHERE published_seq IS NULL AND xid < v_xmin;
+
+        IF v_floor > 0 OR v_max_xid > 0 THEN
+            UPDATE sync_outbox
+            SET published_seq = xid
+            WHERE published_seq IS NULL AND xid < v_xmin;
+
+            UPDATE sync_outbox_meta
+            SET last_published_seq = GREATEST(v_floor, v_max_xid)
+            WHERE id = 1;
+        END IF;
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS sync_settled_requests (
     slice TEXT NOT NULL,
@@ -43,13 +100,172 @@ CREATE TABLE IF NOT EXISTS sync_trigger_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE OR REPLACE FUNCTION warpsync_publish_outbox()
+RETURNS BIGINT
+LANGUAGE plpgsql
+AS $warpsync_pub$
+DECLARE
+    v_last BIGINT;
+    v_xmin BIGINT;
+    v_next BIGINT;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM sync_outbox
+        WHERE published_seq IS NULL
+          AND xid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
+    ) THEN
+        RETURN COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0);
+    END IF;
+
+    SELECT last_published_seq
+    INTO v_last
+    FROM sync_outbox_meta
+    WHERE id = 1
+    FOR UPDATE;
+
+    v_xmin := pg_snapshot_xmin(pg_current_snapshot())::text::bigint;
+
+    WITH batch AS (
+        SELECT
+            xid,
+            v_last + ROW_NUMBER() OVER (ORDER BY MAX(write_seq) ASC, xid ASC) AS pseq
+        FROM sync_outbox
+        WHERE published_seq IS NULL
+          AND xid < v_xmin
+        GROUP BY xid
+    ),
+    upd AS (
+        UPDATE sync_outbox o
+        SET published_seq = b.pseq
+        FROM batch b
+        WHERE o.xid = b.xid
+          AND o.published_seq IS NULL
+        RETURNING b.pseq
+    )
+    SELECT COALESCE(MAX(pseq), v_last) INTO v_next FROM upd;
+
+    IF v_next > v_last THEN
+        UPDATE sync_outbox_meta
+        SET last_published_seq = v_next
+        WHERE id = 1;
+    END IF;
+
+    RETURN v_next;
+END;
+$warpsync_pub$;
+
+CREATE OR REPLACE FUNCTION warpsync_read_changes(
+    p_slice TEXT,
+    p_after BIGINT,
+    p_limit BIGINT
+)
+RETURNS TABLE (
+    retention_floor BIGINT,
+    last_published_seq BIGINT,
+    published_seq BIGINT,
+    xid BIGINT,
+    slice TEXT,
+    ops JSONB,
+    request_id TEXT
+)
+LANGUAGE plpgsql
+AS $warpsync_rc$
+BEGIN
+    PERFORM warpsync_publish_outbox();
+
+    RETURN QUERY
+    WITH meta AS (
+        SELECT
+            COALESCE((SELECT m.retention_floor FROM sync_outbox_meta m WHERE m.id = 1), 0) AS retention_floor,
+            COALESCE((SELECT m.last_published_seq FROM sync_outbox_meta m WHERE m.id = 1), 0) AS last_published_seq
+    ),
+    matched AS (
+        SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+        FROM sync_outbox o
+        CROSS JOIN meta m
+        WHERE p_after >= m.retention_floor
+          AND o.slice = p_slice
+          AND o.published_seq IS NOT NULL
+          AND o.published_seq > p_after
+        ORDER BY o.published_seq ASC
+        LIMIT p_limit
+    )
+    SELECT
+        m.retention_floor,
+        m.last_published_seq,
+        matched.published_seq,
+        matched.xid,
+        matched.slice,
+        matched.ops,
+        matched.request_id
+    FROM meta m
+    LEFT JOIN matched ON TRUE
+    ORDER BY matched.published_seq ASC NULLS LAST;
+END;
+$warpsync_rc$;
+
+CREATE OR REPLACE FUNCTION warpsync_tail_committed(
+    p_after BIGINT,
+    p_limit BIGINT
+)
+RETURNS TABLE (
+    retention_floor BIGINT,
+    last_published_seq BIGINT,
+    published_seq BIGINT,
+    xid BIGINT,
+    slice TEXT,
+    ops JSONB,
+    request_id TEXT
+)
+LANGUAGE plpgsql
+AS $warpsync_tc$
+BEGIN
+    PERFORM warpsync_publish_outbox();
+
+    RETURN QUERY
+    WITH meta AS (
+        SELECT
+            COALESCE((SELECT m.retention_floor FROM sync_outbox_meta m WHERE m.id = 1), 0) AS retention_floor,
+            COALESCE((SELECT m.last_published_seq FROM sync_outbox_meta m WHERE m.id = 1), 0) AS last_published_seq
+    ),
+    page_seqs AS (
+        SELECT DISTINCT o.published_seq
+        FROM sync_outbox o
+        CROSS JOIN meta m
+        WHERE p_after >= m.retention_floor
+          AND o.published_seq IS NOT NULL
+          AND o.published_seq > p_after
+        ORDER BY o.published_seq ASC
+        LIMIT p_limit
+    ),
+    matched AS (
+        SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+        FROM sync_outbox o
+        INNER JOIN page_seqs p ON o.published_seq = p.published_seq
+    )
+    SELECT
+        m.retention_floor,
+        m.last_published_seq,
+        matched.published_seq,
+        matched.xid,
+        matched.slice,
+        matched.ops,
+        matched.request_id
+    FROM meta m
+    LEFT JOIN matched ON TRUE
+    ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+END;
+$warpsync_tc$;
 `;
 
 const INSERT_OUTBOX_SQL = `
-INSERT INTO sync_outbox (xid, slice, ops, request_id)
-VALUES (pg_current_xact_id()::text::bigint, $1, $2::jsonb, $3)
+INSERT INTO sync_outbox (xid, slice, write_seq, ops, request_id)
+VALUES (pg_current_xact_id()::text::bigint, $1, nextval('sync_outbox_write_seq'), $2::jsonb, $3)
 ON CONFLICT (xid, slice) DO UPDATE
 SET ops = sync_outbox.ops || EXCLUDED.ops,
+    write_seq = nextval('sync_outbox_write_seq'),
     request_id = COALESCE(sync_outbox.request_id, EXCLUDED.request_id)
 RETURNING xid
 `.trim();

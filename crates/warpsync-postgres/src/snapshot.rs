@@ -510,6 +510,12 @@ pub async fn read_snapshot_client(
     schema: &SnapshotSchema,
     slice: &SliceId,
 ) -> Result<SliceSnapshot, PgSyncError> {
+    // Publish any committable outbox rows behind current xmin first so the snapshot cursor starts
+    // at the latest published frontier and avoids needlessly replaying already-snapshotted history.
+    client
+        .query_one("SELECT warpsync_publish_outbox()", &[])
+        .await?;
+
     let tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -517,15 +523,20 @@ pub async fn read_snapshot_client(
         .start()
         .await?;
 
-    // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon.
-    let xmin_row = tx
+    // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon and published cursor.
+    let meta_row = tx
         .query_one(
-            "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
+            "SELECT \
+                 pg_snapshot_xmin(pg_current_snapshot())::text::bigint, \
+                 GREATEST( \
+                     COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
+                     COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
+                 )",
             &[],
         )
         .await?;
-    let snap_xmin = i64_to_u64(xmin_row.get(0), "snap_xmin")?;
-    let cursor = snap_xmin.saturating_sub(1);
+    let snap_xmin = i64_to_u64(meta_row.get(0), "snap_xmin")?;
+    let cursor = i64_to_u64(meta_row.get(1), "cursor")?;
 
     // Step 2: Query every table registered for this slice.
     let mut tables: BTreeMap<String, Vec<(String, RowMap)>> = BTreeMap::new();
@@ -593,6 +604,10 @@ pub async fn read_snapshot_raw_client(
     schema: &SnapshotSchema,
     slice: &SliceId,
 ) -> Result<RawSliceSnapshot, PgSyncError> {
+    client
+        .query_one("SELECT warpsync_publish_outbox()", &[])
+        .await?;
+
     let tx = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -600,15 +615,20 @@ pub async fn read_snapshot_raw_client(
         .start()
         .await?;
 
-    // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon.
-    let xmin_row = tx
+    // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon and published cursor.
+    let meta_row = tx
         .query_one(
-            "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
+            "SELECT \
+                 pg_snapshot_xmin(pg_current_snapshot())::text::bigint, \
+                 GREATEST( \
+                     COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
+                     COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
+                 )",
             &[],
         )
         .await?;
-    let snap_xmin = i64_to_u64(xmin_row.get(0), "snap_xmin")?;
-    let cursor = snap_xmin.saturating_sub(1);
+    let snap_xmin = i64_to_u64(meta_row.get(0), "snap_xmin")?;
+    let cursor = i64_to_u64(meta_row.get(1), "cursor")?;
 
     // Step 2: Query every table registered for this slice as raw JSON object text.
     let mut tables: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
