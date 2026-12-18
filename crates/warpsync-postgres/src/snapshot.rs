@@ -1,4 +1,4 @@
-use crate::error::{i64_to_u64, u64_to_i64, validate_filter_sql, validate_identifier, PgSyncError};
+use crate::error::{i64_to_u64, validate_filter_sql, validate_identifier, PgSyncError};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 use tokio_postgres::types::ToSql;
@@ -10,17 +10,15 @@ use warpsync_protocol::{RawSliceSnapshot, RequestId, RowMap, SliceId, SliceSnaps
 pub(crate) type ParamCastCache = RwLock<HashMap<(String, String), Option<&'static str>>>;
 
 const PUBLISH_OUTBOX_SQL: &str = "SELECT warpsync_publish_outbox()";
-const SNAPSHOT_META_SQL: &str = "\
-SELECT \
-    pg_snapshot_xmin(pg_current_snapshot())::text::bigint, \
-    GREATEST( \
-        COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
-        COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
-    )";
+const SNAPSHOT_CURSOR_SQL: &str = "\
+SELECT GREATEST( \
+    COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
+    COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
+)";
 const SNAPSHOT_SETTLED_SQL: &str = "\
 SELECT request_id \
 FROM sync_settled_requests \
-WHERE slice = $1 AND xid < $2 \
+WHERE slice = $1 \
 ORDER BY request_id ASC";
 
 /// Declarative specification of how to read one synced Postgres table during a slice snapshot
@@ -549,10 +547,9 @@ pub(crate) async fn read_snapshot_client_with_cache(
         .start()
         .await?;
 
-    // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon and published cursor.
-    let meta_row = tx.query_one(SNAPSHOT_META_SQL, &[]).await?;
-    let snap_xmin = i64_to_u64(meta_row.get(0), "snap_xmin")?;
-    let cursor = i64_to_u64(meta_row.get(1), "cursor")?;
+    // Step 1: Take the REPEATABLE READ snapshot and read its published cursor.
+    let meta_row = tx.query_one(SNAPSHOT_CURSOR_SQL, &[]).await?;
+    let cursor = i64_to_u64(meta_row.get(0), "cursor")?;
 
     // Step 2: Query every table registered for this slice.
     let mut tables: BTreeMap<String, Vec<(String, RowMap)>> = BTreeMap::new();
@@ -585,10 +582,9 @@ pub(crate) async fn read_snapshot_client_with_cache(
         }
     }
 
-    // Step 3: Collect settled request IDs committed strictly before `snap_xmin` from
-    // `sync_settled_requests` (which survives `sync_outbox` pruning).
-    let snap_xmin_i64 = u64_to_i64(snap_xmin, "snap_xmin")?;
-    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0, &snap_xmin_i64]).await?;
+    // Step 3: Collect settled request IDs visible in this exact REPEATABLE READ snapshot
+    // (a row in `sync_settled_requests` is visible iff its transaction's data mutations are).
+    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0]).await?;
     let settled_request_ids: Vec<RequestId> = settled_rows
         .into_iter()
         .map(|row| RequestId::new(row.get::<_, String>(0)))
@@ -630,10 +626,9 @@ pub(crate) async fn read_snapshot_raw_client_with_cache(
         .start()
         .await?;
 
-    // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon and published cursor.
-    let meta_row = tx.query_one(SNAPSHOT_META_SQL, &[]).await?;
-    let snap_xmin = i64_to_u64(meta_row.get(0), "snap_xmin")?;
-    let cursor = i64_to_u64(meta_row.get(1), "cursor")?;
+    // Step 1: Take the REPEATABLE READ snapshot and read its published cursor.
+    let meta_row = tx.query_one(SNAPSHOT_CURSOR_SQL, &[]).await?;
+    let cursor = i64_to_u64(meta_row.get(0), "cursor")?;
 
     // Step 2: Query every table registered for this slice as raw JSON object text.
     let mut tables: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
@@ -665,10 +660,9 @@ pub(crate) async fn read_snapshot_raw_client_with_cache(
         }
     }
 
-    // Step 3: Collect settled request IDs committed strictly before `snap_xmin` from
-    // `sync_settled_requests` (which survives `sync_outbox` pruning).
-    let snap_xmin_i64 = u64_to_i64(snap_xmin, "snap_xmin")?;
-    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0, &snap_xmin_i64]).await?;
+    // Step 3: Collect settled request IDs visible in this exact REPEATABLE READ snapshot
+    // (a row in `sync_settled_requests` is visible iff its transaction's data mutations are).
+    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0]).await?;
     let settled_request_ids: Vec<RequestId> = settled_rows
         .into_iter()
         .map(|row| RequestId::new(row.get::<_, String>(0)))

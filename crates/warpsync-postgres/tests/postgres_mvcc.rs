@@ -301,40 +301,34 @@ async fn out_of_order_concurrent_commits_respect_xmin_and_preserve_order() {
 
     assert!(xid1 < xid2, "expected xid1 ({xid1}) < xid2 ({xid2})");
 
-    // While tx1 is still open, pg_snapshot_xmin <= xid1, so BOTH tail_committed and read_changes
-    // MUST hide tx2 (preventing a skipped-commit gap when tx1 commits later).
+    // While tx1 is still open, tx2 is already committed and visible via MVCC -> delivered
+    // immediately without head-of-line blocking, while uncommitted tx1 remains invisible.
     let (wm_while_open, tailed_while_open) = source.tail_committed(wm0, 100).await.unwrap();
-    assert!(
-        tailed_while_open.is_empty(),
-        "tx2 must be hidden behind xmin while tx1 is open, got {tailed_while_open:?}"
-    );
-    assert!(
-        wm_while_open < xid1,
-        "watermark ({wm_while_open}) must not advance past open xid1 ({xid1})"
-    );
+    assert_eq!(tailed_while_open.len(), 1);
+    assert_eq!(tailed_while_open[0].tx_id, xid2);
+    assert_eq!(tailed_while_open[0].request_id, Some(RequestId::new("req-2")));
+    assert_eq!(tailed_while_open[0].ops, vec![op2.clone()]);
+    assert_eq!(wm_while_open, tailed_while_open[0].cursor);
 
     let sliced_while_open = source.read_changes(&slice, wm0, 100).await.unwrap();
-    assert!(
-        sliced_while_open.is_empty(),
-        "read_changes must also hide tx2 while tx1 is open"
-    );
+    assert_eq!(sliced_while_open, tailed_while_open);
 
-    // Now commit tx1: BOTH tx1 and tx2 must appear in strict xid order [xid1, xid2].
+    // Now commit older tx1: it MUST still be published right after tx2 (never skipped!).
     tx1.commit().await.unwrap();
 
     let (wm_after, tailed) = source.tail_committed(wm_while_open, 100).await.unwrap();
-    assert_eq!(tailed.len(), 2);
-    assert!(tailed[0].cursor < tailed[1].cursor);
+    assert_eq!(tailed.len(), 1);
+    assert!(tailed[0].cursor > wm_while_open);
     assert_eq!(tailed[0].tx_id, xid1);
     assert_eq!(tailed[0].request_id, Some(RequestId::new("req-1")));
     assert_eq!(tailed[0].ops, vec![op1.clone()]);
-    assert_eq!(tailed[1].tx_id, xid2);
-    assert_eq!(tailed[1].request_id, Some(RequestId::new("req-2")));
-    assert_eq!(tailed[1].ops, vec![op2.clone()]);
-    assert_eq!(wm_after, tailed[1].cursor);
+    assert_eq!(wm_after, tailed[0].cursor);
 
     let sliced_after = source.read_changes(&slice, wm0, 100).await.unwrap();
-    assert_eq!(sliced_after, tailed);
+    assert_eq!(sliced_after.len(), 2);
+    assert_eq!(sliced_after[0].tx_id, xid2);
+    assert_eq!(sliced_after[1].tx_id, xid1);
+    assert!(sliced_after[0].cursor < sliced_after[1].cursor);
 
     // Multi-slice atomicity: one tx writing two slices via TxOutboxBuffer is never split even
     // when tail_committed limit == 1.
@@ -526,14 +520,15 @@ async fn snapshot_while_older_tx_open_plus_delta_replay_converges_exactly() {
         tx.commit().await.unwrap();
     }
 
-    // Replay all changes strictly after snapshot.cursor.
+    // Replay all changes strictly after snapshot.cursor (tx_old + tx_mutate; tx_new was already
+    // visible in the REPEATABLE READ snapshot and published before it).
     let deltas = source
         .read_changes(&slice, snapshot.cursor, 100)
         .await
         .unwrap();
     assert!(
-        deltas.len() >= 3,
-        "expected tx_old, tx_new, and tx_mutate in deltas, got {}",
+        deltas.len() >= 2,
+        "expected tx_old and tx_mutate in deltas, got {}",
         deltas.len()
     );
     for tx in &deltas {
@@ -1198,6 +1193,107 @@ async fn same_row_concurrent_updates_preserve_commit_order_not_xid_order() {
     assert_eq!(
         client_state, auth_state,
         "client diverged from Postgres on same-row concurrent update (xid order != commit order)"
+    );
+}
+
+#[tokio::test]
+async fn three_tx_open_middle_xid_preserves_commit_order_without_hol_blocking() {
+    let pg = TempPostgres::start().await;
+    let schema = setup_tasks_table(&pg.pool).await;
+    {
+        let client = pg.pool.get().await.unwrap();
+        warpsync_postgres::apply_capture_triggers(&client, &schema)
+            .await
+            .unwrap();
+    }
+    let source = PostgresChangeSource::new(pg.pool.clone(), schema);
+    let slice = SliceId::new("workspace:ws1");
+
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO tasks (id, workspace_id, title, done) VALUES
+                 ('t1', 'ws1', 'init', false),
+                 ('t_x', 'ws1', 'x', false),
+                 ('t_z', 'ws1', 'z', false)",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    let (mut wm, _) = source.tail_committed(0, 100).await.unwrap();
+    let snap = source.read_snapshot(&slice).await.unwrap();
+    let mut client_state: BTreeMap<String, BTreeMap<String, RowMap>> = BTreeMap::new();
+    for (table, rows) in snap.tables {
+        let entry = client_state.entry(table).or_default();
+        for (id, row) in rows {
+            entry.insert(id, row);
+        }
+    }
+
+    let mut c1 = pg.connect_raw().await;
+    let mut c_mid = pg.connect_raw().await;
+    let mut c2 = pg.connect_raw().await;
+
+    // 1. tx1 acquires lowest xid (100) by writing t_x and stays open.
+    let tx1 = c1.transaction().await.unwrap();
+    tx1.execute("UPDATE tasks SET title = 'x-by-tx1' WHERE id = 't_x'", &[])
+        .await
+        .unwrap();
+
+    // 2. tx_mid acquires middle xid (101) by writing t_z and STAYS OPEN across tx2 & tx1 commits.
+    let tx_mid = c_mid.transaction().await.unwrap();
+    tx_mid
+        .execute("UPDATE tasks SET title = 'z-by-mid' WHERE id = 't_z'", &[])
+        .await
+        .unwrap();
+
+    // 3. tx2 acquires highest xid (102), updates t1 = 'from-tx2', and commits FIRST.
+    let tx2 = c2.transaction().await.unwrap();
+    tx2.execute("UPDATE tasks SET title = 'from-tx2' WHERE id = 't1'", &[])
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+
+    // 4. tx1 (lowest xid) now updates the SAME row t1 = 'from-tx1' and commits SECOND.
+    tx1.execute("UPDATE tasks SET title = 'from-tx1' WHERE id = 't1'", &[])
+        .await
+        .unwrap();
+    tx1.commit().await.unwrap();
+
+    // 5. Tail WHILE tx_mid is STILL OPEN!
+    let (wm1, batch1) = source.tail_committed(wm, 100).await.unwrap();
+    wm = wm1;
+    for tx in batch1 {
+        for op in &tx.ops {
+            apply_row_op(&mut client_state, op);
+        }
+    }
+
+    // 6. Now tx_mid commits; tail again.
+    tx_mid.commit().await.unwrap();
+    let (_wm2, batch2) = source.tail_committed(wm, 100).await.unwrap();
+    for tx in batch2 {
+        for op in &tx.ops {
+            apply_row_op(&mut client_state, op);
+        }
+    }
+
+    // Client MUST converge to Postgres ('from-tx1'), NOT stale 'from-tx2'!
+    let fresh = source.read_snapshot(&slice).await.unwrap();
+    let mut auth_state: BTreeMap<String, BTreeMap<String, RowMap>> = BTreeMap::new();
+    for (table, rows) in fresh.tables {
+        let entry = auth_state.entry(table).or_default();
+        for (id, row) in rows {
+            entry.insert(id, row);
+        }
+    }
+    assert_eq!(auth_state["tasks"]["t1"]["title"], json!("from-tx1"));
+    assert_eq!(
+        client_state, auth_state,
+        "3-tx open-middle-xid caused silent divergence from Postgres"
     );
 }
 

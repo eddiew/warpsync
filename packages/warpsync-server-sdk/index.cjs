@@ -58,7 +58,6 @@ DECLARE
     v_floor BIGINT;
     v_last BIGINT;
     v_max_xid BIGINT;
-    v_xmin BIGINT;
 BEGIN
     SELECT retention_floor, last_published_seq
     INTO v_floor, v_last
@@ -67,15 +66,14 @@ BEGIN
     FOR UPDATE;
 
     IF v_last = 0 THEN
-        v_xmin := pg_snapshot_xmin(pg_current_snapshot())::text::bigint;
         SELECT COALESCE(MAX(xid), 0) INTO v_max_xid
         FROM sync_outbox
-        WHERE published_seq IS NULL AND xid < v_xmin;
+        WHERE published_seq IS NULL;
 
         IF v_floor > 0 OR v_max_xid > 0 THEN
             UPDATE sync_outbox
             SET published_seq = xid
-            WHERE published_seq IS NULL AND xid < v_xmin;
+            WHERE published_seq IS NULL;
 
             UPDATE sync_outbox_meta
             SET last_published_seq = GREATEST(v_floor, v_max_xid)
@@ -112,7 +110,6 @@ BEGIN
         SELECT 1
         FROM sync_outbox
         WHERE published_seq IS NULL
-          AND xid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
     ) THEN
         RETURN COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0);
     END IF;
@@ -129,7 +126,6 @@ BEGIN
             v_last + ROW_NUMBER() OVER (ORDER BY MAX(write_seq) ASC, xid ASC) AS pseq
         FROM sync_outbox
         WHERE published_seq IS NULL
-          AND xid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
         GROUP BY xid
     ),
     upd AS (
@@ -237,22 +233,82 @@ RETURNS TABLE (
 LANGUAGE plpgsql
 AS $warpsync_tc$
 DECLARE
+    v_floor BIGINT;
     v_last BIGINT;
+    v_has_unpublished BOOLEAN;
 BEGIN
-    v_last := warpsync_publish_outbox();
+    SELECT EXISTS (
+        SELECT 1 FROM sync_outbox o WHERE o.published_seq IS NULL
+    ) INTO v_has_unpublished;
+
+    IF v_has_unpublished THEN
+        SELECT COALESCE(m.retention_floor, 0), COALESCE(m.last_published_seq, 0)
+        INTO v_floor, v_last
+        FROM sync_outbox_meta m
+        WHERE m.id = 1
+        FOR UPDATE;
+
+        IF p_limit > 0 AND p_after = v_last AND p_after >= v_floor THEN
+            RETURN QUERY
+            WITH batch AS (
+                SELECT
+                    o.xid,
+                    v_last + ROW_NUMBER() OVER (ORDER BY MAX(o.write_seq) ASC, o.xid ASC) AS pseq
+                FROM sync_outbox o
+                WHERE o.published_seq IS NULL
+                GROUP BY o.xid
+                ORDER BY MAX(o.write_seq) ASC, o.xid ASC
+                LIMIT p_limit
+            ),
+            upd AS (
+                UPDATE sync_outbox o
+                SET published_seq = b.pseq
+                FROM batch b
+                WHERE o.xid = b.xid
+                  AND o.published_seq IS NULL
+                RETURNING o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            ),
+            max_p AS (
+                SELECT COALESCE(MAX(u.published_seq), v_last) AS next_last FROM upd u
+            ),
+            meta_upd AS (
+                UPDATE sync_outbox_meta m
+                SET last_published_seq = mp.next_last
+                FROM max_p mp
+                WHERE m.id = 1 AND mp.next_last > v_last
+            )
+            SELECT
+                v_floor,
+                mp.next_last,
+                u.published_seq,
+                u.xid,
+                u.slice,
+                u.ops,
+                u.request_id
+            FROM max_p mp
+            LEFT JOIN upd u ON TRUE
+            ORDER BY u.published_seq ASC NULLS LAST, u.slice ASC NULLS LAST;
+            RETURN;
+        END IF;
+
+        v_last := warpsync_publish_outbox();
+    ELSE
+        SELECT COALESCE(m.retention_floor, 0), COALESCE(m.last_published_seq, 0)
+        INTO v_floor, v_last
+        FROM sync_outbox_meta m
+        WHERE m.id = 1;
+    END IF;
 
     IF p_after >= v_last OR p_limit <= 0 THEN
         RETURN QUERY
         SELECT
-            COALESCE(m.retention_floor, 0),
-            COALESCE(m.last_published_seq, 0),
+            v_floor,
+            v_last,
             NULL::BIGINT,
             NULL::BIGINT,
             NULL::TEXT,
             NULL::JSONB,
-            NULL::TEXT
-        FROM sync_outbox_meta m
-        WHERE m.id = 1;
+            NULL::TEXT;
         RETURN;
     END IF;
 

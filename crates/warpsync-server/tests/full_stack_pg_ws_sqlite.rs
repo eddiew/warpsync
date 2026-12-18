@@ -535,26 +535,25 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
     tx2.commit().await.unwrap();
     post_wakeup(&http, addr).await;
 
-    // While tx1 is still open, tx2 MUST NOT be delivered (blocked by pg_snapshot_xmin).
-    let premature = tokio::time::timeout(Duration::from_millis(120), ws.next()).await;
-    assert!(
-        premature.is_err(),
-        "tx2 must remain hidden behind xmin while tx1 is uncommitted"
-    );
+    // While tx1 is still open, already-committed tx2 delivers immediately (no HOL blocking!).
+    let f1 = recv_server_frame(&mut ws).await;
+    match &f1 {
+        ServerFrame::Tx(a) => assert_eq!(a.tx_id, xid2),
+        other => panic!("expected tx2 immediately without HOL blocking, got {other:?}"),
+    }
 
-    // Now commit tx1 and wake up -> client receives BOTH tx1 then tx2 in exact xid order!
+    // Now commit older tx1 and wake up -> client receives tx1 right after tx2 (never skipped!).
     tx1.commit().await.unwrap();
     post_wakeup(&http, addr).await;
 
-    let f1 = recv_server_frame(&mut ws).await;
     let f2 = recv_server_frame(&mut ws).await;
     match (&f1, &f2) {
         (ServerFrame::Tx(a), ServerFrame::Tx(b)) => {
-            assert_eq!(a.tx_id, xid1);
-            assert_eq!(b.tx_id, xid2);
+            assert_eq!(a.tx_id, xid2);
+            assert_eq!(b.tx_id, xid1);
             assert!(a.cursor < b.cursor);
         }
-        other => panic!("expected two Tx frames in commit order, got {other:?}"),
+        other => panic!("expected tx2 then tx1 in commit order, got {other:?}"),
     }
     client.apply_frame(f1).unwrap();
     client.apply_frame(f2).unwrap();
