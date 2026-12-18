@@ -39,6 +39,12 @@ Local-first apps feel fast because they read and write locally. WarpSync handles
   </picture>
 </p>
 
+## How It Works
+
+- **Slices are pub/sub channels and the permission boundary.** Every slice has an ID like `workspace:ws1` or `item:doc-42`. Clients subscribe to the slices they need, `warpsync-server` checks access via `slice_auth_sql` (or JWT claims), and `/internal/revoke` immediately drops the subscription and wipes that slice's local rows.
+- **Postgres → SQLite mapping is split cleanly.** On the server, `warpsync.json` maps Postgres tables (with optional `filter_sql`, `column_expressions`, and `target_table` splits) into slices; managed statement-level triggers record committed diffs into `sync_outbox`. On the client, an explicit `SchemaDef` creates the matching typed SQLite tables, secondary indexes, and optional `source_name` column aliases so offline startup and rolling deploys stay predictable.
+- **Reads are local; writes go through your API.** Apps query local SQLite directly. For instant UI updates, clients apply an optimistic overlay with a `requestId` and send a normal request to your API server, which commits to Postgres inside `withRequestId`. When that committed diff arrives over the WebSocket, SQLite clears the overlay atomically.
+
 ## Benchmarks
 
 <p align="center">

@@ -7,6 +7,14 @@
   </picture>
 </p>
 
+## How WarpSync Works
+
+1. **Slices = pub/sub channels + permissions.** Think of a slice (`workspace:ws1`, `item:doc-42`, `catalog:global`) as a durable pub/sub channel for a subset of Postgres rows. Clients subscribe and unsubscribe dynamically; `warpsync-server` authorizes each subscribe against `slice_auth_sql` (or JWT claims). Moving a row across slices emits a `delete` on the old slice and an `upsert` on the new one; revoking access sends `SliceRevoked` and wipes that slice's rows locally (preserving any row still owned by another active slice).
+2. **Postgres → SQLite table mapping.** Server and client each own their half of the mapping:
+   - **Server (`warpsync.json`):** Declares which Postgres tables, columns, SQL expressions, and `filter_sql` rows belong to each slice. Managed statement-level triggers capture committed changes into `sync_outbox` and emit rows under `target_table` (defaults to the Postgres table name; use it to rename or vertically split one Postgres table into multiple logical tables).
+   - **Client (`SchemaDef`):** Declares the local typed SQLite tables (matching `target_table` 1:1), column types, secondary indexes, optional `source_name` column aliases (e.g. `snake_case` → `camelCase`), and `sliceTables`. Keeping this schema explicit on the client enables offline cold start (`openLocal`) and safe expand/contract rollouts where older clients ignore newly added server columns.
+3. **Reads are local; writes stay in your API.** Clients read directly from local SQLite. To write, the client records an optimistic overlay tagged with a `requestId` and calls your normal API endpoint. Your API validates and commits to Postgres with `withRequestId`, triggers append the committed transaction to `sync_outbox`, `warpsync-server` streams it over WebSocket, and the client atomically settles the overlay.
+
 ## Install
 
 ```bash
