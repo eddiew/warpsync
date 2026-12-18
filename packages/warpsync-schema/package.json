@@ -17,16 +17,32 @@
       "types": "./index.d.ts",
       "import": "./index.mjs",
       "require": "./index.cjs"
+    },
+    "./kysely": {
+      "types": "./kysely.d.ts",
+      "import": "./kysely.mjs",
+      "require": "./kysely.cjs"
     }
   },
   "files": [
     "index.cjs",
     "index.mjs",
     "index.d.ts",
+    "kysely.cjs",
+    "kysely.mjs",
+    "kysely.d.ts",
     "README.md"
   ],
+  "peerDependencies": {
+    "kysely": ">=0.27.0"
+  },
+  "peerDependenciesMeta": {
+    "kysely": {
+      "optional": true
+    }
+  },
   "scripts": {
-    "test": "node --test test.mjs"
+    "test": "node --test test.mjs test-kysely.mjs"
   },
   "engines": {
     "node": ">=18"

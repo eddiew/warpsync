@@ -4,12 +4,21 @@ import {
   defineWarpSync,
   fromDrizzleTable,
   type DrizzleTableLike,
+  type InferDatabase,
+  type InferDecodedDatabase,
+  type InferDecodedRow,
   type InferPatchRow,
   type InferRow,
   type InferRows,
   type InferSliceName,
   type InferWriteRow,
 } from './index.js';
+import {
+  createQueryClient,
+  createWarpSyncDialect,
+  type CompilableKyselyQuery,
+  type WarpSyncQueryClientLike,
+} from './kysely.js';
 import type { SchemaDef as NodeSchemaDef } from '../../bindings/node/index.js';
 
 const tasks = defineTable({
@@ -255,3 +264,33 @@ void noteRow;
 // @ts-expect-error deletedAt was omitted
 const badNote: NoteRow = { ...noteRow, deletedAt: null };
 void badNote;
+
+// Verify InferDatabase / InferDecodedDatabase (keyed by SQLite targetTable name) & kysely subpath types
+type RawDb = InferDatabase<typeof sync>;
+type DecodedDb = InferDecodedDatabase<typeof sync>;
+type DecodedTask = InferDecodedRow<typeof sync, 'tasks'>;
+
+const rawDbContent: RawDb['item_contents'] = { id: 'i1', body: 'hi' };
+const decodedDbTask: DecodedDb['tasks'] = {
+  id: 't1',
+  workspaceId: 'ws1',
+  title: 'Hello',
+  done: true,
+  priority: 1,
+  status: 'todo',
+  meta: { tags: ['a'] },
+};
+const decodedTaskCheck: DecodedTask = decodedDbTask;
+void rawDbContent;
+void decodedTaskCheck;
+
+// @ts-expect-error decoded `done` is boolean, not number
+const badDecodedDone: DecodedDb['tasks']['done'] = 1;
+void badDecodedDone;
+
+declare const fakeWsClient: WarpSyncQueryClientLike;
+declare const fakeKyselyQuery: CompilableKyselyQuery<{ id: string; title: string; done: boolean }>;
+const qc = createQueryClient(fakeWsClient, { sync, decode: true });
+const syncOut: Array<{ id: string; title: string; done: boolean }> = qc.querySync(fakeKyselyQuery);
+void syncOut;
+void createWarpSyncDialect;

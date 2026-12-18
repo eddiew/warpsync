@@ -61,3 +61,36 @@ const tasks = fromDrizzleTable(tasksTable, {
 ## Subsets & Channels / Yjs
 
 Use `sync.subset(['tasks'])` to build a narrowed schema and `warpsync.json` for focused tests, and pass typed `channels` / `yjs` configs directly into `sync.toServerConfig({ channels, yjs })`.
+
+## Typed Local Queries (`@warpsync/schema/kysely`)
+
+Pair `InferDecodedDatabase<typeof sync>` (keyed by SQLite `targetTable` names) with `kysely` for typed `SELECT` / `JOIN` / `GROUP BY` queries, synchronous 60 µs reads, automatic `watchedTables` extraction from the Kysely AST, and optional `Boolean`/`Json` decoding:
+
+```ts
+import { Kysely, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler } from 'kysely';
+import { createQueryClient, createWarpSyncDialect } from '@warpsync/schema/kysely';
+import { sync, type InferDecodedDatabase } from './sync-schema';
+
+const db = new Kysely<InferDecodedDatabase<typeof sync>>({
+  dialect: createWarpSyncDialect(client, {
+    kysely: { SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler },
+    sync,
+    decode: true,
+  }),
+});
+
+const qc = createQueryClient(client, { sync, decode: true });
+
+const openTasksQuery = db
+  .selectFrom('tasks')
+  .select(['id', 'title', 'done', 'meta'])
+  .where('workspaceId', '=', 'ws1')
+  .where('done', '=', false)
+  .orderBy('priority', 'desc');
+
+// Synchronous direct WAL read: { id: string; title: string; done: boolean; meta: ... }[]
+const initial = qc.querySync(openTasksQuery);
+
+// Reactive subscription (watchedTables: ['tasks'] extracted automatically from the AST)
+const stop = await qc.subscribe(openTasksQuery, (rows) => renderBoard(rows));
+```

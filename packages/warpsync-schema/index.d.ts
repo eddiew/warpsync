@@ -60,6 +60,7 @@ export interface ColumnBuilder<
   TNullable extends boolean = false,
   THasDefault extends boolean = false,
   TWire extends string = never,
+  TDecoded = TRead,
 > {
   readonly __warpsyncColumn: true;
   readonly colType: ColumnType;
@@ -68,30 +69,32 @@ export interface ColumnBuilder<
   readonly sourceName: string | null;
   readonly columnExpr: string | null;
   /** Marks the column nullable in SQLite (`T | null`). */
-  nullable(): ColumnBuilder<TRead, TWrite, true, THasDefault, TWire>;
+  nullable(): ColumnBuilder<TRead, TWrite, true, THasDefault, TWire, TDecoded>;
   /** Marks the column NOT NULL in SQLite. */
-  notNull(): ColumnBuilder<TRead, TWrite, false, THasDefault, TWire>;
+  notNull(): ColumnBuilder<TRead, TWrite, false, THasDefault, TWire, TDecoded>;
   /** Sets the SQLite `DEFAULT` SQL literal (e.g. `'0'`, `"'todo'"`). */
-  default(sql: string): ColumnBuilder<TRead, TWrite, TNullable, true, TWire>;
+  default(sql: string): ColumnBuilder<TRead, TWrite, TNullable, true, TWire, TDecoded>;
   /** Maps a different Postgres/wire column name (`source_name`) to this local SQLite column. */
-  from<TCol extends string>(pgColumn: TCol): ColumnBuilder<TRead, TWrite, TNullable, THasDefault, TCol>;
+  from<TCol extends string>(
+    pgColumn: TCol,
+  ): ColumnBuilder<TRead, TWrite, TNullable, THasDefault, TCol, TDecoded>;
   /** Projects this column in Postgres using a SQL expression (`column_expressions`). */
-  expr(pgSql: string): ColumnBuilder<TRead, TWrite, TNullable, THasDefault, TWire>;
+  expr(pgSql: string): ColumnBuilder<TRead, TWrite, TNullable, THasDefault, TWire, TDecoded>;
   /** Narrows the TypeScript read & write type (for example string literal unions). */
-  ts<TNarrow>(): ColumnBuilder<TNarrow, TNarrow, TNullable, THasDefault, TWire>;
+  ts<TNarrow>(): ColumnBuilder<TNarrow, TNarrow, TNullable, THasDefault, TWire, TNarrow>;
 }
 
-export type AnyColumnBuilder = ColumnBuilder<any, any, boolean, boolean, any>;
+export type AnyColumnBuilder = ColumnBuilder<any, any, boolean, boolean, any, any>;
 
 export declare const col: {
-  text(): ColumnBuilder<string, string, false, false>;
-  integer(): ColumnBuilder<number, number, false, false>;
-  real(): ColumnBuilder<number, number, false, false>;
-  /** Stored as SQLite integer `0 | 1` on read; accepts `boolean | 0 | 1` on write. */
-  boolean(): ColumnBuilder<number, boolean | 0 | 1, false, false>;
-  /** Stored as raw JSON text on SQLite read; accepts `T | string` on write. */
-  json<T = unknown>(): ColumnBuilder<string, T | string, false, false>;
-  blob(): ColumnBuilder<Uint8Array, Uint8Array | string, false, false>;
+  text(): ColumnBuilder<string, string, false, false, never, string>;
+  integer(): ColumnBuilder<number, number, false, false, never, number>;
+  real(): ColumnBuilder<number, number, false, false, never, number>;
+  /** Stored as SQLite integer `0 | 1` on read (decoded to `boolean`); accepts `boolean | 0 | 1` on write. */
+  boolean(): ColumnBuilder<number, boolean | 0 | 1, false, false, never, boolean>;
+  /** Stored as raw JSON text on SQLite read (decoded to `T`); accepts `T | string` on write. */
+  json<T = unknown>(): ColumnBuilder<string, T | string, false, false, never, T>;
+  blob(): ColumnBuilder<Uint8Array, Uint8Array | string, false, false, never, Uint8Array>;
 };
 
 export interface TableIndexSpec<TColKeys extends string = string> {
@@ -100,7 +103,7 @@ export interface TableIndexSpec<TColKeys extends string = string> {
   unique?: boolean;
 }
 
-type ColumnWireName<TLocal extends string, C> = C extends ColumnBuilder<any, any, any, any, infer W>
+type ColumnWireName<TLocal extends string, C> = C extends ColumnBuilder<any, any, any, any, infer W, any>
   ? [W] extends [never]
     ? TLocal
     : W
@@ -112,13 +115,15 @@ type TableWireColumns<TCols extends Record<string, AnyColumnBuilder>> = {
 
 export interface TableSpec<
   TCols extends Record<string, AnyColumnBuilder>,
+  TTableName extends string = string,
+  TTargetTable extends string = never,
   TIdCol extends string = 'id',
   TExtraPgCol extends string = never,
 > {
   /** Physical Postgres table name. */
-  table: string;
+  table: TTableName;
   /** Logical wire and SQLite table name (defaults to `table`). */
-  targetTable?: string;
+  targetTable?: TTargetTable;
   /** Single Postgres primary-key column (defaults to `'id'`). */
   idColumn?: TIdCol;
   /** Composite Postgres primary-key columns (mutually exclusive with `idColumn`). */
@@ -137,11 +142,12 @@ export interface TableSpec<
 export interface DefinedTable<
   TCols extends Record<string, AnyColumnBuilder> = Record<string, AnyColumnBuilder>,
   TPgCol extends string = string,
+  TTargetTable extends string = string,
 > {
   readonly __warpsyncTable: true;
   readonly __pgColumns?: TPgCol;
   readonly table: string;
-  readonly targetTable: string;
+  readonly targetTable: TTargetTable;
   readonly idColumns: ReadonlyArray<string>;
   readonly columns: Readonly<TCols>;
   readonly indexes: ReadonlyArray<IndexDef>;
@@ -149,11 +155,17 @@ export interface DefinedTable<
 
 export declare function defineTable<
   TCols extends Record<string, AnyColumnBuilder>,
+  TTableName extends string,
+  TTargetTable extends string = never,
   TIdCol extends string = 'id',
   TExtraPgCol extends string = never,
 >(
-  spec: TableSpec<TCols, TIdCol, TExtraPgCol>,
-): DefinedTable<TCols, TableWireColumns<TCols> | TIdCol | TExtraPgCol>;
+  spec: TableSpec<TCols, TTableName, TTargetTable, TIdCol, TExtraPgCol>,
+): DefinedTable<
+  TCols,
+  TableWireColumns<TCols> | TIdCol | TExtraPgCol,
+  [TTargetTable] extends [never] ? TTableName : TTargetTable
+>;
 
 export interface DrizzleColumnOverride {
   colType?: ColumnType;
@@ -168,8 +180,9 @@ export interface FromDrizzleTableOptions<
   TPick extends TKey = TKey,
   TOmit extends TKey = never,
   TExtra extends Record<string, AnyColumnBuilder> = {},
+  TTargetTable extends string = never,
 > {
-  targetTable?: string;
+  targetTable?: TTargetTable;
   idColumn?: string;
   idColumns?: ReadonlyArray<string>;
   pick?: ReadonlyArray<TPick>;
@@ -192,10 +205,11 @@ export interface DrizzleColumnLike<TName extends string = string> {
 export interface DrizzleTableLike<
   TSelect extends Record<string, any> = Record<string, any>,
   TColumns extends Record<string, DrizzleColumnLike<any>> = Record<string, DrizzleColumnLike<string>>,
+  TTableName extends string = string,
 > {
   readonly $inferSelect?: TSelect;
   readonly _?: {
-    readonly name?: string;
+    readonly name?: TTableName;
     readonly columns?: TColumns;
   };
   [key: string]: unknown;
@@ -215,19 +229,19 @@ type DrizzleColumnNames<TColumns> = TColumns extends Record<string, any>
 
 type DrizzleValToColBuilder<V> = null extends V
   ? NonNullable<V> extends boolean
-    ? ColumnBuilder<number, boolean | 0 | 1, true, false>
+    ? ColumnBuilder<number, boolean | 0 | 1, true, false, never, boolean>
     : NonNullable<V> extends Date
-      ? ColumnBuilder<number, number, true, false>
+      ? ColumnBuilder<number, number, true, false, never, number>
       : NonNullable<V> extends string | number | Uint8Array
-        ? ColumnBuilder<NonNullable<V>, NonNullable<V>, true, false>
-        : ColumnBuilder<string, NonNullable<V> | string, true, false>
+        ? ColumnBuilder<NonNullable<V>, NonNullable<V>, true, false, never, NonNullable<V>>
+        : ColumnBuilder<string, NonNullable<V> | string, true, false, never, NonNullable<V>>
   : V extends boolean
-    ? ColumnBuilder<number, boolean | 0 | 1, false, false>
+    ? ColumnBuilder<number, boolean | 0 | 1, false, false, never, boolean>
     : V extends Date
-      ? ColumnBuilder<number, number, false, false>
+      ? ColumnBuilder<number, number, false, false, never, number>
       : V extends string | number | Uint8Array
-        ? ColumnBuilder<V, V, false, false>
-        : ColumnBuilder<string, V | string, false, false>;
+        ? ColumnBuilder<V, V, false, false, never, V>
+        : ColumnBuilder<string, V | string, false, false, never, V>;
 
 type DrizzleSelectedCols<
   TSelect extends Record<string, any>,
@@ -240,23 +254,26 @@ type DrizzleSelectedCols<
 export declare function fromDrizzleTable<
   TSelect extends Record<string, any> = Record<string, any>,
   TColumns extends Record<string, DrizzleColumnLike<any>> = Record<string, DrizzleColumnLike<string>>,
+  TTableName extends string = string,
   TPick extends Extract<keyof TSelect, string> = Extract<keyof TSelect, string>,
   TOmit extends Extract<keyof TSelect, string> = never,
   TExtra extends Record<string, AnyColumnBuilder> = {},
+  TTargetTable extends string = never,
 >(
-  drizzleTable: DrizzleTableLike<TSelect, TColumns>,
-  options?: FromDrizzleTableOptions<Extract<keyof TSelect, string>, TPick, TOmit, TExtra>,
+  drizzleTable: DrizzleTableLike<TSelect, TColumns, TTableName>,
+  options?: FromDrizzleTableOptions<Extract<keyof TSelect, string>, TPick, TOmit, TExtra, TTargetTable>,
 ): DefinedTable<
   string extends keyof TSelect
     ? Record<string, AnyColumnBuilder>
     : Simplify<DrizzleSelectedCols<TSelect, TPick, TOmit> & TExtra>,
-  DrizzleColumnNames<TColumns>
+  DrizzleColumnNames<TColumns>,
+  [TTargetTable] extends [never] ? TTableName : TTargetTable
 >;
 
-type TablePgColumns<T> = T extends DefinedTable<any, infer TPgCol> ? TPgCol : string;
+type TablePgColumns<T> = T extends DefinedTable<any, infer TPgCol, any> ? TPgCol : string;
 
 export type SliceTableEntry<
-  TTables extends Record<string, DefinedTable<any, any>> = Record<string, DefinedTable<any, any>>,
+  TTables extends Record<string, DefinedTable<any, any, any>> = Record<string, DefinedTable<any, any, any>>,
 > = {
   [K in Extract<keyof TTables, string>]: {
     table: K;
@@ -268,7 +285,7 @@ export type SliceTableEntry<
 }[Extract<keyof TTables, string>];
 
 export interface SliceSpec<
-  TTables extends Record<string, DefinedTable<any, any>> = Record<string, DefinedTable<any, any>>,
+  TTables extends Record<string, DefinedTable<any, any, any>> = Record<string, DefinedTable<any, any, any>>,
 > {
   /** Defaults to `'exact'` when the slice key contains `':'`, otherwise `'prefix'`. */
   kind?: 'prefix' | 'exact';
@@ -390,19 +407,25 @@ export interface WarpSyncServerConfig {
   yjs?: YjsServerConfig;
 }
 
-type ColumnReadType<C> = C extends ColumnBuilder<infer R, any, infer N, any, any>
+type ColumnReadType<C> = C extends ColumnBuilder<infer R, any, infer N, any, any, any>
   ? N extends true
     ? R | null
     : R
   : never;
 
-type ColumnWriteType<C> = C extends ColumnBuilder<any, infer W, infer N, any, any>
+type ColumnDecodedType<C> = C extends ColumnBuilder<any, any, infer N, any, any, infer D>
+  ? N extends true
+    ? D | null
+    : D
+  : never;
+
+type ColumnWriteType<C> = C extends ColumnBuilder<any, infer W, infer N, any, any, any>
   ? N extends true
     ? W | null
     : W
   : never;
 
-type IsOptionalWriteColumn<C> = C extends ColumnBuilder<any, any, infer N, infer D, any>
+type IsOptionalWriteColumn<C> = C extends ColumnBuilder<any, any, infer N, infer D, any, any>
   ? N extends true
     ? true
     : D extends true
@@ -412,8 +435,8 @@ type IsOptionalWriteColumn<C> = C extends ColumnBuilder<any, any, infer N, infer
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
 
-/** Inferred SQLite row type for a single `DefinedTable`. */
-export type InferTableRow<T> = T extends DefinedTable<infer TCols, any>
+/** Inferred raw SQLite row type for a single `DefinedTable`. */
+export type InferTableRow<T> = T extends DefinedTable<infer TCols, any, any>
   ? Simplify<
       { id: string } & {
         [K in Exclude<keyof TCols, 'id'>]: ColumnReadType<TCols[K]>;
@@ -421,8 +444,17 @@ export type InferTableRow<T> = T extends DefinedTable<infer TCols, any>
     >
   : never;
 
+/** Inferred decoded JS row type (`Boolean` -> `boolean`, `Json<T>` -> `T`) for a `DefinedTable`. */
+export type InferDecodedTableRow<T> = T extends DefinedTable<infer TCols, any, any>
+  ? Simplify<
+      { id: string } & {
+        [K in Exclude<keyof TCols, 'id'>]: ColumnDecodedType<TCols[K]>;
+      }
+    >
+  : never;
+
 /** Inferred optimistic `upsert` payload type for a single `DefinedTable`. */
-export type InferTableWriteRow<T> = T extends DefinedTable<infer TCols, any>
+export type InferTableWriteRow<T> = T extends DefinedTable<infer TCols, any, any>
   ? Simplify<
       {
         [K in Exclude<keyof TCols, 'id'> as IsOptionalWriteColumn<TCols[K]> extends false
@@ -437,14 +469,14 @@ export type InferTableWriteRow<T> = T extends DefinedTable<infer TCols, any>
   : never;
 
 /** Inferred optimistic `patch` payload type for a single `DefinedTable`. */
-export type InferTablePatchRow<T> = T extends DefinedTable<infer TCols, any>
+export type InferTablePatchRow<T> = T extends DefinedTable<infer TCols, any, any>
   ? Simplify<{
       [K in Exclude<keyof TCols, 'id'>]?: ColumnWriteType<TCols[K]>;
     }>
   : never;
 
 export interface WarpSyncDefinition<
-  TTables extends Record<string, DefinedTable<any, any>>,
+  TTables extends Record<string, DefinedTable<any, any, any>>,
   TSlices extends Record<string, SliceSpec<TTables>>,
 > {
   tables: TTables;
@@ -454,7 +486,7 @@ export interface WarpSyncDefinition<
 }
 
 export interface WarpSyncSchema<
-  TTables extends Record<string, DefinedTable<any, any>>,
+  TTables extends Record<string, DefinedTable<any, any, any>>,
   TSlices extends Record<string, SliceSpec<TTables>>,
 > {
   readonly tables: Readonly<TTables>;
@@ -505,22 +537,61 @@ export interface WarpSyncSchema<
 }
 
 export declare function defineWarpSync<
-  TTables extends Record<string, DefinedTable<any, any>>,
+  TTables extends Record<string, DefinedTable<any, any, any>>,
   TSliceKey extends string,
 >(
   definition: WarpSyncDefinition<TTables, Record<TSliceKey, SliceSpec<TTables>>>,
 ): WarpSyncSchema<TTables, Record<TSliceKey, SliceSpec<TTables>>>;
 
-/** Inferred SQLite read row type for table `K` in `TSchema`. */
+/** Inferred raw SQLite read row type for table `K` in `TSchema`. */
 export type InferRow<
   TSchema extends WarpSyncSchema<any, any>,
   K extends Extract<keyof TSchema['tables'], string>,
 > = InferTableRow<TSchema['tables'][K]>;
 
-/** Map of all table keys in `TSchema` to their inferred SQLite read row types. */
+/** Map of all table keys in `TSchema` to their inferred raw SQLite read row types. */
 export type InferRows<TSchema extends WarpSyncSchema<any, any>> = {
   [K in Extract<keyof TSchema['tables'], string>]: InferTableRow<TSchema['tables'][K]>;
 };
+
+/** Inferred decoded JS row type (`Boolean` -> `boolean`, `Json<T>` -> `T`) for table `K`. */
+export type InferDecodedRow<
+  TSchema extends WarpSyncSchema<any, any>,
+  K extends Extract<keyof TSchema['tables'], string>,
+> = InferDecodedTableRow<TSchema['tables'][K]>;
+
+/** Map of all table keys in `TSchema` to their decoded JS row types. */
+export type InferDecodedRows<TSchema extends WarpSyncSchema<any, any>> = {
+  [K in Extract<keyof TSchema['tables'], string>]: InferDecodedTableRow<TSchema['tables'][K]>;
+};
+
+/**
+ * Kysely-ready `Database` interface keyed by each table's local SQLite `targetTable` name,
+ * with raw SQLite row types (`Boolean` -> `number`, `Json` -> `string`).
+ */
+export type InferDatabase<TSchema extends WarpSyncSchema<any, any>> = Simplify<{
+  [K in Extract<keyof TSchema['tables'], string> as TSchema['tables'][K] extends DefinedTable<
+    any,
+    any,
+    infer TTarget
+  >
+    ? TTarget
+    : K]: InferTableRow<TSchema['tables'][K]>;
+}>;
+
+/**
+ * Kysely-ready `Database` interface keyed by each table's local SQLite `targetTable` name,
+ * with decoded JS row types (`Boolean` -> `boolean`, `Json<T>` -> `T`) for `decode: true`.
+ */
+export type InferDecodedDatabase<TSchema extends WarpSyncSchema<any, any>> = Simplify<{
+  [K in Extract<keyof TSchema['tables'], string> as TSchema['tables'][K] extends DefinedTable<
+    any,
+    any,
+    infer TTarget
+  >
+    ? TTarget
+    : K]: InferDecodedTableRow<TSchema['tables'][K]>;
+}>;
 
 /** Inferred optimistic `upsert` payload type for table `K` in `TSchema`. */
 export type InferWriteRow<

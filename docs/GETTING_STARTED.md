@@ -200,6 +200,63 @@ const stopStatus = client.subscribeStatus((status) => {
 });
 ```
 
+### Typed Queries with Kysely & React `useQuery`
+
+For compile-time SQL checking across joins, projections, and automatic `watchedTables` extraction, use `@warpsync/schema/kysely` with `kysely` (optional peer dependency):
+
+```ts
+import { Kysely, SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler } from 'kysely';
+import { createQueryClient, createWarpSyncDialect } from '@warpsync/schema/kysely';
+import { sync, type InferDecodedDatabase } from './sync-schema';
+
+const db = new Kysely<InferDecodedDatabase<typeof sync>>({
+  dialect: createWarpSyncDialect(client, {
+    kysely: { SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler },
+    sync,
+    decode: true, // optional: converts SQLite 0/1 -> boolean and JSON text -> object
+  }),
+});
+
+const qc = createQueryClient(client, { sync, decode: true });
+const q = db
+  .selectFrom('tasks')
+  .select(['id', 'title', 'done'])
+  .where('workspaceId', '=', 'ws1')
+  .orderBy('priority', 'desc');
+
+const initial = qc.querySync(q); // { id: string; title: string; done: boolean }[]
+const stop = await qc.subscribe(q, (rows) => renderBoard(rows)); // watchedTables: ['tasks'] automatic
+```
+
+In React, `querySync` gives zero-flicker initial state on first render and `subscribe` keeps it live:
+
+```tsx
+import { useEffect, useState } from 'react';
+import type { CompilableKyselyQuery, KyselyOutput } from '@warpsync/schema/kysely';
+
+export function useQuery<Q extends CompilableKyselyQuery<any>>(
+  qb: Q,
+): Array<KyselyOutput<Q>> {
+  const compiled = qb.compile();
+  const key = `${compiled.sql}\0${JSON.stringify(compiled.parameters)}`;
+  const [rows, setRows] = useState(() => qc.querySync(compiled));
+
+  useEffect(() => {
+    setRows(qc.querySync(compiled));
+    let active = true;
+    const stopPromise = qc.subscribe(compiled, (next) => {
+      if (active) setRows(next);
+    });
+    return () => {
+      active = false;
+      void stopPromise.then((stop) => stop());
+    };
+  }, [key]);
+
+  return rows;
+}
+```
+
 ## 6. Optimistic Writes
 
 ```ts
