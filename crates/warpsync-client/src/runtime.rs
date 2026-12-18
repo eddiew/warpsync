@@ -1672,49 +1672,85 @@ impl SqliteActor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum AuthMode {
-    #[default]
-    Capability,
-    Identity,
+/// Explicit authorization mode and server-granted slice set for an active WebSocket session.
+#[derive(Debug, Clone)]
+enum SessionGrants {
+    Capability(BTreeSet<SliceId>),
+    Identity(BTreeSet<SliceId>),
 }
 
+impl SessionGrants {
+    fn from_ready(slices_granted: &[SliceId]) -> Self {
+        let granted: BTreeSet<SliceId> = slices_granted.iter().cloned().collect();
+        if granted.is_empty() {
+            Self::Identity(granted)
+        } else {
+            Self::Capability(granted)
+        }
+    }
+
+    fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity(_))
+    }
+
+    fn set(&self) -> &BTreeSet<SliceId> {
+        match self {
+            Self::Capability(s) | Self::Identity(s) => s,
+        }
+    }
+
+    fn set_mut(&mut self) -> &mut BTreeSet<SliceId> {
+        match self {
+            Self::Capability(s) | Self::Identity(s) => s,
+        }
+    }
+
+    fn contains(&self, slice: &SliceId) -> bool {
+        self.set().contains(slice)
+    }
+
+    fn allows_subscribe(&self, slice: &SliceId) -> bool {
+        match self {
+            Self::Identity(_) => true,
+            Self::Capability(s) => s.contains(slice),
+        }
+    }
+}
+
+/// Explicit per-slice wire sync lifecycle for an active session.
 #[derive(Debug)]
 enum SlicePhase {
     /// Subscribed on wire, awaiting server authorization (`Ready` / `SliceRevoked`).
     PendingAuth { resumed_from_cursor: bool },
-    /// Authorized and awaiting/streaming initial snapshot frames.
-    Syncing {
-        snapshot_buf: Option<Vec<ServerFrame>>,
-    },
+    /// Authorized and awaiting `SnapshotBegin`.
+    AwaitingSnapshot,
+    /// Actively buffering `SnapshotBegin` + `SnapshotChunk` frames until `SnapshotEnd`.
+    StreamingSnapshot(Vec<ServerFrame>),
     /// Authorized and caught up on live deltas.
     Synced,
 }
 
 struct SessionState {
-    auth_mode: AuthMode,
-    granted: BTreeSet<SliceId>,
+    grants: SessionGrants,
     slices: BTreeMap<SliceId, SlicePhase>,
     evicted: BTreeSet<SliceId>,
 }
 
 impl SessionState {
     fn new(slices_granted: &[SliceId]) -> Self {
-        let auth_mode = if slices_granted.is_empty() {
-            AuthMode::Identity
-        } else {
-            AuthMode::Capability
-        };
         Self {
-            auth_mode,
-            granted: slices_granted.iter().cloned().collect(),
+            grants: SessionGrants::from_ready(slices_granted),
             slices: BTreeMap::new(),
             evicted: BTreeSet::new(),
         }
     }
 
+    fn is_identity(&self) -> bool {
+        self.grants.is_identity()
+    }
+
     fn allows_subscribe(&self, slice: &SliceId) -> bool {
-        self.auth_mode == AuthMode::Identity || self.granted.contains(slice)
+        self.grants.allows_subscribe(slice)
     }
 
     fn is_subscribed(&self, slice: &SliceId) -> bool {
@@ -1740,11 +1776,11 @@ impl SessionState {
     }
 
     fn mark_subscribed(&mut self, sub: &SliceSubscription) {
-        let phase = if self.granted.contains(&sub.slice) {
+        let phase = if self.grants.contains(&sub.slice) {
             if sub.cursor.is_some() {
                 SlicePhase::Synced
             } else {
-                SlicePhase::Syncing { snapshot_buf: None }
+                SlicePhase::AwaitingSnapshot
             }
         } else {
             SlicePhase::PendingAuth {
@@ -1773,7 +1809,8 @@ impl SessionState {
     }
 
     fn active_granted_for_store(&self) -> Vec<SliceId> {
-        self.granted
+        self.grants
+            .set()
             .iter()
             .filter(|s| !self.evicted.contains(*s))
             .cloned()
@@ -1786,9 +1823,7 @@ impl SessionState {
             _ => return Err(frame),
         };
         if let Some(phase) = self.slices.get_mut(slice) {
-            *phase = SlicePhase::Syncing {
-                snapshot_buf: Some(vec![frame]),
-            };
+            *phase = SlicePhase::StreamingSnapshot(vec![frame]);
             Ok(())
         } else {
             Err(frame)
@@ -1800,10 +1835,7 @@ impl SessionState {
             ServerFrame::SnapshotChunk { slice, .. } => slice,
             _ => return Err(frame),
         };
-        if let Some(SlicePhase::Syncing {
-            snapshot_buf: Some(buf),
-        }) = self.slices.get_mut(slice)
-        {
+        if let Some(SlicePhase::StreamingSnapshot(buf)) = self.slices.get_mut(slice) {
             buf.push(frame);
             Ok(())
         } else {
@@ -1813,7 +1845,13 @@ impl SessionState {
 
     fn take_snapshot(&mut self, slice: &SliceId) -> Option<Vec<ServerFrame>> {
         match self.slices.get_mut(slice) {
-            Some(SlicePhase::Syncing { snapshot_buf }) => snapshot_buf.take(),
+            Some(phase @ SlicePhase::StreamingSnapshot(_)) => {
+                let prev = std::mem::replace(phase, SlicePhase::AwaitingSnapshot);
+                match prev {
+                    SlicePhase::StreamingSnapshot(buf) => Some(buf),
+                    _ => unreachable!(),
+                }
+            }
             _ => None,
         }
     }
@@ -1826,8 +1864,8 @@ impl SessionState {
 
     fn on_resync_required(&mut self, slice: &SliceId) {
         if let Some(phase) = self.slices.get_mut(slice) {
-            *phase = if self.granted.contains(slice) {
-                SlicePhase::Syncing { snapshot_buf: None }
+            *phase = if self.grants.contains(slice) {
+                SlicePhase::AwaitingSnapshot
             } else {
                 SlicePhase::PendingAuth {
                     resumed_from_cursor: false,
@@ -1837,9 +1875,9 @@ impl SessionState {
     }
 
     fn on_ready(&mut self, slices_granted: Vec<SliceId>) {
-        self.granted = slices_granted.into_iter().collect();
+        *self.grants.set_mut() = slices_granted.into_iter().collect();
         self.evicted.clear();
-        self.slices.retain(|s, _| self.granted.contains(s));
+        self.slices.retain(|s, _| self.grants.contains(s));
         for phase in self.slices.values_mut() {
             if let SlicePhase::PendingAuth {
                 resumed_from_cursor,
@@ -1848,14 +1886,14 @@ impl SessionState {
                 *phase = if resumed_from_cursor {
                     SlicePhase::Synced
                 } else {
-                    SlicePhase::Syncing { snapshot_buf: None }
+                    SlicePhase::AwaitingSnapshot
                 };
             }
         }
     }
 
     fn on_slice_revoked(&mut self, slice: &SliceId) {
-        self.granted.remove(slice);
+        self.grants.set_mut().remove(slice);
         self.slices.remove(slice);
         self.evicted.remove(slice);
     }
@@ -1873,13 +1911,13 @@ impl SessionState {
             .slices
             .keys()
             .filter(|s| {
-                !self.granted.contains(*s)
+                !self.grants.contains(s)
                     && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
             })
             .cloned()
             .collect();
         for s in extra_candidates {
-            if !self.granted.contains(&s)
+            if !self.grants.contains(&s)
                 && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
                 && !matched.contains(&s)
             {
@@ -1927,13 +1965,115 @@ impl SliceRetention {
     }
 }
 
+/// Explicit source of pinned priority-0 slices: either the token provider's session default
+/// or an explicit list supplied via `connect_sync` / `set_slices`.
+enum PinnedSlices {
+    SessionDefault(Vec<SliceId>),
+    Explicit(Vec<SliceId>),
+}
+
+impl Default for PinnedSlices {
+    fn default() -> Self {
+        Self::SessionDefault(Vec::new())
+    }
+}
+
+impl PinnedSlices {
+    fn as_slice(&self) -> &[SliceId] {
+        match self {
+            Self::SessionDefault(v) | Self::Explicit(v) => v,
+        }
+    }
+
+    fn set_session_default(&mut self, slices: Vec<SliceId>) {
+        if matches!(self, Self::SessionDefault(_)) {
+            *self = Self::SessionDefault(slices);
+        }
+    }
+
+    fn remove(&mut self, slice: &SliceId) {
+        match self {
+            Self::SessionDefault(v) | Self::Explicit(v) => v.retain(|s| s != slice),
+        }
+    }
+}
+
+/// Explicit session authorization mirror kept on [`SliceManager`] for priority-wait checks.
+#[derive(Default)]
+enum SessionAuth {
+    #[default]
+    Disconnected,
+    Capability {
+        granted: BTreeSet<SliceId>,
+    },
+    Identity {
+        granted: BTreeSet<SliceId>,
+        rejected: BTreeSet<SliceId>,
+    },
+}
+
+impl SessionAuth {
+    fn start_session(&mut self, grants: &SessionGrants) {
+        *self = match grants {
+            SessionGrants::Capability(g) => Self::Capability { granted: g.clone() },
+            SessionGrants::Identity(g) => Self::Identity {
+                granted: g.clone(),
+                rejected: BTreeSet::new(),
+            },
+        };
+    }
+
+    fn sync_granted(&mut self, grants: &SessionGrants) {
+        match self {
+            Self::Capability { granted } => *granted = grants.set().clone(),
+            Self::Identity { granted, rejected } => {
+                *granted = grants.set().clone();
+                for s in granted.iter() {
+                    rejected.remove(s);
+                }
+            }
+            Self::Disconnected => self.start_session(grants),
+        }
+    }
+
+    fn mark_revoked(&mut self, grants: &SessionGrants, slice: SliceId) {
+        match self {
+            Self::Capability { granted } => *granted = grants.set().clone(),
+            Self::Identity { granted, rejected } => {
+                *granted = grants.set().clone();
+                rejected.insert(slice);
+            }
+            Self::Disconnected => {}
+        }
+    }
+
+    fn clear_rejected(&mut self, slice: &SliceId) {
+        if let Self::Identity { rejected, .. } = self {
+            rejected.remove(slice);
+        }
+    }
+
+    fn mark_rejected_all(&mut self, slices: impl IntoIterator<Item = SliceId>) {
+        if let Self::Identity { rejected, .. } = self {
+            rejected.extend(slices);
+        }
+    }
+
+    fn expects_slice(&self, slice: &SliceId) -> bool {
+        match self {
+            Self::Disconnected => false,
+            Self::Capability { granted } => granted.contains(slice),
+            Self::Identity { granted, rejected } => {
+                granted.contains(slice) || !rejected.contains(slice)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct SliceManager {
-    pinned_slices: Option<Vec<SliceId>>,
-    session_default_slices: Vec<SliceId>,
-    session_granted_slices: BTreeSet<SliceId>,
-    auth_mode: AuthMode,
-    rejected_slices: BTreeSet<SliceId>,
+    pinned: PinnedSlices,
+    session_auth: SessionAuth,
     entries: BTreeMap<SliceId, SliceRetention>,
     pending_evictions: BTreeSet<SliceId>,
     next_handle_id: u64,
@@ -1942,20 +2082,25 @@ struct SliceManager {
 
 impl SliceManager {
     fn is_pinned(&self, slice: &SliceId) -> bool {
-        match self.pinned_slices.as_ref() {
-            Some(slices) => slices.iter().any(|s| s == slice),
-            None => self.session_default_slices.iter().any(|s| s == slice),
-        }
+        self.pinned.as_slice().iter().any(|s| s == slice)
     }
 
     fn is_desired(&self, slice: &SliceId) -> bool {
         self.is_pinned(slice) || self.entries.contains_key(slice)
     }
 
+    fn set_explicit_pinned(&mut self, slices: Vec<SliceId>) {
+        for s in &slices {
+            self.pending_evictions.remove(s);
+            self.session_auth.clear_rejected(s);
+        }
+        self.pinned = PinnedSlices::Explicit(slices);
+    }
+
     fn acquire_handle(&mut self, slice: SliceId, options: SliceOptions) -> (u64, bool) {
         let was_desired = self.is_desired(&slice);
         self.pending_evictions.remove(&slice);
-        self.rejected_slices.remove(&slice);
+        self.session_auth.clear_rejected(&slice);
 
         let handle_id = self.next_handle_id;
         self.next_handle_id = self.next_handle_id.wrapping_add(1);
@@ -1994,11 +2139,7 @@ impl SliceManager {
     /// Computes `pinned_slices (priority 0) ∪ active_handle_slices (min priority) ∪ ttl_grace_slices`.
     fn resolve_desired_with_priority(&self) -> BTreeMap<SliceId, u8> {
         let mut out = BTreeMap::new();
-        let pinned = self
-            .pinned_slices
-            .as_deref()
-            .unwrap_or(&self.session_default_slices);
-        for slice in pinned {
+        for slice in self.pinned.as_slice() {
             out.insert(slice.clone(), 0);
         }
         for (slice, retention) in &self.entries {
@@ -2016,19 +2157,14 @@ impl SliceManager {
         desired
             .into_iter()
             .filter(|(slice, prio)| {
-                *prio <= max_priority
-                    && (self.session_granted_slices.contains(slice)
-                        || (self.auth_mode == AuthMode::Identity
-                            && !self.rejected_slices.contains(slice)))
+                *prio <= max_priority && self.session_auth.expects_slice(slice)
             })
             .map(|(slice, _)| slice)
             .collect()
     }
 
     fn reset_session(&mut self) {
-        self.session_granted_slices.clear();
-        self.auth_mode = AuthMode::Capability;
-        self.rejected_slices.clear();
+        self.session_auth = SessionAuth::Disconnected;
     }
 
     fn abort_all_timers(&mut self) {
@@ -2297,11 +2433,7 @@ impl WarpSyncClient {
                 .slice_manager
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            for s in &config.initial_slices {
-                mgr.pending_evictions.remove(s);
-                mgr.rejected_slices.remove(s);
-            }
-            mgr.pinned_slices = Some(config.initial_slices.clone());
+            mgr.set_explicit_pinned(config.initial_slices.clone());
         }
 
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -2800,11 +2932,7 @@ impl WarpSyncClient {
                 .slice_manager
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            for s in &slices {
-                mgr.pending_evictions.remove(s);
-                mgr.rejected_slices.remove(s);
-            }
-            mgr.pinned_slices = Some(slices);
+            mgr.set_explicit_pinned(slices);
         }
         self.notify_supervisor_and_wait(SupervisorControl::SlicesChanged)
             .await
@@ -2870,11 +2998,8 @@ impl WarpSyncClient {
             if let Some(retention) = mgr.entries.remove(slice) {
                 retention.abort_timer_if_grace();
             }
-            if let Some(pinned) = mgr.pinned_slices.as_mut() {
-                pinned.retain(|s| s != slice);
-            }
-            mgr.session_default_slices.retain(|s| s != slice);
-            mgr.rejected_slices.remove(slice);
+            mgr.pinned.remove(slice);
+            mgr.session_auth.clear_rejected(slice);
             mgr.pending_evictions.insert(slice.clone());
         }
 
@@ -3504,7 +3629,7 @@ async fn run_session(
             .slice_manager
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        mgr.session_default_slices = session.slices;
+        mgr.pinned.set_session_default(session.slices);
     }
 
     // Flush any pending local evictions queued while disconnected before connecting.
@@ -3567,14 +3692,12 @@ async fn run_session(
             .slice_manager
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        mgr.session_granted_slices = state.granted.clone();
-        mgr.auth_mode = state.auth_mode;
-        mgr.rejected_slices.clear();
+        mgr.session_auth.start_session(&state.grants);
         mgr.resolve_desired_with_priority()
     };
 
     let ready_pending_mutations =
-        if state.auth_mode == AuthMode::Identity && !desired_map.is_empty() {
+        if state.is_identity() && !desired_map.is_empty() {
             None
         } else {
             match actor_apply_frame(
@@ -4181,20 +4304,14 @@ async fn handle_server_frame(
                     state.on_ready(slices_granted);
                     if let Some(sm) = slice_manager {
                         let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                        mgr.session_granted_slices = state.granted.clone();
-                        for s in &state.granted {
-                            mgr.rejected_slices.remove(s);
-                        }
+                        mgr.session_auth.sync_granted(&state.grants);
                     }
                 }
                 PostAction::SliceRevoked(slice) => {
                     state.on_slice_revoked(&slice);
                     if let Some(sm) = slice_manager {
                         let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                        mgr.session_granted_slices = state.granted.clone();
-                        if mgr.auth_mode == AuthMode::Identity {
-                            mgr.rejected_slices.insert(slice);
-                        }
+                        mgr.session_auth.mark_revoked(&state.grants, slice);
                     }
                 }
                 PostAction::ResyncRequired(slice) => {
@@ -4216,7 +4333,7 @@ async fn handle_server_frame(
                         if !rejected.is_empty() {
                             if let Some(sm) = slice_manager {
                                 let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                                mgr.rejected_slices.extend(rejected);
+                                mgr.session_auth.mark_rejected_all(rejected);
                             }
                         }
                     }
@@ -4684,9 +4801,7 @@ mod tests {
         );
         assert!(matches!(
             state.slices.get(&slice_a),
-            Some(SlicePhase::Syncing {
-                snapshot_buf: Some(buf)
-            }) if buf.len() == 4
+            Some(SlicePhase::StreamingSnapshot(buf)) if buf.len() == 4
         ));
 
         // Spawn a mock actor task that counts commands and validates batch sizes.
@@ -4758,9 +4873,7 @@ mod tests {
         .is_none());
         assert!(matches!(
             state.slices.get(&slice_b),
-            Some(SlicePhase::Syncing {
-                snapshot_buf: Some(buf)
-            }) if buf.len() == 2
+            Some(SlicePhase::StreamingSnapshot(buf)) if buf.len() == 2
         ));
 
         assert!(handle_server_frame(
@@ -4776,7 +4889,7 @@ mod tests {
         .is_none());
         assert!(matches!(
             state.slices.get(&slice_b),
-            Some(SlicePhase::Syncing { snapshot_buf: None })
+            Some(SlicePhase::AwaitingSnapshot)
         ));
 
         // Partial snapshot for slice_b also cleared cleanly on SliceRevoked.
@@ -4804,7 +4917,7 @@ mod tests {
         .await
         .is_none());
         assert!(!state.is_subscribed(&slice_b));
-        assert!(!state.granted.contains(&slice_b));
+        assert!(!state.grants.contains(&slice_b));
 
         drop(actor_tx);
         let (batch_sizes, single_frames) = mock_actor.await.unwrap();
@@ -4827,7 +4940,7 @@ mod tests {
         let s_high = SliceId::new("slice:m_high");
         let s_low = SliceId::new("slice:a_low");
 
-        mgr.pinned_slices = Some(vec![s_pin.clone()]);
+        mgr.set_explicit_pinned(vec![s_pin.clone()]);
         mgr.acquire_handle(
             s_low.clone(),
             SliceOptions::default()
@@ -4877,7 +4990,7 @@ mod tests {
 
         // Identity mode starts with empty granted set.
         let mut state = SessionState::new(&[]);
-        assert_eq!(state.auth_mode, AuthMode::Identity);
+        assert!(state.is_identity());
         assert!(state.allows_subscribe(&s_resumed));
 
         state.mark_subscribed(&SliceSubscription::new(s_resumed.clone(), Some(42)));
@@ -4898,7 +5011,7 @@ mod tests {
         ));
         assert!(matches!(
             state.slices.get(&s_cold),
-            Some(SlicePhase::Syncing { snapshot_buf: None })
+            Some(SlicePhase::AwaitingSnapshot)
         ));
         assert!(!state.all_synced());
         assert_eq!(state.synced_slices(), vec![s_resumed.clone()]);

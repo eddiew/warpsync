@@ -373,6 +373,77 @@ async fn revoke_handler(
     )
 }
 
+const MAX_AUTH_REVOKE_RETRIES: usize = 4;
+
+/// Explicit authorization decision produced by [`authorize_and_grant_guarded`].
+enum SliceAuthOutcome {
+    Granted,
+    Denied,
+    Error(AuthError),
+}
+
+/// Authorizes `slices` concurrently for `(subject, client_id)` and atomically grants accepted
+/// slices on `hub` guarded by `hub.revocation_epoch()`, retrying if `/internal/revoke` raced
+/// with the async authorizer round-trip.
+async fn authorize_and_grant_guarded(
+    hub: &AsyncSyncHub,
+    authorizer: &Arc<dyn SliceAuthorizer>,
+    subject: &str,
+    client_id: &str,
+    expires_at_ms: u64,
+    mut to_check: Vec<SliceId>,
+) -> HashMap<SliceId, SliceAuthOutcome> {
+    let mut outcomes = HashMap::with_capacity(to_check.len());
+    for attempt in 0..MAX_AUTH_REVOKE_RETRIES {
+        let epoch_before = hub.revocation_epoch();
+        let results = join_all(
+            to_check
+                .iter()
+                .map(|slice| authorizer.authorize(subject, slice)),
+        )
+        .await;
+
+        let mut accepted = Vec::new();
+        for (slice, res) in to_check.into_iter().zip(results) {
+            match res {
+                Ok(true) => accepted.push(slice),
+                Ok(false) => {
+                    outcomes.insert(slice, SliceAuthOutcome::Denied);
+                }
+                Err(err) => {
+                    outcomes.insert(slice, SliceAuthOutcome::Error(err));
+                }
+            }
+        }
+        if accepted.is_empty() {
+            break;
+        }
+        match hub.grant_slices_if_epoch(client_id, &accepted, expires_at_ms, epoch_before) {
+            Some(_) => {
+                for slice in accepted {
+                    outcomes.insert(slice, SliceAuthOutcome::Granted);
+                }
+                break;
+            }
+            None if attempt + 1 < MAX_AUTH_REVOKE_RETRIES => {
+                to_check = accepted;
+            }
+            None => {
+                for slice in accepted {
+                    outcomes.insert(
+                        slice,
+                        SliceAuthOutcome::Error(AuthError::AuthorizerFailed(
+                            "concurrent revocation during authorization".into(),
+                        )),
+                    );
+                }
+                break;
+            }
+        }
+    }
+    outcomes
+}
+
 fn check_internal_auth(headers: &HeaderMap, expected_secret: Option<&str>) -> bool {
     let Some(expected) = expected_secret else {
         return true;
@@ -637,57 +708,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             }
                             drop(seen_to_check);
 
-                            let mut auth_map: HashMap<SliceId, Result<bool, AuthError>> =
-                                HashMap::with_capacity(unique_to_check.len());
-                            let mut to_check = unique_to_check;
-                            for attempt in 0..4 {
-                                let epoch_before = state.hub.revocation_epoch();
-                                let results = join_all(
-                                    to_check
-                                        .iter()
-                                        .map(|slice| authorizer.authorize(&claims.subject, slice)),
-                                )
-                                .await;
-                                let mut batch_granted = Vec::new();
-                                for (slice, res) in to_check.into_iter().zip(results) {
-                                    if matches!(res, Ok(true)) {
-                                        batch_granted.push(slice);
-                                    } else {
-                                        auth_map.insert(slice, res);
-                                    }
-                                }
-                                if batch_granted.is_empty() {
-                                    break;
-                                }
-                                match state.hub.grant_slices_if_epoch(
-                                    &client_id,
-                                    &batch_granted,
-                                    expires_at_ms,
-                                    epoch_before,
-                                ) {
-                                    Some(_) => {
-                                        for slice in batch_granted {
-                                            auth_map.insert(slice, Ok(true));
-                                        }
-                                        break;
-                                    }
-                                    None => {
-                                        if attempt == 3 {
-                                            for slice in batch_granted {
-                                                auth_map.insert(
-                                                    slice,
-                                                    Err(AuthError::AuthorizerFailed(
-                                                        "concurrent revocation during authorization"
-                                                            .into(),
-                                                    )),
-                                                );
-                                            }
-                                            break;
-                                        }
-                                        to_check = batch_granted;
-                                    }
-                                }
-                            }
+                            let auth_map = authorize_and_grant_guarded(
+                                &state.hub,
+                                authorizer,
+                                &claims.subject,
+                                &client_id,
+                                expires_at_ms,
+                                unique_to_check,
+                            )
+                            .await;
 
                             let mut allowed_subs = Vec::with_capacity(slices.len());
                             let mut direct_frames: Vec<ServerFrame> = Vec::new();
@@ -697,32 +726,29 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             {
                                 if already_granted {
                                     allowed_subs.push(sub);
-                                } else {
-                                    match auth_map.get(&sub.slice) {
-                                        Some(Ok(true)) => {
-                                            allowed_subs.push(sub);
-                                        }
-                                        Some(Ok(false)) => {
-                                            if sub.cursor.is_some() {
-                                                direct_frames.push(ServerFrame::SliceRevoked {
-                                                    slice: sub.slice,
-                                                });
-                                            } else {
-                                                allowed_subs.push(sub);
-                                            }
-                                        }
-                                        Some(Err(err)) => {
-                                            direct_frames.push(ServerFrame::Error {
-                                                code: "auth_error".into(),
-                                                message: format!(
-                                                    "authorization failed for slice {:?}: {err}",
-                                                    sub.slice
-                                                ),
+                                    continue;
+                                }
+                                match auth_map.get(&sub.slice) {
+                                    Some(SliceAuthOutcome::Granted) | None => {
+                                        allowed_subs.push(sub);
+                                    }
+                                    Some(SliceAuthOutcome::Denied) => {
+                                        if sub.cursor.is_some() {
+                                            direct_frames.push(ServerFrame::SliceRevoked {
+                                                slice: sub.slice,
                                             });
-                                        }
-                                        None => {
+                                        } else {
                                             allowed_subs.push(sub);
                                         }
+                                    }
+                                    Some(SliceAuthOutcome::Error(err)) => {
+                                        direct_frames.push(ServerFrame::Error {
+                                            code: "auth_error".into(),
+                                            message: format!(
+                                                "authorization failed for slice {:?}: {err}",
+                                                sub.slice
+                                            ),
+                                        });
                                     }
                                 }
                             }
@@ -745,55 +771,29 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     (&state.channels, &mut conn_channels)
                                 {
                                     let auth_slice = channels_hub.auth_slice_for(&channel);
+                                    let channel_slice = SliceId::new(channel.clone());
                                     let already_granted =
                                         state.hub.is_slice_granted(&client_id, &auth_slice)
-                                            || state.hub.is_slice_granted(
-                                                &client_id,
-                                                &SliceId::new(channel.clone()),
-                                            );
-                                    let authorized = if already_granted {
-                                        Ok(true)
+                                            || state.hub.is_slice_granted(&client_id, &channel_slice);
+                                    let outcome = if already_granted {
+                                        SliceAuthOutcome::Granted
                                     } else if let Some(ref authorizer) = state.slice_authorizer {
-                                        let mut outcome = Err(
-                                            "concurrent revocation during authorization".to_string(),
-                                        );
-                                        for _attempt in 0..4 {
-                                            let epoch_before = state.hub.revocation_epoch();
-                                            match authorizer
-                                                .authorize(&claims.subject, &auth_slice)
-                                                .await
-                                            {
-                                                Ok(true) => {
-                                                    if state
-                                                        .hub
-                                                        .grant_slices_if_epoch(
-                                                            &client_id,
-                                                            std::slice::from_ref(&auth_slice),
-                                                            expires_at_ms,
-                                                            epoch_before,
-                                                        )
-                                                        .is_some()
-                                                    {
-                                                        outcome = Ok(true);
-                                                        break;
-                                                    }
-                                                }
-                                                Ok(false) => {
-                                                    outcome = Ok(false);
-                                                    break;
-                                                }
-                                                Err(err) => {
-                                                    outcome = Err(err.to_string());
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        outcome
+                                        authorize_and_grant_guarded(
+                                            &state.hub,
+                                            authorizer,
+                                            &claims.subject,
+                                            &client_id,
+                                            expires_at_ms,
+                                            vec![auth_slice.clone()],
+                                        )
+                                        .await
+                                        .remove(&auth_slice)
+                                        .unwrap_or(SliceAuthOutcome::Denied)
                                     } else {
-                                        Ok(false)
+                                        SliceAuthOutcome::Denied
                                     };
-                                    match authorized {
-                                        Ok(true) => {
+                                    match outcome {
+                                        SliceAuthOutcome::Granted => {
                                             if let Err(err) = cc.join(channel.clone(), meta).await {
                                                 state.hub.send_frame(
                                                     &client_id,
@@ -805,9 +805,19 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                         meta: err.meta(),
                                                     },
                                                 );
+                                            } else if !state
+                                                .hub
+                                                .is_slice_granted(&client_id, &auth_slice)
+                                                && !state
+                                                    .hub
+                                                    .is_slice_granted(&client_id, &channel_slice)
+                                            {
+                                                // A revocation landed while `cc.join()` was awaiting.
+                                                channels_hub
+                                                    .revoke_slice(&auth_slice, Some(&client_id));
                                             }
                                         }
-                                        Ok(false) => {
+                                        SliceAuthOutcome::Denied => {
                                             state.hub.send_frame(
                                                 &client_id,
                                                 ServerFrame::ChannelError {
@@ -819,14 +829,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                 },
                                             );
                                         }
-                                        Err(msg) => {
+                                        SliceAuthOutcome::Error(err) => {
                                             state.hub.send_frame(
                                                 &client_id,
                                                 ServerFrame::ChannelError {
                                                     channel: Some(channel),
                                                     channel_id: None,
                                                     code: "auth_error".into(),
-                                                    message: msg,
+                                                    message: err.to_string(),
                                                     meta: None,
                                                 },
                                             );

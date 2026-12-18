@@ -1,6 +1,10 @@
 use crate::error::{i64_to_u64, u64_to_i64, PgSyncError};
-use crate::snapshot::{read_snapshot_client, read_snapshot_raw_client, SnapshotSchema};
-use std::sync::Arc;
+use crate::snapshot::{
+    read_snapshot_client_with_cache, read_snapshot_raw_client_with_cache, ParamCastCache,
+    SnapshotSchema,
+};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use warpsync_protocol::{
     AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RawSliceSnapshot, RequestId, RowOp, SliceId,
     SliceSnapshot, SourceError,
@@ -23,6 +27,7 @@ FROM warpsync_tail_committed($1, $2)";
 pub struct PostgresChangeSource {
     pool: deadpool_postgres::Pool,
     schema: Arc<SnapshotSchema>,
+    param_cast_cache: Arc<ParamCastCache>,
 }
 
 impl PostgresChangeSource {
@@ -32,12 +37,17 @@ impl PostgresChangeSource {
         Self {
             pool,
             schema: Arc::new(schema),
+            param_cast_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     /// Creates a new `PostgresChangeSource` sharing an `Arc<SnapshotSchema>`.
     pub fn with_shared_schema(pool: deadpool_postgres::Pool, schema: Arc<SnapshotSchema>) -> Self {
-        Self { pool, schema }
+        Self {
+            pool,
+            schema,
+            param_cast_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     /// Returns the underlying connection pool.
@@ -234,9 +244,14 @@ impl PostgresChangeSource {
 
     async fn read_snapshot_impl(&self, slice: &SliceId) -> Result<SliceSnapshot, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
-        read_snapshot_client(&mut client, &self.schema, slice)
-            .await
-            .map_err(SourceError::from)
+        read_snapshot_client_with_cache(
+            &mut client,
+            &self.schema,
+            slice,
+            Some(&self.param_cast_cache),
+        )
+        .await
+        .map_err(SourceError::from)
     }
 
     async fn read_snapshot_raw_impl(
@@ -244,9 +259,14 @@ impl PostgresChangeSource {
         slice: &SliceId,
     ) -> Result<RawSliceSnapshot, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
-        read_snapshot_raw_client(&mut client, &self.schema, slice)
-            .await
-            .map_err(SourceError::from)
+        read_snapshot_raw_client_with_cache(
+            &mut client,
+            &self.schema,
+            slice,
+            Some(&self.param_cast_cache),
+        )
+        .await
+        .map_err(SourceError::from)
     }
 
     async fn tail_committed_impl(

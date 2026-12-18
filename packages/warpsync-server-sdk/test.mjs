@@ -105,7 +105,7 @@ test('CJS and ESM exports match identically', () => {
 test('WARPSYNC_MIGRATION_SQL defines all outbox, retention, and trigger metadata tables', () => {
   assert.match(WARPSYNC_MIGRATION_SQL, /CREATE TABLE IF NOT EXISTS sync_outbox\b/);
   assert.match(WARPSYNC_MIGRATION_SQL, /PRIMARY KEY \(xid, slice\)/);
-  assert.match(WARPSYNC_MIGRATION_SQL, /idx_sync_outbox_slice_xid/);
+  assert.match(WARPSYNC_MIGRATION_SQL, /idx_sync_outbox_slice_published_seq/);
   assert.match(WARPSYNC_MIGRATION_SQL, /CREATE TABLE IF NOT EXISTS sync_outbox_meta\b/);
   assert.match(WARPSYNC_MIGRATION_SQL, /retention_floor BIGINT NOT NULL DEFAULT 0/);
   assert.match(WARPSYNC_MIGRATION_SQL, /CREATE TABLE IF NOT EXISTS sync_settled_requests\b/);

@@ -1,8 +1,27 @@
 use crate::error::{i64_to_u64, u64_to_i64, validate_filter_sql, validate_identifier, PgSyncError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::IsolationLevel;
 use warpsync_protocol::{RawSliceSnapshot, RequestId, RowMap, SliceId, SliceSnapshot};
+
+/// Shared cache mapping `(table, slice_column)` to its detected Postgres parameter cast
+/// (e.g. `Some("::text::uuid")`), avoiding repeated `pg_attribute` catalog lookups per snapshot.
+pub(crate) type ParamCastCache = RwLock<HashMap<(String, String), Option<&'static str>>>;
+
+const PUBLISH_OUTBOX_SQL: &str = "SELECT warpsync_publish_outbox()";
+const SNAPSHOT_META_SQL: &str = "\
+SELECT \
+    pg_snapshot_xmin(pg_current_snapshot())::text::bigint, \
+    GREATEST( \
+        COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
+        COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
+    )";
+const SNAPSHOT_SETTLED_SQL: &str = "\
+SELECT request_id \
+FROM sync_settled_requests \
+WHERE slice = $1 AND xid < $2 \
+ORDER BY request_id ASC";
 
 /// Declarative specification of how to read one synced Postgres table during a slice snapshot
 /// and capture mutations via Postgres outbox triggers.
@@ -510,11 +529,18 @@ pub async fn read_snapshot_client(
     schema: &SnapshotSchema,
     slice: &SliceId,
 ) -> Result<SliceSnapshot, PgSyncError> {
+    read_snapshot_client_with_cache(client, schema, slice, None).await
+}
+
+pub(crate) async fn read_snapshot_client_with_cache(
+    client: &mut tokio_postgres::Client,
+    schema: &SnapshotSchema,
+    slice: &SliceId,
+    cast_cache: Option<&ParamCastCache>,
+) -> Result<SliceSnapshot, PgSyncError> {
     // Publish any committable outbox rows behind current xmin first so the snapshot cursor starts
     // at the latest published frontier and avoids needlessly replaying already-snapshotted history.
-    client
-        .query_one("SELECT warpsync_publish_outbox()", &[])
-        .await?;
+    client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
 
     let tx = client
         .build_transaction()
@@ -524,17 +550,7 @@ pub async fn read_snapshot_client(
         .await?;
 
     // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon and published cursor.
-    let meta_row = tx
-        .query_one(
-            "SELECT \
-                 pg_snapshot_xmin(pg_current_snapshot())::text::bigint, \
-                 GREATEST( \
-                     COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
-                     COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
-                 )",
-            &[],
-        )
-        .await?;
+    let meta_row = tx.query_one(SNAPSHOT_META_SQL, &[]).await?;
     let snap_xmin = i64_to_u64(meta_row.get(0), "snap_xmin")?;
     let cursor = i64_to_u64(meta_row.get(1), "cursor")?;
 
@@ -542,12 +558,12 @@ pub async fn read_snapshot_client(
     let mut tables: BTreeMap<String, Vec<(String, RowMap)>> = BTreeMap::new();
     if let Some((entity_value, specs)) = schema.resolve(slice) {
         for spec in specs {
-            spec.validate()?;
             let slice_cols = spec.effective_slice_columns();
             let param_values = resolve_slice_params(slice, entity_value, spec)?;
             let mut param_casts = Vec::with_capacity(slice_cols.len());
             for col in &slice_cols {
-                param_casts.push(detect_slice_param_cast(&tx, &spec.table, col).await?);
+                param_casts
+                    .push(resolve_slice_param_cast(&tx, &spec.table, col, cast_cache).await?);
             }
             let sql = spec.build_query_with_casts(&param_casts);
             let sql_params: Vec<&(dyn ToSql + Sync)> = param_values
@@ -572,15 +588,7 @@ pub async fn read_snapshot_client(
     // Step 3: Collect settled request IDs committed strictly before `snap_xmin` from
     // `sync_settled_requests` (which survives `sync_outbox` pruning).
     let snap_xmin_i64 = u64_to_i64(snap_xmin, "snap_xmin")?;
-    let settled_rows = tx
-        .query(
-            "SELECT request_id \
-             FROM sync_settled_requests \
-             WHERE slice = $1 AND xid < $2 \
-             ORDER BY request_id ASC",
-            &[&slice.0, &snap_xmin_i64],
-        )
-        .await?;
+    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0, &snap_xmin_i64]).await?;
     let settled_request_ids: Vec<RequestId> = settled_rows
         .into_iter()
         .map(|row| RequestId::new(row.get::<_, String>(0)))
@@ -604,9 +612,16 @@ pub async fn read_snapshot_raw_client(
     schema: &SnapshotSchema,
     slice: &SliceId,
 ) -> Result<RawSliceSnapshot, PgSyncError> {
-    client
-        .query_one("SELECT warpsync_publish_outbox()", &[])
-        .await?;
+    read_snapshot_raw_client_with_cache(client, schema, slice, None).await
+}
+
+pub(crate) async fn read_snapshot_raw_client_with_cache(
+    client: &mut tokio_postgres::Client,
+    schema: &SnapshotSchema,
+    slice: &SliceId,
+    cast_cache: Option<&ParamCastCache>,
+) -> Result<RawSliceSnapshot, PgSyncError> {
+    client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
 
     let tx = client
         .build_transaction()
@@ -616,17 +631,7 @@ pub async fn read_snapshot_raw_client(
         .await?;
 
     // Step 1: Take the REPEATABLE READ snapshot and read its `xmin` horizon and published cursor.
-    let meta_row = tx
-        .query_one(
-            "SELECT \
-                 pg_snapshot_xmin(pg_current_snapshot())::text::bigint, \
-                 GREATEST( \
-                     COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
-                     COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
-                 )",
-            &[],
-        )
-        .await?;
+    let meta_row = tx.query_one(SNAPSHOT_META_SQL, &[]).await?;
     let snap_xmin = i64_to_u64(meta_row.get(0), "snap_xmin")?;
     let cursor = i64_to_u64(meta_row.get(1), "cursor")?;
 
@@ -634,12 +639,12 @@ pub async fn read_snapshot_raw_client(
     let mut tables: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     if let Some((entity_value, specs)) = schema.resolve(slice) {
         for spec in specs {
-            spec.validate()?;
             let slice_cols = spec.effective_slice_columns();
             let param_values = resolve_slice_params(slice, entity_value, spec)?;
             let mut param_casts = Vec::with_capacity(slice_cols.len());
             for col in &slice_cols {
-                param_casts.push(detect_slice_param_cast(&tx, &spec.table, col).await?);
+                param_casts
+                    .push(resolve_slice_param_cast(&tx, &spec.table, col, cast_cache).await?);
             }
             let sql = spec.build_raw_query_with_casts(&param_casts);
             let sql_params: Vec<&(dyn ToSql + Sync)> = param_values
@@ -663,15 +668,7 @@ pub async fn read_snapshot_raw_client(
     // Step 3: Collect settled request IDs committed strictly before `snap_xmin` from
     // `sync_settled_requests` (which survives `sync_outbox` pruning).
     let snap_xmin_i64 = u64_to_i64(snap_xmin, "snap_xmin")?;
-    let settled_rows = tx
-        .query(
-            "SELECT request_id \
-             FROM sync_settled_requests \
-             WHERE slice = $1 AND xid < $2 \
-             ORDER BY request_id ASC",
-            &[&slice.0, &snap_xmin_i64],
-        )
-        .await?;
+    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0, &snap_xmin_i64]).await?;
     let settled_request_ids: Vec<RequestId> = settled_rows
         .into_iter()
         .map(|row| RequestId::new(row.get::<_, String>(0)))
@@ -694,6 +691,26 @@ fn json_object_to_row_map(value: serde_json::Value, table: &str) -> Result<RowMa
             "expected JSON object from table {table:?}, got {other}"
         ))),
     }
+}
+
+async fn resolve_slice_param_cast(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+    slice_column: &str,
+    cache: Option<&ParamCastCache>,
+) -> Result<Option<&'static str>, PgSyncError> {
+    if let Some(cache) = cache {
+        let guard = cache.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(&cast) = guard.get(&(table.to_string(), slice_column.to_string())) {
+            return Ok(cast);
+        }
+    }
+    let cast = detect_slice_param_cast(tx, table, slice_column).await?;
+    if let Some(cache) = cache {
+        let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
+        guard.insert((table.to_string(), slice_column.to_string()), cast);
+    }
+    Ok(cast)
 }
 
 async fn detect_slice_param_cast(

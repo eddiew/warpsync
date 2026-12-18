@@ -444,15 +444,160 @@ fn normalize_optimistic_op(table_stmts: &HashMap<String, TableStmtCache>, op: Ro
     }
 }
 
+/// Explicit state machine for local optimistic overlays on top of typed SQLite tables.
+///
+/// Enforces that `base_backup` exists only while pending mutations are active and `exact`
+/// is only tracked for an active overlay.
+enum OverlayState {
+    /// No pending optimistic mutations; typed tables hold exact authoritative base rows.
+    Clean,
+    /// One or more pending optimistic mutations are persisted in `_sync_pending`.
+    Active {
+        pending: HashMap<String, PendingEntry>,
+        base_backup: BackupMap,
+        /// `true` iff live typed tables equal applying `pending` sequentially onto base with no
+        /// un-rebased mutations (enables the zero-rewrite `identical_confirm` fast path).
+        exact: bool,
+    },
+}
+
+impl OverlayState {
+    fn from_loaded(pending: HashMap<String, PendingEntry>, base_backup: BackupMap) -> Self {
+        if pending.is_empty() {
+            Self::Clean
+        } else {
+            Self::Active {
+                pending,
+                base_backup,
+                exact: false,
+            }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Clean => 0,
+            Self::Active { pending, .. } => pending.len(),
+        }
+    }
+
+    #[inline]
+    fn contains_request(&self, rid: &str) -> bool {
+        match self {
+            Self::Clean => false,
+            Self::Active { pending, .. } => pending.contains_key(rid),
+        }
+    }
+
+    #[inline]
+    fn pending_map(&self) -> Option<&HashMap<String, PendingEntry>> {
+        match self {
+            Self::Clean => None,
+            Self::Active { pending, .. } => Some(pending),
+        }
+    }
+
+    #[inline]
+    fn base_backup(&self) -> Option<&BackupMap> {
+        match self {
+            Self::Clean => None,
+            Self::Active { base_backup, .. } if !base_backup.is_empty() => Some(base_backup),
+            Self::Active { .. } => None,
+        }
+    }
+
+    fn insert_pending(
+        &mut self,
+        rid: String,
+        entry: PendingEntry,
+        new_backups: Vec<(String, String, BackupEntry)>,
+    ) {
+        match self {
+            Self::Clean => {
+                let mut pending = HashMap::with_capacity(1);
+                pending.insert(rid, entry);
+                let mut base_backup = BackupMap::new();
+                for (table_name, row_id, b) in new_backups {
+                    base_backup
+                        .entry(table_name)
+                        .or_default()
+                        .insert(row_id, b);
+                }
+                *self = Self::Active {
+                    pending,
+                    base_backup,
+                    exact: true,
+                };
+            }
+            Self::Active {
+                pending,
+                base_backup,
+                ..
+            } => {
+                pending.insert(rid, entry);
+                for (table_name, row_id, b) in new_backups {
+                    base_backup
+                        .entry(table_name)
+                        .or_default()
+                        .insert(row_id, b);
+                }
+            }
+        }
+    }
+
+    fn finish_rebase<I, S>(&mut self, removed_rids: I, next_base_backup: BackupMap)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let became_empty = match self {
+            Self::Clean => return,
+            Self::Active {
+                pending,
+                base_backup,
+                exact,
+            } => {
+                for rid in removed_rids {
+                    pending.remove(rid.as_ref());
+                }
+                if pending.is_empty() {
+                    true
+                } else {
+                    *base_backup = next_base_backup;
+                    *exact = true;
+                    false
+                }
+            }
+        };
+        if became_empty {
+            *self = Self::Clean;
+        }
+    }
+
+    fn remove_without_rebase(&mut self, rid: &str) {
+        let became_empty = match self {
+            Self::Clean => return,
+            Self::Active { pending, .. } => {
+                pending.remove(rid);
+                pending.is_empty()
+            }
+        };
+        if became_empty {
+            *self = Self::Clean;
+        }
+    }
+}
+
 /// Typed SQLite client replica store with copy-on-write atomic optimistic overlays.
 ///
-/// In steady state (no pending optimistic mutations), `_sync_base_backup` is empty and
+/// In steady state (`OverlayState::Clean`), `_sync_base_backup` is empty and
 /// typed tables hold exact authoritative base rows with zero read overhead.
 ///
-/// While optimistic mutations are pending, typed tables directly reflect the merged
-/// optimistic view so all SQL queries (`WHERE`, `ORDER BY`, `JOIN`, secondary indexes)
-/// immediately see optimistic writes, while `_sync_base_backup` preserves the exact
-/// pre-overlay base rows for atomic rollback or rebase on server reconciliation.
+/// While optimistic mutations are pending (`OverlayState::Active`), typed tables directly
+/// reflect the merged optimistic view so all SQL queries (`WHERE`, `ORDER BY`, `JOIN`,
+/// secondary indexes) immediately see optimistic writes, while `_sync_base_backup` preserves
+/// the exact pre-overlay base rows for atomic rollback or rebase on server reconciliation.
 pub struct SqliteClientStore {
     conn: Connection,
     schema: SchemaDef,
@@ -465,9 +610,7 @@ pub struct SqliteClientStore {
     staging: BTreeMap<SliceId, StagingSnapshot>,
     active_slices: HashSet<String>,
     cursors: HashMap<String, Cursor>,
-    pending_requests: HashMap<String, PendingEntry>,
-    base_backup: BackupMap,
-    overlay_exact: bool,
+    overlay: OverlayState,
     scratch_json_bufs: Vec<Vec<u8>>,
     scratch_backup_buf: Vec<u8>,
     scratch_sql_buf: String,
@@ -551,7 +694,7 @@ impl SqliteClientStore {
             .max()
             .unwrap_or(0);
         let (active_slices, cursors, pending_requests, base_backup) = load_state_from_db(&conn)?;
-        let overlay_exact = pending_requests.is_empty();
+        let overlay = OverlayState::from_loaded(pending_requests, base_backup);
         Ok(Self {
             conn,
             schema,
@@ -564,9 +707,7 @@ impl SqliteClientStore {
             staging: BTreeMap::new(),
             active_slices,
             cursors,
-            pending_requests,
-            base_backup,
-            overlay_exact,
+            overlay,
             scratch_json_bufs: (0..max_json_cols)
                 .map(|_| Vec::with_capacity(256))
                 .collect(),
@@ -625,15 +766,20 @@ impl SqliteClientStore {
                 self.staging.clear();
             }
         }
+        let was_exact = matches!(self.overlay, OverlayState::Active { exact: true, .. });
         let (active_slices, cursors, pending_requests, base_backup) =
             load_state_from_db(&self.conn)?;
         self.active_slices = active_slices;
         self.cursors = cursors;
-        self.pending_requests = pending_requests;
-        self.base_backup = base_backup;
-        if !report.is_empty() {
-            self.overlay_exact = self.pending_requests.is_empty();
-        }
+        self.overlay = if pending_requests.is_empty() {
+            OverlayState::Clean
+        } else {
+            OverlayState::Active {
+                pending: pending_requests,
+                base_backup,
+                exact: report.is_empty() && was_exact,
+            }
+        };
         Ok(report)
     }
 
@@ -658,7 +804,7 @@ impl SqliteClientStore {
         slice: SliceId,
         ops: Vec<RowOp>,
     ) -> Result<ApplyOutcome, SqliteError> {
-        if self.pending_requests.contains_key(&request_id.0) {
+        if self.overlay.contains_request(&request_id.0) {
             return Err(SqliteError::DuplicateRequestId(request_id.0));
         }
 
@@ -689,8 +835,9 @@ impl SqliteClientStore {
             for op in &ops {
                 if let Some(cache) = self.table_stmts.get(op.table()) {
                     let already_backed_up = self
-                        .base_backup
-                        .get(&cache.name)
+                        .overlay
+                        .base_backup()
+                        .and_then(|b| b.get(&cache.name))
                         .is_some_and(|m| m.contains_key(op.id()))
                         || new_backups
                             .iter()
@@ -714,20 +861,15 @@ impl SqliteClientStore {
         }
 
         tx.commit()?;
-        self.pending_requests.insert(
+        self.overlay.insert_pending(
             request_id.0,
             PendingEntry {
                 seq,
                 slice: slice.0,
                 ops,
             },
+            new_backups,
         );
-        for (table_name, row_id, entry) in new_backups {
-            self.base_backup
-                .entry(table_name)
-                .or_default()
-                .insert(row_id, entry);
-        }
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
@@ -736,7 +878,10 @@ impl SqliteClientStore {
 
     /// Permanently rolls back a rejected optimistic mutation (e.g. 4xx server error).
     pub fn reject_mutation(&mut self, request_id: &RequestId) -> Result<ApplyOutcome, SqliteError> {
-        let Some(entry) = self.pending_requests.get(&request_id.0) else {
+        let Some(pending) = self.overlay.pending_map() else {
+            return Ok(ApplyOutcome::default());
+        };
+        let Some(entry) = pending.get(&request_id.0) else {
             return Ok(ApplyOutcome::default());
         };
 
@@ -749,18 +894,18 @@ impl SqliteClientStore {
             del_stmt.execute(params![&request_id.0])?;
         }
 
-        let next_pending_count = self.pending_requests.len() - 1;
+        let next_pending_count = pending.len() - 1;
         let mut dirty_tables = BTreeSet::new();
         let mut next_base_backup = BackupMap::new();
         let mut backup_replaced = false;
 
         if self.active_slices.contains(&entry.slice) {
             collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
-            if !self.base_backup.is_empty() {
+            if let Some(base_backup) = self.overlay.base_backup() {
                 restore_base_from_backup(
                     &tx,
                     &self.table_stmts,
-                    &self.base_backup,
+                    base_backup,
                     None,
                     &mut self.scratch_json_bufs,
                     &mut self.scratch_sql_buf,
@@ -771,7 +916,7 @@ impl SqliteClientStore {
                     &tx,
                     &self.table_stmts,
                     &self.active_slices,
-                    &self.pending_requests,
+                    pending,
                     &mut self.scratch_json_bufs,
                     &mut self.scratch_backup_buf,
                     &mut self.scratch_sql_buf,
@@ -782,12 +927,11 @@ impl SqliteClientStore {
         }
 
         tx.commit()?;
-        self.pending_requests.remove(&request_id.0);
         if backup_replaced {
-            self.base_backup = next_base_backup;
-            self.overlay_exact = true;
-        } else if self.pending_requests.is_empty() {
-            self.overlay_exact = true;
+            self.overlay
+                .finish_rebase(std::iter::once(&request_id.0), next_base_backup);
+        } else {
+            self.overlay.remove_without_rebase(&request_id.0);
         }
         Ok(ApplyOutcome {
             dirty_tables,
@@ -861,11 +1005,11 @@ impl SqliteClientStore {
 
         let mut dirty_tables = BTreeSet::new();
 
-        if !self.base_backup.is_empty() {
+        if let Some(base_backup) = self.overlay.base_backup() {
             restore_base_from_backup(
                 &tx,
                 &self.table_stmts,
-                &self.base_backup,
+                base_backup,
                 None,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_sql_buf,
@@ -877,15 +1021,15 @@ impl SqliteClientStore {
                 &tx,
                 &self.table_stmts,
                 slice,
-                &self.pending_requests,
+                self.overlay.pending_map(),
                 &mut dirty_tables,
             )?;
         }
 
         // Retain pending mutations only for `granted` slices (matching `ClientEngine::apply_frame`).
         let mut removed_rids: Vec<String> = Vec::new();
-        if !self.pending_requests.is_empty() {
-            for (rid, entry) in &self.pending_requests {
+        if let Some(pending) = self.overlay.pending_map() {
+            for (rid, entry) in pending {
                 if !granted.contains(&entry.slice) {
                     removed_rids.push(rid.clone());
                     if !self.active_slices.contains(&entry.slice) {
@@ -915,20 +1059,18 @@ impl SqliteClientStore {
             }
         }
 
-        let next_pending_count = self.pending_requests.len() - removed_rids.len();
-        let next_base_backup = if next_pending_count > 0 {
-            apply_pending_overlay_from_mem(
+        let next_base_backup = match self.overlay.pending_map() {
+            Some(pending) if pending.len() > removed_rids.len() => apply_pending_overlay_from_mem(
                 &tx,
                 &self.table_stmts,
                 &granted,
-                &self.pending_requests,
+                pending,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_backup_buf,
                 &mut self.scratch_sql_buf,
                 |_, entry| granted.contains(&entry.slice),
-            )?
-        } else {
-            BackupMap::new()
+            )?,
+            _ => BackupMap::new(),
         };
 
         tx.commit()?;
@@ -937,11 +1079,7 @@ impl SqliteClientStore {
             self.cursors.remove(slice);
             self.staging.remove(&SliceId::new(slice.clone()));
         }
-        for rid in removed_rids {
-            self.pending_requests.remove(&rid);
-        }
-        self.base_backup = next_base_backup;
-        self.overlay_exact = true;
+        self.overlay.finish_rebase(removed_rids, next_base_backup);
 
         let changed = slices_changed || !dirty_tables.is_empty();
         Ok(ApplyOutcome {
@@ -974,11 +1112,11 @@ impl SqliteClientStore {
 
         let mut dirty_tables = BTreeSet::new();
 
-        if !self.base_backup.is_empty() {
+        if let Some(base_backup) = self.overlay.base_backup() {
             restore_base_from_backup(
                 &tx,
                 &self.table_stmts,
-                &self.base_backup,
+                base_backup,
                 None,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_sql_buf,
@@ -1149,41 +1287,41 @@ impl SqliteClientStore {
 
         // Clear settled optimistic requests for this slice.
         let mut settled_rids: HashSet<String> = HashSet::new();
-        if !self.pending_requests.is_empty() && !settled_request_ids.is_empty() {
-            let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_SLICE_REQ)?;
-            for rid in &settled_request_ids {
-                if let Some(entry) = self.pending_requests.get(&rid.0) {
-                    if entry.slice == slice.0 && settled_rids.insert(rid.0.clone()) {
-                        collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
-                        del_stmt.execute(params![&slice.0, &rid.0])?;
+        if let Some(pending) = self.overlay.pending_map() {
+            if !settled_request_ids.is_empty() {
+                let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_SLICE_REQ)?;
+                for rid in &settled_request_ids {
+                    if let Some(entry) = pending.get(&rid.0) {
+                        if entry.slice == slice.0 && settled_rids.insert(rid.0.clone()) {
+                            collect_row_ops_tables(
+                                &self.table_stmts,
+                                &entry.ops,
+                                &mut dirty_tables,
+                            );
+                            del_stmt.execute(params![&slice.0, &rid.0])?;
+                        }
                     }
                 }
             }
         }
 
-        let next_pending_count = self.pending_requests.len() - settled_rids.len();
-        let next_base_backup = if next_pending_count > 0 {
-            apply_pending_overlay_from_mem(
+        let next_base_backup = match self.overlay.pending_map() {
+            Some(pending) if pending.len() > settled_rids.len() => apply_pending_overlay_from_mem(
                 &tx,
                 &self.table_stmts,
                 &self.active_slices,
-                &self.pending_requests,
+                pending,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_backup_buf,
                 &mut self.scratch_sql_buf,
                 |rid, _| !settled_rids.contains(rid),
-            )?
-        } else {
-            BackupMap::new()
+            )?,
+            _ => BackupMap::new(),
         };
 
         tx.commit()?;
         self.cursors.insert(slice.0, cursor);
-        for rid in settled_rids {
-            self.pending_requests.remove(&rid);
-        }
-        self.base_backup = next_base_backup;
-        self.overlay_exact = true;
+        self.overlay.finish_rebase(settled_rids, next_base_backup);
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
@@ -1204,23 +1342,30 @@ impl SqliteClientStore {
 
         let single_active_slice = self.active_slices.len() == 1;
         let settled_rid: Option<&str> = committed_tx.request_id.as_ref().and_then(|rid| {
-            self.pending_requests
-                .contains_key(&rid.0)
+            self.overlay
+                .contains_request(&rid.0)
                 .then_some(rid.0.as_str())
         });
-        let next_pending_count = self.pending_requests.len() - usize::from(settled_rid.is_some());
+        let next_pending_count = self.overlay.len() - usize::from(settled_rid.is_some());
 
         // Fast path: confirming the sole pending optimistic mutation whose ops match identically
         // on a single active slice. The typed tables already contain the exact post-Tx state!
         let identical_confirm = !self.has_any_aliases
-            && self.overlay_exact
             && single_active_slice
             && next_pending_count == 0
-            && settled_rid.is_some_and(|rid| {
-                self.pending_requests
+            && match (&self.overlay, settled_rid) {
+                (
+                    OverlayState::Active {
+                        pending,
+                        exact: true,
+                        ..
+                    },
+                    Some(rid),
+                ) => pending
                     .get(rid)
-                    .is_some_and(|e| e.slice == committed_tx.slice.0 && e.ops == committed_tx.ops)
-            });
+                    .is_some_and(|e| e.slice == committed_tx.slice.0 && e.ops == committed_tx.ops),
+                _ => false,
+            };
 
         let tx = self
             .conn
@@ -1230,6 +1375,7 @@ impl SqliteClientStore {
 
         if identical_confirm {
             let single_op = committed_tx.ops.len() == 1;
+            let base_backup = self.overlay.base_backup();
             for op in &committed_tx.ops {
                 let Some(cache) = self.table_stmts.get(op.table()) else {
                     continue;
@@ -1240,7 +1386,9 @@ impl SqliteClientStore {
                     RowOp::Upsert { id, .. } | RowOp::Patch { id, .. } => {
                         let already_existed_in_base = single_op
                             && matches!(
-                                self.base_backup.get(local_table).and_then(|m| m.get(id)),
+                                base_backup
+                                    .and_then(|b| b.get(local_table))
+                                    .and_then(|m| m.get(id)),
                                 Some(BackupEntry::RawRow(_))
                             );
                         if !already_existed_in_base {
@@ -1255,7 +1403,7 @@ impl SqliteClientStore {
                 }
             }
 
-            if !self.base_backup.is_empty() {
+            if base_backup.is_some() {
                 let mut del_backup = tx.prepare_cached(SQL_BACKUP_DELETE_ALL)?;
                 del_backup.execute([])?;
             }
@@ -1278,11 +1426,7 @@ impl SqliteClientStore {
             tx.commit()?;
             self.cursors
                 .insert(committed_tx.slice.0, committed_tx.cursor);
-            if let Some(rid) = settled_rid {
-                self.pending_requests.remove(rid);
-            }
-            self.base_backup.clear();
-            self.overlay_exact = true;
+            self.overlay = OverlayState::Clean;
             return Ok(ApplyOutcome {
                 dirty_tables,
                 changed: true,
@@ -1291,11 +1435,11 @@ impl SqliteClientStore {
 
         // General path: restore backed-up rows (skipping rows immediately overwritten by Upsert
         // or single-slice Delete), apply committed ops, clear settled pending, replay remaining.
-        if !self.base_backup.is_empty() {
+        if let Some(base_backup) = self.overlay.base_backup() {
             restore_base_from_backup(
                 &tx,
                 &self.table_stmts,
-                &self.base_backup,
+                base_backup,
                 Some((&committed_tx.ops, single_active_slice)),
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_sql_buf,
@@ -1363,36 +1507,31 @@ impl SqliteClientStore {
         }
 
         if let Some(rid) = settled_rid {
-            if let Some(entry) = self.pending_requests.get(rid) {
+            if let Some(entry) = self.overlay.pending_map().and_then(|p| p.get(rid)) {
                 collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
             }
             let mut del_stmt = tx.prepare_cached(SQL_PENDING_DELETE_BY_REQ)?;
             del_stmt.execute(params![rid])?;
         }
 
-        let next_base_backup = if next_pending_count > 0 {
-            apply_pending_overlay_from_mem(
+        let next_base_backup = match self.overlay.pending_map() {
+            Some(pending) if next_pending_count > 0 => apply_pending_overlay_from_mem(
                 &tx,
                 &self.table_stmts,
                 &self.active_slices,
-                &self.pending_requests,
+                pending,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_backup_buf,
                 &mut self.scratch_sql_buf,
                 |rid, _| settled_rid != Some(rid),
-            )?
-        } else {
-            BackupMap::new()
+            )?,
+            _ => BackupMap::new(),
         };
 
         tx.commit()?;
         self.cursors
             .insert(committed_tx.slice.0, committed_tx.cursor);
-        if let Some(rid) = settled_rid {
-            self.pending_requests.remove(rid);
-        }
-        self.base_backup = next_base_backup;
-        self.overlay_exact = true;
+        self.overlay.finish_rebase(settled_rid, next_base_backup);
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
@@ -1413,11 +1552,11 @@ impl SqliteClientStore {
 
         let mut dirty_tables = BTreeSet::new();
 
-        if !self.base_backup.is_empty() {
+        if let Some(base_backup) = self.overlay.base_backup() {
             restore_base_from_backup(
                 &tx,
                 &self.table_stmts,
-                &self.base_backup,
+                base_backup,
                 None,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_sql_buf,
@@ -1442,42 +1581,40 @@ impl SqliteClientStore {
             &tx,
             &self.table_stmts,
             &slice.0,
-            &self.pending_requests,
+            self.overlay.pending_map(),
             &mut dirty_tables,
         )?;
 
         let removed_rids: Vec<String> = self
-            .pending_requests
-            .iter()
-            .filter(|(_, entry)| entry.slice == slice.0)
-            .map(|(rid, _)| rid.clone())
-            .collect();
+            .overlay
+            .pending_map()
+            .map(|p| {
+                p.iter()
+                    .filter(|(_, entry)| entry.slice == slice.0)
+                    .map(|(rid, _)| rid.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let had_pending = !removed_rids.is_empty();
-        let next_pending_count = self.pending_requests.len() - removed_rids.len();
 
-        let next_base_backup = if next_pending_count > 0 {
-            apply_pending_overlay_from_mem(
+        let next_base_backup = match self.overlay.pending_map() {
+            Some(pending) if pending.len() > removed_rids.len() => apply_pending_overlay_from_mem(
                 &tx,
                 &self.table_stmts,
                 &self.active_slices,
-                &self.pending_requests,
+                pending,
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_backup_buf,
                 &mut self.scratch_sql_buf,
                 |_, entry| entry.slice != slice.0,
-            )?
-        } else {
-            BackupMap::new()
+            )?,
+            _ => BackupMap::new(),
         };
 
         tx.commit()?;
         self.active_slices.remove(&slice.0);
         self.cursors.remove(&slice.0);
-        for rid in removed_rids {
-            self.pending_requests.remove(&rid);
-        }
-        self.base_backup = next_base_backup;
-        self.overlay_exact = true;
+        self.overlay.finish_rebase(removed_rids, next_base_backup);
         self.staging.remove(slice);
 
         Ok(ApplyOutcome {
@@ -1559,7 +1696,7 @@ impl SqliteClientStore {
 
     /// Returns the number of currently unconfirmed local optimistic mutations.
     pub fn pending_count(&self) -> Result<usize, SqliteError> {
-        Ok(self.pending_requests.len())
+        Ok(self.overlay.len())
     }
 
     /// Executes a typed SQL query against the local SQLite database and returns each row
@@ -2774,7 +2911,7 @@ fn drop_slice_in_tx(
     tx: &Transaction<'_>,
     table_stmts: &HashMap<String, TableStmtCache>,
     slice: &str,
-    pending_requests: &HashMap<String, PendingEntry>,
+    pending_requests: Option<&HashMap<String, PendingEntry>>,
     dirty_tables: &mut BTreeSet<String>,
 ) -> Result<(), SqliteError> {
     let owned_rows: Vec<(String, String)> = {
@@ -2808,10 +2945,12 @@ fn drop_slice_in_tx(
     }
 
     let mut had_pending = false;
-    for entry in pending_requests.values() {
-        if entry.slice == slice {
-            had_pending = true;
-            collect_row_ops_tables(table_stmts, &entry.ops, dirty_tables);
+    if let Some(pending) = pending_requests {
+        for entry in pending.values() {
+            if entry.slice == slice {
+                had_pending = true;
+                collect_row_ops_tables(table_stmts, &entry.ops, dirty_tables);
+            }
         }
     }
     if had_pending {

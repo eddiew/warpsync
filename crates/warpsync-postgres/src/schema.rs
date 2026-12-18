@@ -21,8 +21,7 @@ ALTER TABLE sync_outbox
 ALTER TABLE sync_outbox
     ADD COLUMN IF NOT EXISTS published_seq BIGINT;
 
-CREATE INDEX IF NOT EXISTS idx_sync_outbox_slice_xid
-    ON sync_outbox (slice, xid);
+DROP INDEX IF EXISTS idx_sync_outbox_slice_xid;
 
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_published_seq
     ON sync_outbox (published_seq)
@@ -102,7 +101,6 @@ LANGUAGE plpgsql
 AS $warpsync_pub$
 DECLARE
     v_last BIGINT;
-    v_xmin BIGINT;
     v_next BIGINT;
 BEGIN
     IF NOT EXISTS (
@@ -120,15 +118,13 @@ BEGIN
     WHERE id = 1
     FOR UPDATE;
 
-    v_xmin := pg_snapshot_xmin(pg_current_snapshot())::text::bigint;
-
     WITH batch AS (
         SELECT
             xid,
             v_last + ROW_NUMBER() OVER (ORDER BY MAX(write_seq) ASC, xid ASC) AS pseq
         FROM sync_outbox
         WHERE published_seq IS NULL
-          AND xid < v_xmin
+          AND xid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint
         GROUP BY xid
     ),
     upd AS (
@@ -167,14 +163,33 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 AS $warpsync_rc$
+DECLARE
+    v_last BIGINT;
 BEGIN
-    PERFORM warpsync_publish_outbox();
+    v_last := warpsync_publish_outbox();
+
+    IF p_after >= v_last OR p_limit <= 0 THEN
+        RETURN QUERY
+        SELECT
+            COALESCE(m.retention_floor, 0),
+            COALESCE(m.last_published_seq, 0),
+            NULL::BIGINT,
+            NULL::BIGINT,
+            NULL::TEXT,
+            NULL::JSONB,
+            NULL::TEXT
+        FROM sync_outbox_meta m
+        WHERE m.id = 1;
+        RETURN;
+    END IF;
 
     RETURN QUERY
     WITH meta AS (
         SELECT
-            COALESCE((SELECT m.retention_floor FROM sync_outbox_meta m WHERE m.id = 1), 0) AS retention_floor,
-            COALESCE((SELECT m.last_published_seq FROM sync_outbox_meta m WHERE m.id = 1), 0) AS last_published_seq
+            COALESCE(m.retention_floor, 0) AS retention_floor,
+            COALESCE(m.last_published_seq, 0) AS last_published_seq
+        FROM sync_outbox_meta m
+        WHERE m.id = 1
     ),
     matched AS (
         SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
@@ -216,41 +231,92 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 AS $warpsync_tc$
+DECLARE
+    v_last BIGINT;
 BEGIN
-    PERFORM warpsync_publish_outbox();
+    v_last := warpsync_publish_outbox();
 
-    RETURN QUERY
-    WITH meta AS (
+    IF p_after >= v_last OR p_limit <= 0 THEN
+        RETURN QUERY
         SELECT
-            COALESCE((SELECT m.retention_floor FROM sync_outbox_meta m WHERE m.id = 1), 0) AS retention_floor,
-            COALESCE((SELECT m.last_published_seq FROM sync_outbox_meta m WHERE m.id = 1), 0) AS last_published_seq
-    ),
-    page_seqs AS (
-        SELECT DISTINCT o.published_seq
-        FROM sync_outbox o
-        CROSS JOIN meta m
-        WHERE p_after >= m.retention_floor
-          AND o.published_seq IS NOT NULL
-          AND o.published_seq > p_after
-        ORDER BY o.published_seq ASC
-        LIMIT p_limit
-    ),
-    matched AS (
-        SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
-        FROM sync_outbox o
-        INNER JOIN page_seqs p ON o.published_seq = p.published_seq
-    )
-    SELECT
-        m.retention_floor,
-        m.last_published_seq,
-        matched.published_seq,
-        matched.xid,
-        matched.slice,
-        matched.ops,
-        matched.request_id
-    FROM meta m
-    LEFT JOIN matched ON TRUE
-    ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+            COALESCE(m.retention_floor, 0),
+            COALESCE(m.last_published_seq, 0),
+            NULL::BIGINT,
+            NULL::BIGINT,
+            NULL::TEXT,
+            NULL::JSONB,
+            NULL::TEXT
+        FROM sync_outbox_meta m
+        WHERE m.id = 1;
+        RETURN;
+    END IF;
+
+    IF (v_last - p_after) <= p_limit THEN
+        RETURN QUERY
+        WITH meta AS (
+            SELECT
+                COALESCE(m.retention_floor, 0) AS retention_floor,
+                LEAST(COALESCE(m.last_published_seq, 0), v_last) AS last_published_seq
+            FROM sync_outbox_meta m
+            WHERE m.id = 1
+        ),
+        matched AS (
+            SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            FROM sync_outbox o
+            CROSS JOIN meta m
+            WHERE p_after >= m.retention_floor
+              AND o.published_seq IS NOT NULL
+              AND o.published_seq > p_after
+              AND o.published_seq <= v_last
+            ORDER BY o.published_seq ASC, o.slice ASC
+        )
+        SELECT
+            m.retention_floor,
+            m.last_published_seq,
+            matched.published_seq,
+            matched.xid,
+            matched.slice,
+            matched.ops,
+            matched.request_id
+        FROM meta m
+        LEFT JOIN matched ON TRUE
+        ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+    ELSE
+        RETURN QUERY
+        WITH meta AS (
+            SELECT
+                COALESCE(m.retention_floor, 0) AS retention_floor,
+                COALESCE(m.last_published_seq, 0) AS last_published_seq
+            FROM sync_outbox_meta m
+            WHERE m.id = 1
+        ),
+        page_seqs AS (
+            SELECT DISTINCT o.published_seq
+            FROM sync_outbox o
+            CROSS JOIN meta m
+            WHERE p_after >= m.retention_floor
+              AND o.published_seq IS NOT NULL
+              AND o.published_seq > p_after
+            ORDER BY o.published_seq ASC
+            LIMIT p_limit
+        ),
+        matched AS (
+            SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            FROM sync_outbox o
+            INNER JOIN page_seqs p ON o.published_seq = p.published_seq
+        )
+        SELECT
+            m.retention_floor,
+            m.last_published_seq,
+            matched.published_seq,
+            matched.xid,
+            matched.slice,
+            matched.ops,
+            matched.request_id
+        FROM meta m
+        LEFT JOIN matched ON TRUE
+        ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+    END IF;
 END;
 $warpsync_tc$;
 "#;
