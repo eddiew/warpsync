@@ -16,12 +16,37 @@ function unwrapTableSource(node) {
   if (node.kind === 'AliasNode') {
     const tableName = getTableNodeName(node.node);
     const alias = node.alias && typeof node.alias.name === 'string' ? node.alias.name : null;
-    if (tableName) return { tableName, alias: alias || tableName };
-    return { subquery: node.node, alias };
+    if (tableName) return { kind: 'table', tableName, alias: alias || tableName };
+    return { kind: 'subquery', subquery: node.node, alias };
   }
   const tableName = getTableNodeName(node);
-  if (tableName) return { tableName, alias: tableName };
-  return { subquery: node, alias: null };
+  if (tableName) return { kind: 'table', tableName, alias: tableName };
+  return { kind: 'subquery', subquery: node, alias: null };
+}
+
+function extractQueryRoot(compiledOrQuery) {
+  if (!compiledOrQuery || typeof compiledOrQuery !== 'object') return null;
+  if (typeof compiledOrQuery.compile === 'function') {
+    const compiled = compiledOrQuery.compile();
+    return compiled && typeof compiled.query === 'object' ? compiled.query : null;
+  }
+  if (compiledOrQuery.query && typeof compiledOrQuery.query === 'object') {
+    return compiledOrQuery.query;
+  }
+  return compiledOrQuery;
+}
+
+function compileInput(compiledOrQuery) {
+  if (!compiledOrQuery || typeof compiledOrQuery !== 'object') {
+    throw new Error('Expected a Kysely query builder or CompiledQuery object');
+  }
+  if (typeof compiledOrQuery.compile === 'function') {
+    return compiledOrQuery.compile();
+  }
+  if (typeof compiledOrQuery.sql === 'string') {
+    return compiledOrQuery;
+  }
+  throw new Error('Expected a Kysely query builder (.compile()) or CompiledQuery ({ sql, parameters, query })');
 }
 
 function collectSelectTables(node, cteNames, seen, out) {
@@ -34,7 +59,7 @@ function collectSelectTables(node, cteNames, seen, out) {
     return;
   }
 
-  // Skip ReferenceNode.table (which holds column qualifiers / aliases, not table sources).
+  // Skip ReferenceNode (its `.table` holds column qualifiers / aliases, not table sources).
   if (node.kind === 'ReferenceNode') {
     return;
   }
@@ -43,13 +68,27 @@ function collectSelectTables(node, cteNames, seen, out) {
     let localCtes = cteNames;
     if (node.with && Array.isArray(node.with.expressions) && node.with.expressions.length > 0) {
       localCtes = new Set(cteNames);
-      for (const cte of node.with.expressions) {
-        const cteName = cte && cte.name && getTableNodeName(cte.name.table);
-        if (cteName) localCtes.add(cteName);
-      }
-      for (const cte of node.with.expressions) {
-        if (cte && cte.expression) {
-          collectSelectTables(cte.expression, localCtes, seen, out);
+      const isRecursive = Boolean(node.with.recursive);
+      if (isRecursive) {
+        // Recursive CTEs may reference themselves inside their own body.
+        for (const cte of node.with.expressions) {
+          const cteName = cte && cte.name && getTableNodeName(cte.name.table);
+          if (cteName) localCtes.add(cteName);
+        }
+        for (const cte of node.with.expressions) {
+          if (cte && cte.expression) {
+            collectSelectTables(cte.expression, localCtes, seen, out);
+          }
+        }
+      } else {
+        // Non-recursive CTE `i` only sees CTEs `0..i-1`, so `WITH tasks AS (SELECT * FROM tasks)`
+        // still records the underlying `tasks` table before shadowing `tasks` for the outer query.
+        for (const cte of node.with.expressions) {
+          if (cte && cte.expression) {
+            collectSelectTables(cte.expression, localCtes, seen, out);
+          }
+          const cteName = cte && cte.name && getTableNodeName(cte.name.table);
+          if (cteName) localCtes.add(cteName);
         }
       }
     }
@@ -58,12 +97,12 @@ function collectSelectTables(node, cteNames, seen, out) {
       for (const fromItem of node.from.froms) {
         const src = unwrapTableSource(fromItem);
         if (!src) continue;
-        if (src.tableName) {
+        if (src.kind === 'table') {
           if (!localCtes.has(src.tableName) && !seen.has(src.tableName)) {
             seen.add(src.tableName);
             out.push(src.tableName);
           }
-        } else if (src.subquery) {
+        } else {
           collectSelectTables(src.subquery, localCtes, seen, out);
         }
       }
@@ -73,12 +112,12 @@ function collectSelectTables(node, cteNames, seen, out) {
       for (const join of node.joins) {
         if (join && join.table) {
           const src = unwrapTableSource(join.table);
-          if (src && src.tableName) {
+          if (src && src.kind === 'table') {
             if (!localCtes.has(src.tableName) && !seen.has(src.tableName)) {
               seen.add(src.tableName);
               out.push(src.tableName);
             }
-          } else if (src && src.subquery) {
+          } else if (src) {
             collectSelectTables(src.subquery, localCtes, seen, out);
           }
         }
@@ -88,7 +127,6 @@ function collectSelectTables(node, cteNames, seen, out) {
       }
     }
 
-    // Recurse into selections, where, having, setOperations for any nested subqueries.
     if (node.selections) collectSelectTables(node.selections, localCtes, seen, out);
     if (node.where) collectSelectTables(node.where, localCtes, seen, out);
     if (node.having) collectSelectTables(node.having, localCtes, seen, out);
@@ -105,31 +143,13 @@ function collectSelectTables(node, cteNames, seen, out) {
   }
 }
 
-function compileInput(compiledOrQuery) {
-  if (!compiledOrQuery || typeof compiledOrQuery !== 'object') {
-    throw new Error('Expected a Kysely query builder or CompiledQuery object');
-  }
-  if (typeof compiledOrQuery.compile === 'function') {
-    return compiledOrQuery.compile();
-  }
-  if (typeof compiledOrQuery.sql === 'string') {
-    return compiledOrQuery;
-  }
-  throw new Error('Expected a Kysely query builder (.compile()) or CompiledQuery ({ sql, parameters, query })');
-}
-
 /**
  * Extracts all physical table names referenced by a Kysely query (handling `FROM`, `JOIN`,
  * table aliases, `WITH` CTEs, nested subqueries, and `UNION` set operations).
  */
 function extractWatchedTables(compiledOrQuery) {
-  const root =
-    compiledOrQuery && typeof compiledOrQuery.compile === 'function'
-      ? compiledOrQuery.compile().query
-      : compiledOrQuery && compiledOrQuery.query
-        ? compiledOrQuery.query
-        : compiledOrQuery;
-  if (!root || typeof root !== 'object') return [];
+  const root = extractQueryRoot(compiledOrQuery);
+  if (!root) return [];
   const seen = new Set();
   const out = [];
   collectSelectTables(root, new Set(), seen, out);
@@ -145,6 +165,14 @@ function extractSchemaDef(schemaOrSync) {
     return schemaOrSync;
   }
   return null;
+}
+
+function resolveDecodeSchema(options) {
+  const source = options && (options.sync || options.schema) ? options.sync || options.schema : null;
+  if (options && options.decode && !extractSchemaDef(source)) {
+    throw new Error('decode: true requires passing `sync` (from defineWarpSync) or `schema` (SchemaDef)');
+  }
+  return options && options.decode ? source : null;
 }
 
 function getSchemaDecodeMap(schemaOrSync) {
@@ -172,45 +200,54 @@ function getSchemaDecodeMap(schemaOrSync) {
   return cached;
 }
 
-function resolveSelectSources(selectNode) {
-  const aliasToTable = new Map();
-  const tables = [];
+function resolveSelectSources(selectNode, decodeMap, cteCols) {
+  const aliasToColMap = new Map();
+  const sourceColMaps = [];
+
+  function registerSource(item) {
+    const src = unwrapTableSource(item);
+    if (!src) return;
+    if (src.kind === 'table') {
+      // CTEs shadow base tables with the same name.
+      const colMap = cteCols.has(src.tableName)
+        ? cteCols.get(src.tableName)
+        : decodeMap.get(src.tableName) || null;
+      aliasToColMap.set(src.alias, colMap);
+      if (!aliasToColMap.has(src.tableName)) {
+        aliasToColMap.set(src.tableName, colMap);
+      }
+      if (colMap) sourceColMaps.push(colMap);
+    } else if (src.subquery && src.subquery.kind === 'SelectQueryNode') {
+      const subCtes = extractCteColumns(src.subquery, decodeMap, cteCols);
+      const subCols = collectDecodedColumnsForSelect(src.subquery, decodeMap, subCtes);
+      const colMap = subCols.size > 0 ? subCols : null;
+      if (src.alias) aliasToColMap.set(src.alias, colMap);
+      if (colMap) sourceColMaps.push(colMap);
+    }
+  }
 
   if (selectNode.from && Array.isArray(selectNode.from.froms)) {
     for (const item of selectNode.from.froms) {
-      const src = unwrapTableSource(item);
-      if (src && src.tableName) {
-        aliasToTable.set(src.alias, src.tableName);
-        aliasToTable.set(src.tableName, src.tableName);
-        tables.push(src.tableName);
-      }
+      registerSource(item);
     }
   }
   if (Array.isArray(selectNode.joins)) {
     for (const join of selectNode.joins) {
-      if (join && join.table) {
-        const src = unwrapTableSource(join.table);
-        if (src && src.tableName) {
-          aliasToTable.set(src.alias, src.tableName);
-          aliasToTable.set(src.tableName, src.tableName);
-          tables.push(src.tableName);
-        }
-      }
+      if (join && join.table) registerSource(join.table);
     }
   }
-  return { aliasToTable, tables };
+  return { aliasToColMap, sourceColMaps };
 }
 
-function extractCteColumns(selectNode, decodeMap) {
-  const cteCols = new Map();
+function extractCteColumns(selectNode, decodeMap, parentCteCols) {
+  const cteCols = new Map(parentCteCols);
   if (!selectNode.with || !Array.isArray(selectNode.with.expressions)) return cteCols;
   for (const cte of selectNode.with.expressions) {
     const cteName = cte && cte.name && getTableNodeName(cte.name.table);
     if (!cteName || !cte.expression || cte.expression.kind !== 'SelectQueryNode') continue;
     const cols = collectDecodedColumnsForSelect(cte.expression, decodeMap, cteCols);
-    if (cols.size > 0) {
-      cteCols.set(cteName, cols);
-    }
+    // Record even an empty Map so a CTE shadowing a base table hides unprojected base columns.
+    cteCols.set(cteName, cols);
   }
   return cteCols;
 }
@@ -220,24 +257,16 @@ function collectDecodedColumnsForSelect(selectNode, decodeMap, cteCols) {
   if (!selectNode || selectNode.kind !== 'SelectQueryNode' || !Array.isArray(selectNode.selections)) {
     return result;
   }
-  const { aliasToTable, tables } = resolveSelectSources(selectNode);
-
-  function lookupTableColMap(tableOrAlias) {
-    const resolved = aliasToTable.get(tableOrAlias) || tableOrAlias;
-    return decodeMap.get(resolved) || cteCols.get(resolved) || null;
-  }
+  const { aliasToColMap, sourceColMaps } = resolveSelectSources(selectNode, decodeMap, cteCols);
 
   for (const sel of selectNode.selections) {
     if (!sel || sel.kind !== 'SelectionNode' || !sel.selection) continue;
     const expr = sel.selection;
 
     if (expr.kind === 'SelectAllNode') {
-      for (const tbl of tables) {
-        const colMap = lookupTableColMap(tbl);
-        if (colMap) {
-          for (const [colName, kind] of colMap) {
-            result.set(colName, kind);
-          }
+      for (const colMap of sourceColMaps) {
+        for (const [colName, kind] of colMap) {
+          result.set(colName, kind);
         }
       }
       continue;
@@ -245,12 +274,10 @@ function collectDecodedColumnsForSelect(selectNode, decodeMap, cteCols) {
 
     if (expr.kind === 'ReferenceNode' && expr.column && expr.column.kind === 'SelectAllNode') {
       const qual = getTableNodeName(expr.table);
-      if (qual) {
-        const colMap = lookupTableColMap(qual);
-        if (colMap) {
-          for (const [colName, kind] of colMap) {
-            result.set(colName, kind);
-          }
+      const colMap = qual ? aliasToColMap.get(qual) : null;
+      if (colMap) {
+        for (const [colName, kind] of colMap) {
+          result.set(colName, kind);
         }
       }
       continue;
@@ -271,13 +298,12 @@ function collectDecodedColumnsForSelect(selectNode, decodeMap, cteCols) {
 
     const qual = getTableNodeName(ref.table);
     if (qual) {
-      const colMap = lookupTableColMap(qual);
+      const colMap = aliasToColMap.get(qual);
       const kind = colMap && colMap.get(colName);
       if (kind) result.set(key, kind);
     } else {
-      for (const tbl of tables) {
-        const colMap = lookupTableColMap(tbl);
-        const kind = colMap && colMap.get(colName);
+      for (const colMap of sourceColMaps) {
+        const kind = colMap.get(colName);
         if (kind) {
           result.set(key, kind);
           break;
@@ -296,15 +322,10 @@ function collectDecodedColumnsForSelect(selectNode, decodeMap, cteCols) {
 function createQueryDecoder(schemaOrSync, compiledOrQuery) {
   const decodeMap = getSchemaDecodeMap(schemaOrSync);
   if (!decodeMap) return null;
-  const root =
-    compiledOrQuery && typeof compiledOrQuery.compile === 'function'
-      ? compiledOrQuery.compile().query
-      : compiledOrQuery && compiledOrQuery.query
-        ? compiledOrQuery.query
-        : compiledOrQuery;
+  const root = extractQueryRoot(compiledOrQuery);
   if (!root || root.kind !== 'SelectQueryNode') return null;
 
-  const cteCols = extractCteColumns(root, decodeMap);
+  const cteCols = extractCteColumns(root, decodeMap, new Map());
   const cols = collectDecodedColumnsForSelect(root, decodeMap, cteCols);
   if (cols.size === 0) return null;
 
@@ -343,47 +364,46 @@ function normalizeParams(parameters) {
   return Array.isArray(parameters) ? parameters : Array.from(parameters);
 }
 
+function applyOptionalDecode(rows, compiled, decodeSchema) {
+  if (!decodeSchema) return rows;
+  const decoder = createQueryDecoder(decodeSchema, compiled);
+  return decoder ? decoder(rows) : rows;
+}
+
 function querySync(client, qb, options = {}) {
+  const decodeSchema = resolveDecodeSchema(options);
   const compiled = compileInput(qb);
   const rows = client.querySync(compiled.sql, normalizeParams(compiled.parameters));
-  if (options.decode && (options.sync || options.schema)) {
-    const decoder = createQueryDecoder(options.sync || options.schema, compiled);
-    if (decoder) return decoder(rows);
-  }
-  return rows;
+  return applyOptionalDecode(rows, compiled, decodeSchema);
 }
 
 async function query(client, qb, options = {}) {
+  const decodeSchema = resolveDecodeSchema(options);
   const compiled = compileInput(qb);
   const rows = await client.query(compiled.sql, normalizeParams(compiled.parameters));
-  if (options.decode && (options.sync || options.schema)) {
-    const decoder = createQueryDecoder(options.sync || options.schema, compiled);
-    if (decoder) return decoder(rows);
-  }
-  return rows;
+  return applyOptionalDecode(rows, compiled, decodeSchema);
 }
 
 async function queryAsync(client, qb, options = {}) {
+  const decodeSchema = resolveDecodeSchema(options);
   const compiled = compileInput(qb);
-  const rows = await client.queryAsync(compiled.sql, normalizeParams(compiled.parameters));
-  if (options.decode && (options.sync || options.schema)) {
-    const decoder = createQueryDecoder(options.sync || options.schema, compiled);
-    if (decoder) return decoder(rows);
-  }
-  return rows;
+  const params = normalizeParams(compiled.parameters);
+  const rows =
+    typeof client.queryAsync === 'function'
+      ? await client.queryAsync(compiled.sql, params)
+      : await client.query(compiled.sql, params);
+  return applyOptionalDecode(rows, compiled, decodeSchema);
 }
 
 function subscribe(client, qb, onRows, options = {}) {
   if (typeof onRows !== 'function') {
     throw new Error('subscribe(client, query, onRows, options?) requires an onRows callback');
   }
+  const decodeSchema = resolveDecodeSchema(options);
   const compiled = compileInput(qb);
   const watchedTables =
     options.watchedTables !== undefined ? options.watchedTables : extractWatchedTables(compiled);
-  const decoder =
-    options.decode && (options.sync || options.schema)
-      ? createQueryDecoder(options.sync || options.schema, compiled)
-      : null;
+  const decoder = decodeSchema ? createQueryDecoder(decodeSchema, compiled) : null;
 
   const callback = decoder ? (rows) => onRows(decoder(rows)) : onRows;
   return client.subscribeQuery(
@@ -403,6 +423,7 @@ function createQueryClient(client, options = {}) {
     schema: options.schema,
     decode: Boolean(options.decode),
   };
+  resolveDecodeSchema(baseOpts);
 
   return Object.freeze({
     querySync(qb) {
@@ -436,36 +457,45 @@ function createWarpSyncDialect(client, options) {
     );
   }
   const { SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler } = options.kysely;
-  const schemaSource = options.sync || options.schema || null;
-  const decode = Boolean(options.decode && schemaSource);
+  const decodeSchema = resolveDecodeSchema(options);
 
   class WarpSyncConnection {
     constructor() {
-      this._tx = null;
+      /** @type {{ state: 'idle' } | { state: 'in_tx', tx: any }} */
+      this._txState = { state: 'idle' };
     }
 
     async executeQuery(compiledQuery) {
       const params = normalizeParams(compiledQuery.parameters);
-      const kind = compiledQuery.query && compiledQuery.query.kind;
+      const queryNode = compiledQuery.query;
+      const kind = queryNode && queryNode.kind;
       const isSelect =
         kind && kind !== 'RawNode'
           ? kind === 'SelectQueryNode'
           : /^\s*(select|with|pragma|explain)\b/i.test(compiledQuery.sql);
 
       if (isSelect) {
-        let rows = this._tx
-          ? await this._tx.query(compiledQuery.sql, params)
-          : await client.query(compiledQuery.sql, params);
-        if (decode) {
-          const decoder = createQueryDecoder(schemaSource, compiledQuery);
-          if (decoder) rows = decoder(rows);
-        }
-        return { rows };
+        const rows =
+          this._txState.state === 'in_tx'
+            ? await this._txState.tx.query(compiledQuery.sql, params)
+            : await client.query(compiledQuery.sql, params);
+        return { rows: applyOptionalDecode(rows, compiledQuery, decodeSchema) };
       }
 
-      const res = this._tx
-        ? await this._tx.executeLocal(compiledQuery.sql, params)
-        : await client.executeLocal(compiledQuery.sql, params);
+      if (queryNode && queryNode.returning) {
+        throw new Error(
+          'WarpSync executeLocal() does not support RETURNING clauses; run a follow-up SELECT inside the transaction',
+        );
+      }
+
+      if (this._txState.state === 'idle' && typeof client.executeLocal !== 'function') {
+        throw new Error('WarpSyncClient does not expose executeLocal() for local writes');
+      }
+
+      const res =
+        this._txState.state === 'in_tx'
+          ? await this._txState.tx.executeLocal(compiledQuery.sql, params)
+          : await client.executeLocal(compiledQuery.sql, params);
       return {
         numAffectedRows: BigInt(res && typeof res.rowsAffected === 'number' ? res.rowsAffected : 0),
         rows: [],
@@ -484,26 +514,42 @@ function createWarpSyncDialect(client, options) {
       return new WarpSyncConnection();
     }
     async beginTransaction(connection) {
+      if (connection._txState.state !== 'idle') {
+        throw new Error('Transaction already active on this WarpSyncConnection');
+      }
       if (typeof client.beginWriteTx !== 'function') {
         throw new Error('WarpSyncClient does not expose beginWriteTx()');
       }
-      connection._tx = await client.beginWriteTx();
+      const tx = await client.beginWriteTx();
+      connection._txState = { state: 'in_tx', tx };
     }
     async commitTransaction(connection) {
-      if (connection._tx) {
-        const tx = connection._tx;
-        connection._tx = null;
-        await tx.commit();
+      if (connection._txState.state !== 'in_tx') {
+        throw new Error('Cannot commit: no active transaction on this WarpSyncConnection');
       }
+      const tx = connection._txState.tx;
+      connection._txState = { state: 'idle' };
+      await tx.commit();
     }
     async rollbackTransaction(connection) {
-      if (connection._tx) {
-        const tx = connection._tx;
-        connection._tx = null;
-        await tx.rollback();
+      if (connection._txState.state !== 'in_tx') {
+        throw new Error('Cannot rollback: no active transaction on this WarpSyncConnection');
+      }
+      const tx = connection._txState.tx;
+      connection._txState = { state: 'idle' };
+      await tx.rollback();
+    }
+    async releaseConnection(connection) {
+      if (connection && connection._txState.state === 'in_tx') {
+        const tx = connection._txState.tx;
+        connection._txState = { state: 'idle' };
+        try {
+          await tx.rollback();
+        } catch {
+          // best-effort cleanup of abandoned transaction
+        }
       }
     }
-    async releaseConnection() {}
     async destroy() {}
   }
 

@@ -150,6 +150,31 @@ test('extractWatchedTables handles FROM, JOIN aliases, WITH CTEs, subqueries, an
   };
 
   assert.deepEqual(extractWatchedTables({ sql: 'WITH ...', parameters: [], query: cteAst }), ['tasks']);
+
+  // Non-recursive CTE with the SAME name as a real table must still watch the underlying table!
+  const shadowingCteAst = {
+    kind: 'SelectQueryNode',
+    with: {
+      kind: 'WithNode',
+      recursive: false,
+      expressions: [
+        {
+          kind: 'CommonTableExpressionNode',
+          name: { kind: 'CommonTableExpressionNameNode', table: tableNode('tasks') },
+          expression: {
+            kind: 'SelectQueryNode',
+            from: { kind: 'FromNode', froms: [tableNode('tasks')] },
+            selections: [{ kind: 'SelectionNode', selection: colRef('id') }],
+          },
+        },
+      ],
+    },
+    from: { kind: 'FromNode', froms: [tableNode('tasks')] },
+    selections: [{ kind: 'SelectionNode', selection: colRef('id') }],
+  };
+  assert.deepEqual(extractWatchedTables({ sql: 'WITH tasks AS ...', parameters: [], query: shadowingCteAst }), [
+    'tasks',
+  ]);
 });
 
 test('createQueryDecoder decodes Boolean and Json columns (including aliases, SELECT *, CTEs, nulls) and returns null for plain queries', () => {
@@ -210,6 +235,56 @@ test('createQueryDecoder decodes Boolean and Json columns (including aliases, SE
   // Original input objects are not mutated
   assert.equal(input[0].isDone, 1);
   assert.equal(typeof input[0].meta, 'string');
+
+  // Derived table subquery in FROM decodes Boolean/Json columns cleanly
+  const derivedAst = {
+    kind: 'SelectQueryNode',
+    from: {
+      kind: 'FromNode',
+      froms: [
+        {
+          kind: 'AliasNode',
+          alias: { kind: 'IdentifierNode', name: 'sub' },
+          node: {
+            kind: 'SelectQueryNode',
+            from: { kind: 'FromNode', froms: [tableNode('tasks')] },
+            selections: [
+              { kind: 'SelectionNode', selection: colRef('id') },
+              { kind: 'SelectionNode', selection: colRef('done') },
+            ],
+          },
+        },
+      ],
+    },
+    selections: [
+      { kind: 'SelectionNode', selection: colRef('id', 'sub') },
+      { kind: 'SelectionNode', selection: colRef('done', 'sub') },
+    ],
+  };
+  const derivedDecode = createQueryDecoder(sync, { sql: '', parameters: [], query: derivedAst });
+  assert.deepEqual(derivedDecode([{ id: '1', done: 1 }]), [{ id: '1', done: true }]);
+
+  // Shadowing CTE that drops `done` hides base table's `done` from decoder (returns null)
+  const shadowCteAst = {
+    kind: 'SelectQueryNode',
+    with: {
+      kind: 'WithNode',
+      expressions: [
+        {
+          kind: 'CommonTableExpressionNode',
+          name: { kind: 'CommonTableExpressionNameNode', table: tableNode('tasks') },
+          expression: {
+            kind: 'SelectQueryNode',
+            from: { kind: 'FromNode', froms: [tableNode('tasks')] },
+            selections: [{ kind: 'SelectionNode', selection: colRef('id') }],
+          },
+        },
+      ],
+    },
+    from: { kind: 'FromNode', froms: [tableNode('tasks')] },
+    selections: [{ kind: 'SelectionNode', selection: { kind: 'SelectAllNode' } }],
+  };
+  assert.equal(createQueryDecoder(sync, { sql: '', parameters: [], query: shadowCteAst }), null);
 });
 
 test('createQueryClient forwards querySync, query, queryAsync, and subscribe with auto watchedTables & decoding', async () => {
@@ -283,6 +358,20 @@ test('createQueryClient forwards querySync, query, queryAsync, and subscribe wit
   const stop2 = await subscribe(fakeClient, qb, () => {}, { watchedTables: ['custom_tbl'] });
   assert.deepEqual(calls.at(-1).watchedTables, ['custom_tbl']);
   await stop2();
+
+  // Fail-fast when decode: true is passed without sync or schema
+  assert.throws(() => createQueryClient(fakeClient, { decode: true }), /requires passing `sync`/);
+  assert.throws(() => querySync(fakeClient, qb, { decode: true }), /requires passing `sync`/);
+
+  // queryAsync falls back to client.query when client does not implement queryAsync
+  const minimalClient = {
+    querySync: fakeClient.querySync,
+    query: fakeClient.query,
+    subscribeQuery: fakeClient.subscribeQuery,
+  };
+  assert.deepEqual(await queryAsync(minimalClient, qb, { sync, decode: true }), [
+    { id: 't1', done: false, meta: null },
+  ]);
 });
 
 test('Real Kysely integration: createWarpSyncDialect, extractWatchedTables, CTE/JOIN decoding, and querySync', async (t) => {
@@ -362,4 +451,46 @@ test('Real Kysely integration: createWarpSyncDialect, extractWatchedTables, CTE/
   await qc.subscribe(cteQuery, (rows) => subRows.push(rows));
   assert.deepEqual(recorded.at(-1).watchedTables, ['tasks']);
   assert.deepEqual(subRows, [[{ id: 't1', done: false, meta: null }]]);
+
+  // 4. Explicit transaction state machine + RETURNING guard on local writes
+  let rolledBack = 0;
+  let committed = 0;
+  const txClient = {
+    ...fakeClient,
+    async beginWriteTx() {
+      return {
+        query: fakeClient.query,
+        executeLocal: fakeClient.executeLocal,
+        async commit() {
+          committed += 1;
+        },
+        async rollback() {
+          rolledBack += 1;
+        },
+      };
+    },
+  };
+  const dialect = createWarpSyncDialect(txClient, {
+    kysely: { SqliteAdapter, SqliteIntrospector, SqliteQueryCompiler },
+    sync,
+    decode: true,
+  });
+  const driver = dialect.createDriver();
+  const conn = await driver.acquireConnection();
+  await assert.rejects(() => driver.commitTransaction(conn), /no active transaction/);
+  await driver.beginTransaction(conn);
+  await assert.rejects(() => driver.beginTransaction(conn), /already active/);
+  await driver.releaseConnection(conn);
+  assert.equal(rolledBack, 1);
+  assert.equal(committed, 0);
+
+  await assert.rejects(
+    () =>
+      conn.executeQuery({
+        sql: 'insert into "local_drafts" ("id") values (?) returning "id"',
+        parameters: ['d1'],
+        query: { kind: 'InsertQueryNode', returning: { kind: 'ReturningNode', selections: [] } },
+      }),
+    /does not support RETURNING/,
+  );
 });

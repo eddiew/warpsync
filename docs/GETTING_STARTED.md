@@ -231,7 +231,7 @@ const stop = await qc.subscribe(q, (rows) => renderBoard(rows)); // watchedTable
 In React, `querySync` gives zero-flicker initial state on first render and `subscribe` keeps it live:
 
 ```tsx
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CompilableKyselyQuery, KyselyOutput } from '@warpsync/schema/kysely';
 
 export function useQuery<Q extends CompilableKyselyQuery<any>>(
@@ -240,9 +240,13 @@ export function useQuery<Q extends CompilableKyselyQuery<any>>(
   const compiled = qb.compile();
   const key = `${compiled.sql}\0${JSON.stringify(compiled.parameters)}`;
   const [rows, setRows] = useState(() => qc.querySync(compiled));
+  const lastKey = useRef(key);
 
   useEffect(() => {
-    setRows(qc.querySync(compiled));
+    if (lastKey.current !== key) {
+      lastKey.current = key;
+      setRows(qc.querySync(compiled));
+    }
     let active = true;
     const stopPromise = qc.subscribe(compiled, (next) => {
       if (active) setRows(next);
