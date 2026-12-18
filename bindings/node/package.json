@@ -1,6 +1,6 @@
 {
   "name": "@warpsync/node",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Node.js and Electron N-API native bindings for WarpSync",
   "license": "MIT",
   "repository": "https://github.com/eddiew/warpsync",

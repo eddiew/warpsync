@@ -18,7 +18,7 @@ Link `WarpSyncFFI.xcframework` (**Do Not Embed**), `warpsync_uniffi.swift`, `lib
 ```ruby
 Pod::Spec.new do |s|
   s.name                = 'WarpSyncBridge'
-  s.version             = '0.3.2'
+  s.version             = '0.3.3'
   s.platforms           = { :ios => '16.0' }
   s.static_framework    = true
   s.libraries           = 'c++'
