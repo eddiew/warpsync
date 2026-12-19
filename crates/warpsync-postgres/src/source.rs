@@ -1,9 +1,12 @@
 use crate::error::{i64_to_u64, u64_to_i64, PgSyncError};
+use crate::schema::{ADVISORY_LOCK_PRUNE, CONTROL_CHANNEL};
 use crate::snapshot::{
     read_snapshot_client_with_cache, read_snapshot_raw_client_with_cache, ParamCastCache,
     SnapshotSchema,
 };
+use crate::triggers::WAKEUP_CHANNEL;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use warpsync_protocol::{
     AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RawSliceSnapshot, RequestId, RowOp, SliceId,
@@ -14,9 +17,53 @@ const READ_CHANGES_SQL: &str = "\
 SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
 FROM warpsync_read_changes($1, $2, $3)";
 
+const READ_CHANGES_READONLY_SQL: &str = "\
+SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
+FROM warpsync_read_changes_readonly($1, $2, $3)";
+
 const TAIL_COMMITTED_SQL: &str = "\
 SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
 FROM warpsync_tail_committed($1, $2)";
+
+const TAIL_COMMITTED_LEADER_SQL: &str = "\
+SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
+FROM warpsync_tail_committed_leader($1, $2)";
+
+const TAIL_COMMITTED_READONLY_SQL: &str = "\
+SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
+FROM warpsync_tail_committed_readonly($1, $2)";
+
+/// Controls how [`PostgresChangeSource`] tails `sync_outbox` and runs snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TailMode {
+    /// Single-node default: publishes and tails in one fused query with zero HA notify overhead.
+    Standalone = 0,
+    /// HA publisher leader: publishes and tails in one fused query, then emits a single
+    /// `pg_notify('warpsync_published', '')` per published batch to wake follower nodes.
+    Leader = 1,
+    /// HA follower: pure read-only outbox tailing and snapshots with zero `FOR UPDATE` locks.
+    Follower = 2,
+}
+
+impl TailMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TailMode::Leader,
+            2 => TailMode::Follower,
+            _ => TailMode::Standalone,
+        }
+    }
+}
+
+/// Durable cluster-wide revocation event recorded in `sync_revocations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevocationEvent {
+    pub seq: u64,
+    pub slice: SliceId,
+    pub client_id: Option<String>,
+    pub origin_node: Option<String>,
+}
 
 /// Production Postgres `AsyncChangeSource` backed by `sync_outbox` and `pg_snapshot_xmin`.
 ///
@@ -28,6 +75,7 @@ pub struct PostgresChangeSource {
     pool: deadpool_postgres::Pool,
     schema: Arc<SnapshotSchema>,
     param_cast_cache: Arc<ParamCastCache>,
+    tail_mode: Arc<AtomicU8>,
 }
 
 impl PostgresChangeSource {
@@ -38,6 +86,7 @@ impl PostgresChangeSource {
             pool,
             schema: Arc::new(schema),
             param_cast_cache: Arc::new(RwLock::new(HashMap::new())),
+            tail_mode: Arc::new(AtomicU8::new(TailMode::Standalone as u8)),
         }
     }
 
@@ -47,7 +96,18 @@ impl PostgresChangeSource {
             pool,
             schema,
             param_cast_cache: Arc::new(RwLock::new(HashMap::new())),
+            tail_mode: Arc::new(AtomicU8::new(TailMode::Standalone as u8)),
         }
+    }
+
+    /// Returns the active [`TailMode`] (`Standalone`, `Leader`, or `Follower`).
+    pub fn tail_mode(&self) -> TailMode {
+        TailMode::from_u8(self.tail_mode.load(Ordering::Acquire))
+    }
+
+    /// Atomically updates the [`TailMode`] used for subsequent outbox tailing and snapshots.
+    pub fn set_tail_mode(&self, mode: TailMode) {
+        self.tail_mode.store(mode as u8, Ordering::Release);
     }
 
     /// Returns the underlying connection pool.
@@ -84,6 +144,163 @@ impl PostgresChangeSource {
             .await
             .map_err(PgSyncError::from)?;
         Ok(i64_to_u64(row.get(0), "retention_floor")?)
+    }
+
+    /// Returns `GREATEST(last_published_seq, retention_floor)` from `sync_outbox_meta` without
+    /// publishing unpublished rows. Used to initialize a newly booted node's watermark so it
+    /// skips replaying hours of historical outbox entries.
+    pub async fn latest_published_seq(&self) -> Result<u64, SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let row = client
+            .query_one(
+                "SELECT GREATEST(\
+                     COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
+                     COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0)\
+                 )",
+                &[],
+            )
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(i64_to_u64(row.get(0), "latest_published_seq")?)
+    }
+
+    /// Records a cluster-wide revocation in `sync_revocations` and signals `NOTIFY warpsync_control`
+    /// in a single round-trip, returning the monotonic revocation `seq`.
+    pub async fn record_revocation(
+        &self,
+        slice: &SliceId,
+        client_id: Option<&str>,
+        origin_node: Option<&str>,
+    ) -> Result<u64, SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let row = client
+            .query_one(
+                "WITH ins AS (\
+                     INSERT INTO sync_revocations (slice, client_id, origin_node) \
+                     VALUES ($1, $2, $3) \
+                     RETURNING seq\
+                 ) \
+                 SELECT ins.seq, pg_notify($4, ins.seq::text) FROM ins",
+                &[&slice.0, &client_id, &origin_node, &CONTROL_CHANNEL],
+            )
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(i64_to_u64(row.get(0), "revocation_seq")?)
+    }
+
+    /// Returns the highest recorded `seq` in `sync_revocations` (or `0` when empty).
+    pub async fn latest_revocation_seq(&self) -> Result<u64, SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let row = client
+            .query_one("SELECT COALESCE(MAX(seq), 0) FROM sync_revocations", &[])
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(i64_to_u64(row.get(0), "latest_revocation_seq")?)
+    }
+
+    /// Reads cluster-wide revocations with `seq > after_seq`, ordered ascending.
+    pub async fn read_revocations_after(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<RevocationEvent>, SourceError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let after_i64 = u64_to_i64(after_seq, "after_revocation_seq")?;
+        let limit_i64 = u64_to_i64(limit as u64, "revocation_limit")?;
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let rows = client
+            .query(
+                "SELECT seq, slice, client_id, origin_node \
+                 FROM sync_revocations \
+                 WHERE seq > $1 \
+                 ORDER BY seq ASC \
+                 LIMIT $2",
+                &[&after_i64, &limit_i64],
+            )
+            .await
+            .map_err(PgSyncError::from)?;
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            events.push(RevocationEvent {
+                seq: i64_to_u64(row.get(0), "revocation_seq")?,
+                slice: SliceId::new(row.get::<_, String>(1)),
+                client_id: row.get::<_, Option<String>>(2),
+                origin_node: row.get::<_, Option<String>>(3),
+            });
+        }
+        Ok(events)
+    }
+
+    /// Prunes historical rows from `sync_revocations` older than `max_age_secs` seconds.
+    pub async fn prune_revocations_older_than(&self, max_age_secs: i64) -> Result<u64, SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let secs = max_age_secs as f64;
+        let deleted = client
+            .execute(
+                "DELETE FROM sync_revocations \
+                 WHERE created_at < now() - make_interval(secs => $1::double precision)",
+                &[&secs],
+            )
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(deleted)
+    }
+
+    /// Emits `pg_notify('warpsync_wakeup', '')` to nudge the active publisher leader (e.g. when
+    /// `POST /internal/wakeup` lands on an HA follower node).
+    pub async fn notify_wakeup_channel(&self) -> Result<(), SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        client
+            .execute("SELECT pg_notify($1, '')", &[&WAKEUP_CHANNEL])
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(())
+    }
+
+    /// Attempts to run one retention-pruning pass while holding `ADVISORY_LOCK_PRUNE`.
+    ///
+    /// Returns `Ok(None)` immediately without blocking if another HA node is already pruning.
+    pub async fn try_prune_cycle_locked(
+        &self,
+        outbox_retention_secs: Option<i64>,
+        settled_request_retention_secs: Option<i64>,
+    ) -> Result<Option<(Option<u64>, u64, u64)>, SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let acquired: bool = client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&ADVISORY_LOCK_PRUNE])
+            .await
+            .map_err(PgSyncError::from)?
+            .get(0);
+        if !acquired {
+            return Ok(None);
+        }
+
+        let res = async {
+            let floor = match outbox_retention_secs {
+                Some(secs) => self.prune_older_than(secs).await?,
+                None => None,
+            };
+            let settled = match settled_request_retention_secs {
+                Some(secs) => self.prune_settled_requests_older_than(secs).await?,
+                None => 0,
+            };
+            let rev_secs = outbox_retention_secs
+                .or(settled_request_retention_secs)
+                .map(|s| s.max(3600));
+            let revocations = match rev_secs {
+                Some(secs) => self.prune_revocations_older_than(secs).await?,
+                None => 0,
+            };
+            Ok((floor, settled, revocations))
+        }
+        .await;
+
+        let _ = client
+            .execute("SELECT pg_advisory_unlock($1)", &[&ADVISORY_LOCK_PRUNE])
+            .await;
+        res.map(Some)
     }
 
     /// Atomically prunes `sync_outbox` entries up to `effective_floor = min(target_cursor, last_published_seq)`
@@ -203,8 +420,9 @@ impl PostgresChangeSource {
         Ok(())
     }
 
-    async fn read_changes_impl(
+    async fn read_changes_with_sql(
         &self,
+        sql: &'static str,
         slice: &SliceId,
         after_cursor: Cursor,
         limit: usize,
@@ -214,7 +432,7 @@ impl PostgresChangeSource {
 
         let client = self.pool.get().await.map_err(PgSyncError::from)?;
         let stmt = client
-            .prepare_cached(READ_CHANGES_SQL)
+            .prepare_cached(sql)
             .await
             .map_err(PgSyncError::from)?;
         let rows = client
@@ -242,13 +460,39 @@ impl PostgresChangeSource {
         decode_cte_outbox_rows(rows)
     }
 
+    async fn read_changes_impl(
+        &self,
+        slice: &SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> Result<Vec<CommittedTx>, SourceError> {
+        let sql = match self.tail_mode() {
+            TailMode::Follower => READ_CHANGES_READONLY_SQL,
+            TailMode::Standalone | TailMode::Leader => READ_CHANGES_SQL,
+        };
+        self.read_changes_with_sql(sql, slice, after_cursor, limit)
+            .await
+    }
+
+    async fn read_changes_published_impl(
+        &self,
+        slice: &SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> Result<Vec<CommittedTx>, SourceError> {
+        self.read_changes_with_sql(READ_CHANGES_READONLY_SQL, slice, after_cursor, limit)
+            .await
+    }
+
     async fn read_snapshot_impl(&self, slice: &SliceId) -> Result<SliceSnapshot, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let publish_outbox = self.tail_mode() != TailMode::Follower;
         read_snapshot_client_with_cache(
             &mut client,
             &self.schema,
             slice,
             Some(&self.param_cast_cache),
+            publish_outbox,
         )
         .await
         .map_err(SourceError::from)
@@ -259,11 +503,13 @@ impl PostgresChangeSource {
         slice: &SliceId,
     ) -> Result<RawSliceSnapshot, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let publish_outbox = self.tail_mode() != TailMode::Follower;
         read_snapshot_raw_client_with_cache(
             &mut client,
             &self.schema,
             slice,
             Some(&self.param_cast_cache),
+            publish_outbox,
         )
         .await
         .map_err(SourceError::from)
@@ -276,10 +522,15 @@ impl PostgresChangeSource {
     ) -> Result<(Cursor, Vec<CommittedTx>), SourceError> {
         let after_i64 = u64_to_i64(after_watermark, "after_watermark")?;
         let limit_i64 = u64_to_i64(limit as u64, "limit")?;
+        let sql = match self.tail_mode() {
+            TailMode::Standalone => TAIL_COMMITTED_SQL,
+            TailMode::Leader => TAIL_COMMITTED_LEADER_SQL,
+            TailMode::Follower => TAIL_COMMITTED_READONLY_SQL,
+        };
 
         let client = self.pool.get().await.map_err(PgSyncError::from)?;
         let stmt = client
-            .prepare_cached(TAIL_COMMITTED_SQL)
+            .prepare_cached(sql)
             .await
             .map_err(PgSyncError::from)?;
         let rows = client
@@ -323,6 +574,15 @@ impl AsyncChangeSource for PostgresChangeSource {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
         Box::pin(self.read_changes_impl(slice, after_cursor, limit))
+    }
+
+    fn read_changes_published<'a>(
+        &'a self,
+        slice: &'a SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
+        Box::pin(self.read_changes_published_impl(slice, after_cursor, limit))
     }
 
     fn read_snapshot<'a>(

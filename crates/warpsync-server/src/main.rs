@@ -49,6 +49,9 @@ fn print_usage() {
            WARPSYNC_JWT_PUBLIC_KEY_PEM   RS256 RSA public key PEM\n  \
            WARPSYNC_INTERNAL_SECRET      Bearer secret for /internal/* endpoints\n  \
            WARPSYNC_AUTO_MIGRATE         Run outbox schema migrations on startup (true/false)\n  \
+           WARPSYNC_HA_MODE              Enable multi-node HA leader election & revocations (true/false)\n  \
+           WARPSYNC_SHUTDOWN_DRAIN_MS    Graceful staggered client drain window in ms (default 0)\n  \
+           WARPSYNC_LEADER_RETRY_MS      HA follower leader-election retry interval in ms (default 1000)\n  \
            WARPSYNC_CHANNELS_ENABLED     Enable multiplexed binary channels (true/false)\n  \
            WARPSYNC_YJS_ENABLED          Enable modular yrs Yjs rooms (true/false)\n  \
            WARPSYNC_YJS_SEED_URL         Webhook URL for cold-miss Yjs document seeding\n  \

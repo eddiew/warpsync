@@ -241,6 +241,22 @@ pub struct AppConfig {
     pub listen_notify: bool,
     #[serde(default = "default_notify_on_write")]
     pub notify_on_write: bool,
+    /// Enables multi-node HA coordination (single-leader outbox publishing via Postgres advisory
+    /// lock, lock-free read-only follower tailing and snapshots, cluster-wide `sync_revocations`,
+    /// and advisory-locked startup DDL / pruning).
+    ///
+    /// Defaults to `false` so single-node deployments incur zero HA coordination overhead.
+    #[serde(default)]
+    pub ha_mode: bool,
+    /// Graceful shutdown drain window in milliseconds. On SIGTERM/SIGINT, `/readyz` returns `503`
+    /// immediately and connected clients are disconnected in staggered waves over this window.
+    /// Defaults to `0` (immediate disconnect).
+    #[serde(default)]
+    pub shutdown_drain_ms: u64,
+    /// Interval in milliseconds at which an HA follower retries acquiring the Postgres publisher
+    /// leader advisory lock (`ha_mode = true` only, default `1000`).
+    #[serde(default = "default_leader_retry_ms")]
+    pub leader_retry_ms: u64,
     #[serde(default = "default_ring_capacity")]
     pub ring_capacity: usize,
     #[serde(default = "default_snapshot_chunk_size")]
@@ -291,6 +307,10 @@ fn default_notify_on_write() -> bool {
     true
 }
 
+fn default_leader_retry_ms() -> u64 {
+    1000
+}
+
 fn default_ring_capacity() -> usize {
     1024
 }
@@ -336,6 +356,9 @@ impl Default for AppConfig {
             verify_triggers: false,
             listen_notify: default_listen_notify(),
             notify_on_write: default_notify_on_write(),
+            ha_mode: false,
+            shutdown_drain_ms: 0,
+            leader_retry_ms: default_leader_retry_ms(),
             ring_capacity: default_ring_capacity(),
             snapshot_chunk_size: default_snapshot_chunk_size(),
             client_queue_capacity: default_client_queue_capacity(),
@@ -455,6 +478,23 @@ impl AppConfig {
         }
         if let Some(val) = get_env("WARPSYNC_NOTIFY_ON_WRITE") {
             self.notify_on_write = parse_env_bool("WARPSYNC_NOTIFY_ON_WRITE", &val)?;
+        }
+        if let Some(val) = get_env("WARPSYNC_HA_MODE") {
+            self.ha_mode = parse_env_bool("WARPSYNC_HA_MODE", &val)?;
+        }
+        if let Some(val) = get_env("WARPSYNC_SHUTDOWN_DRAIN_MS") {
+            self.shutdown_drain_ms = val.trim().parse::<u64>().map_err(|_| ConfigError::InvalidEnv {
+                name: "WARPSYNC_SHUTDOWN_DRAIN_MS",
+                value: val.clone(),
+                reason: "expected non-negative integer",
+            })?;
+        }
+        if let Some(val) = get_env("WARPSYNC_LEADER_RETRY_MS") {
+            self.leader_retry_ms = val.trim().parse::<u64>().map_err(|_| ConfigError::InvalidEnv {
+                name: "WARPSYNC_LEADER_RETRY_MS",
+                value: val.clone(),
+                reason: "expected non-negative integer",
+            })?;
         }
         if let Some(val) = get_env("WARPSYNC_AUTH_CACHE_TTL_SECS") {
             self.auth_cache_ttl_secs = val.trim().parse::<u64>().map_err(|_| ConfigError::InvalidEnv {
@@ -863,5 +903,30 @@ mod tests {
             cfg.yjs.as_ref().unwrap().config.mirror_webhook_url.as_deref(),
             Some("http://app:3001/mirror")
         );
+    }
+
+    #[test]
+    fn ha_mode_defaults_disabled_and_supports_env_overrides() {
+        let mut cfg = AppConfig::from_json_str(
+            r#"{
+                "database_url": "postgres://postgres@127.0.0.1:5432/postgres",
+                "jwt_secret": "dev-secret"
+            }"#,
+        )
+        .unwrap();
+        assert!(!cfg.ha_mode);
+        assert_eq!(cfg.shutdown_drain_ms, 0);
+        assert_eq!(cfg.leader_retry_ms, 1000);
+
+        let env_map: HashMap<&str, &str> = HashMap::from([
+            ("WARPSYNC_HA_MODE", "true"),
+            ("WARPSYNC_SHUTDOWN_DRAIN_MS", "15000"),
+            ("WARPSYNC_LEADER_RETRY_MS", "250"),
+        ]);
+        cfg.apply_env_overrides_with(|k| env_map.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        assert!(cfg.ha_mode);
+        assert_eq!(cfg.shutdown_drain_ms, 15_000);
+        assert_eq!(cfg.leader_retry_ms, 250);
     }
 }

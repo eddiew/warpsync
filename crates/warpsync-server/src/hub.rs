@@ -333,6 +333,8 @@ pub struct AsyncSyncHub {
     config: HubConfig,
     wakeup: Arc<Notify>,
     pump_lock: Mutex<()>,
+    pump_start_epoch: AtomicU64,
+    pump_done_epoch: AtomicU64,
     state: RwLock<HubState>,
     counters: HubCounters,
 }
@@ -351,9 +353,18 @@ impl AsyncSyncHub {
             },
             wakeup: Arc::new(Notify::new()),
             pump_lock: Mutex::new(()),
+            pump_start_epoch: AtomicU64::new(0),
+            pump_done_epoch: AtomicU64::new(0),
             state: RwLock::new(HubState::new()),
             counters: HubCounters::default(),
         }
+    }
+
+    /// Seeds the hub's starting watermark (e.g. from `sync_outbox_meta.last_published_seq`) so a
+    /// freshly booted node skips replaying historical outbox rows into RAM.
+    pub fn set_initial_watermark(&self, watermark: Cursor) {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        state.watermark = state.watermark.max(watermark);
     }
 
     /// Returns the underlying `AsyncChangeSource`.
@@ -548,6 +559,61 @@ impl AsyncSyncHub {
         let mut state = self.state.write().expect("hub state lock poisoned");
         state.clients.clear();
         state.slice_subscribers.clear();
+    }
+
+    /// Gracefully drains connected clients over `duration` in staggered waves so rolling deploys
+    /// do not trigger a thundering-herd reconnect storm against surviving HA nodes.
+    ///
+    /// When `duration` is zero (default in single-node mode), disconnects everyone immediately.
+    pub async fn drain_clients(&self, duration: Duration) {
+        if duration.is_zero() {
+            self.disconnect_all();
+            return;
+        }
+
+        let targets: Vec<(String, u64)> = {
+            let state = self.state.read().expect("hub state lock poisoned");
+            state
+                .clients
+                .iter()
+                .map(|(cid, h)| (cid.clone(), h.connection_id))
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        // Split into up to 20 evenly spaced waves across `duration` (at least 10 ms per wave).
+        let max_waves = ((duration.as_millis() / 10).max(1) as usize).min(20);
+        let waves = max_waves.min(targets.len()).max(1);
+        let wave_interval = duration / (waves as u32);
+        let chunk_size = targets.len().div_ceil(waves);
+
+        for (idx, wave) in targets.chunks(chunk_size).enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(wave_interval).await;
+            }
+            {
+                let mut state = self.state.write().expect("hub state lock poisoned");
+                for (cid, conn_id) in wave {
+                    let matches = state
+                        .clients
+                        .get(cid)
+                        .map(|h| h.connection_id == *conn_id)
+                        .unwrap_or(false);
+                    if matches {
+                        state.remove_client(cid);
+                    }
+                }
+                if state.clients.is_empty() {
+                    return;
+                }
+            }
+        }
+
+        // Disconnect any stragglers that connected while draining.
+        self.disconnect_all();
     }
 
     /// Disconnects `client_id` only if its active `connection_id` matches.
@@ -998,91 +1064,137 @@ impl AsyncSyncHub {
             .snapshots_served_total
             .fetch_add(1, Ordering::Relaxed);
 
-        // Now serialize against `pump_once` to catch up any transactions committed after
-        // `snapshot_cursor` and atomically register `slice` in `subscribed`.
-        let _guard = self.pump_lock.lock().await;
-        let _ = self.drain_locked().await;
-
-        let post_snapshot_txs = {
-            let state = self.state.read().expect("hub state lock poisoned");
-            state.try_ring_catchup(slice, snapshot_cursor)
-        };
-
-        let post_txs = match post_snapshot_txs {
-            Some(txs) => txs,
-            None => self
-                .read_all_changes_up_to_watermark(slice, snapshot_cursor)
-                .await
-                .unwrap_or_default(),
-        };
-
-        let mut state = self.state.write().expect("hub state lock poisoned");
-        let eligible = state
-            .clients
-            .get(client_id)
-            .map(|h| h.connection_id == conn_id && h.granted.contains(slice))
-            .unwrap_or(false);
-        if !eligible {
-            return;
-        }
-        state.finish_subscribe(&self.counters, client_id, slice, post_txs);
+        // Catch up any transactions committed after `snapshot_cursor` without holding `pump_lock`
+        // across database I/O, then atomically attach `slice` to `subscribed` and emit `CaughtUp`.
+        let _ = self
+            .catchup_and_attach(client_id, conn_id, &tx_sender, slice, snapshot_cursor, false)
+            .await;
     }
 
     async fn subscribe_with_cursor(&self, client_id: &str, slice: &SliceId, cursor: Cursor) {
-        let _guard = self.pump_lock.lock().await;
-        let _ = self.drain_locked().await;
-
-        // 1. Try zero-DB-query catch-up straight from the in-memory ring buffer.
-        let ring_hit = {
+        let (tx_sender, conn_id) = {
             let state = self.state.read().expect("hub state lock poisoned");
-            state.try_ring_catchup(slice, cursor)
-        };
-
-        if let Some(txs) = ring_hit {
-            let mut state = self.state.write().expect("hub state lock poisoned");
-            let eligible = state
-                .clients
-                .get(client_id)
-                .map(|h| h.granted.contains(slice))
-                .unwrap_or(false);
-            if !eligible {
+            let Some(handle) = state.clients.get(client_id) else {
+                return;
+            };
+            if !handle.granted.contains(slice) {
                 return;
             }
-            state.finish_subscribe(&self.counters, client_id, slice, txs);
+            (handle.tx.clone(), handle.connection_id)
+        };
+
+        let needs_resync = self
+            .catchup_and_attach(client_id, conn_id, &tx_sender, slice, cursor, true)
+            .await;
+        if needs_resync {
+            self.subscribe_with_snapshot(client_id, slice, true).await;
+        }
+    }
+
+    /// Ensures at least one full `drain_locked()` started strictly after this call arrived,
+    /// coalescing bursts of concurrent reconnects so N simultaneous subscribers share O(1) drains
+    /// instead of executing N sequential database polls.
+    async fn ensure_fresh_drain_coalesced(&self) {
+        let observed_start = self.pump_start_epoch.load(Ordering::Acquire);
+        let _guard = self.pump_lock.lock().await;
+        if self.pump_done_epoch.load(Ordering::Acquire) > observed_start {
             return;
         }
+        let next_epoch = self.pump_start_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.drain_locked().await.is_ok() {
+            self.pump_done_epoch.store(next_epoch, Ordering::Release);
+        }
+    }
 
-        // 2. Fallback to durable AsyncChangeSource::read_changes.
-        match self.read_all_changes_up_to_watermark(slice, cursor).await {
-            Ok(txs) => {
+    /// Catches up `client_id` on `slice` from `start_cursor` to the live hub watermark without
+    /// ever holding `pump_lock` across database `read_changes` queries, then atomically registers
+    /// `slice` in `subscribed` and emits `ServerFrame::CaughtUp` under `state.write()`.
+    ///
+    /// Returns `true` if the cursor expired and the caller should fall back to
+    /// `subscribe_with_snapshot(..., true)`.
+    async fn catchup_and_attach(
+        &self,
+        client_id: &str,
+        conn_id: u64,
+        tx_sender: &ClientSender,
+        slice: &SliceId,
+        start_cursor: Cursor,
+        allow_resync_on_expiry: bool,
+    ) -> bool {
+        // Coalesce a fresh drain so `watermark`, `retention_floor`, and rings reflect Postgres
+        // state strictly after this subscribe arrived, then drop `pump_lock` before any
+        // per-slice `read_changes_published` database I/O.
+        self.ensure_fresh_drain_coalesced().await;
+
+        let mut cur = start_cursor;
+        let mut validated_against_source = !allow_resync_on_expiry;
+
+        loop {
+            let target_wm = {
                 let mut state = self.state.write().expect("hub state lock poisoned");
                 let eligible = state
                     .clients
                     .get(client_id)
-                    .map(|h| h.granted.contains(slice))
+                    .map(|h| h.connection_id == conn_id && h.granted.contains(slice))
                     .unwrap_or(false);
                 if !eligible {
-                    return;
+                    return false;
                 }
-                state.finish_subscribe(&self.counters, client_id, slice, txs);
-            }
-            Err(SourceError::CursorExpired { .. }) => {
-                // Release `pump_lock` and delegate to `subscribe_with_snapshot(..., true)` so
-                // large snapshots stream with backpressure AND post-snapshot deltas up to the
-                // current watermark are never skipped.
-                drop(_guard);
-                self.subscribe_with_snapshot(client_id, slice, true).await;
-            }
-            Err(err) => {
-                let mut state = self.state.write().expect("hub state lock poisoned");
-                state.try_send(
-                    &self.counters,
-                    client_id,
-                    ServerFrame::Error {
-                        code: "storage_error".into(),
-                        message: err.to_string(),
-                    },
-                );
+
+                // 1. Fast path: zero-DB-query catch-up directly from the in-memory ring buffer.
+                if let Some(ring_txs) = state.try_ring_catchup(slice, cur) {
+                    state.finish_subscribe(&self.counters, client_id, slice, ring_txs);
+                    return false;
+                }
+
+                let wm = state.watermark;
+                // Already caught up to `wm` and either we validated `cur` against retention floor
+                // (or just finished a snapshot at `start_cursor`).
+                if cur >= wm && validated_against_source {
+                    state.finish_subscribe(&self.counters, client_id, slice, Vec::new());
+                    return false;
+                }
+
+                wm
+            };
+
+            // 2. Lock-free durable read-only catch-up up to `target_wm` (zero `pump_lock` held).
+            match self
+                .read_all_changes_up_to_watermark(slice, cur, target_wm)
+                .await
+            {
+                Ok(txs) => {
+                    validated_against_source = true;
+                    for tx in txs {
+                        if !send_frame_with_backpressure(
+                            tx_sender,
+                            ServerFrame::Tx(tx),
+                            &self.counters,
+                        )
+                        .await
+                        {
+                            self.disconnect_client_connection(client_id, conn_id);
+                            return false;
+                        }
+                    }
+                    // Every transaction for `slice` in `(cur, target_wm]` has now been delivered.
+                    cur = cur.max(target_wm);
+                }
+                Err(SourceError::CursorExpired { .. }) if allow_resync_on_expiry => {
+                    return true;
+                }
+                Err(err) => {
+                    let mut state = self.state.write().expect("hub state lock poisoned");
+                    state.try_send(
+                        &self.counters,
+                        client_id,
+                        ServerFrame::Error {
+                            code: "storage_error".into(),
+                            message: err.to_string(),
+                        },
+                    );
+                    return false;
+                }
             }
         }
     }
@@ -1091,15 +1203,18 @@ impl AsyncSyncHub {
         &self,
         slice: &SliceId,
         after_cursor: Cursor,
+        watermark: Cursor,
     ) -> Result<Vec<CommittedTx>, SourceError> {
-        let watermark = self.state.read().expect("hub state lock poisoned").watermark;
         let batch_limit = self.config.tail_batch_limit;
         let mut cur = after_cursor;
         let mut out = Vec::new();
         let mut saw_newer_than_watermark = false;
 
         loop {
-            let batch = self.source.read_changes(slice, cur, batch_limit).await?;
+            let batch = self
+                .source
+                .read_changes_published(slice, cur, batch_limit)
+                .await?;
             let batch_len = batch.len();
             if let Some(last) = batch.last() {
                 cur = last.cursor;
@@ -1135,7 +1250,12 @@ impl AsyncSyncHub {
 
     async fn pump_once_batch(&self) -> Result<(usize, bool), SourceError> {
         let _guard = self.pump_lock.lock().await;
-        self.pump_once_locked().await
+        let next_epoch = self.pump_start_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let res = self.pump_once_locked().await;
+        if let Ok((_, false)) = res {
+            self.pump_done_epoch.store(next_epoch, Ordering::Release);
+        }
+        res
     }
 
     async fn drain_locked(&self) -> Result<usize, SourceError> {
@@ -2421,6 +2541,158 @@ mod tests {
         assert_eq!(
             hub.all_slices_granted("unknown", &all_ok),
             Some(vec![false, false])
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_read_changes_in_subscribe_does_not_block_live_pump_or_other_clients() {
+        use std::sync::atomic::AtomicBool;
+        use warpsync_protocol::{AsyncChangeSource, BoxFuture};
+
+        struct SlowReadChangesSource {
+            inner: SyncSourceAdapter<InMemoryOutbox>,
+            entered_read: Arc<Notify>,
+            release_read: Arc<Notify>,
+            blocked_once: AtomicBool,
+        }
+
+        impl AsyncChangeSource for SlowReadChangesSource {
+            fn read_changes<'a>(
+                &'a self,
+                slice: &'a SliceId,
+                after_cursor: Cursor,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
+                Box::pin(async move {
+                    if !self.blocked_once.swap(true, Ordering::SeqCst) {
+                        self.entered_read.notify_one();
+                        self.release_read.notified().await;
+                    }
+                    self.inner.read_changes(slice, after_cursor, limit).await
+                })
+            }
+
+            fn read_snapshot<'a>(
+                &'a self,
+                slice: &'a SliceId,
+            ) -> BoxFuture<'a, Result<SliceSnapshot, SourceError>> {
+                self.inner.read_snapshot(slice)
+            }
+
+            fn tail_committed<'a>(
+                &'a self,
+                after_watermark: Cursor,
+                limit: usize,
+            ) -> BoxFuture<'a, Result<(Cursor, Vec<CommittedTx>), SourceError>> {
+                self.inner.tail_committed(after_watermark, limit)
+            }
+        }
+
+        let adapter = SyncSourceAdapter::new(InMemoryOutbox::new());
+        let entered_read = Arc::new(Notify::new());
+        let release_read = Arc::new(Notify::new());
+        let source = Arc::new(SlowReadChangesSource {
+            inner: adapter.clone(),
+            entered_read: Arc::clone(&entered_read),
+            release_read: Arc::clone(&release_read),
+            blocked_once: AtomicBool::new(false),
+        });
+
+        let hub = Arc::new(AsyncSyncHub::new(
+            source,
+            HubConfig {
+                ring_capacity: 2,
+                ..HubConfig::default()
+            },
+        ));
+        let slice = SliceId::new("workspace:ws1");
+
+        // Commit 4 txs and pump so ring_capacity=2 evicts cursors 1..2 (forcing DB read_changes
+        // for a client reconnecting at cursor 1).
+        for i in 1..=4 {
+            adapter.write().commit_immediate(
+                slice.clone(),
+                None,
+                vec![RowOp::Upsert {
+                    table: "tasks".into(),
+                    id: format!("t{i}"),
+                    row: make_row(&format!("t{i}")),
+                }],
+            );
+        }
+        hub.pump_once().await.unwrap();
+
+        let mut live_conn = hub.connect_client("live", vec![slice.clone()], u64::MAX);
+        assert!(matches!(live_conn.rx.recv().await, Some(ServerFrame::Ready { .. })));
+        hub.subscribe("live", vec![SliceSubscription::new(slice.clone(), Some(4))])
+            .await;
+        assert_eq!(
+            live_conn.rx.recv().await,
+            Some(ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor: 4,
+            })
+        );
+
+        let mut slow_reconn = hub.connect_client("reconn", vec![slice.clone()], u64::MAX);
+        assert!(matches!(
+            slow_reconn.rx.recv().await,
+            Some(ServerFrame::Ready { .. })
+        ));
+
+        let hub_clone = Arc::clone(&hub);
+        let slice_clone = slice.clone();
+        let reconn_task = tokio::spawn(async move {
+            hub_clone
+                .subscribe("reconn", vec![SliceSubscription::new(slice_clone, Some(1))])
+                .await;
+        });
+
+        // Wait until `reconn` is blocked inside `read_changes_published`.
+        tokio::time::timeout(Duration::from_secs(1), entered_read.notified())
+            .await
+            .expect("expected reconn to enter read_changes");
+
+        // While `reconn` is still waiting on Postgres, commit tx 5 and pump live!
+        // If `pump_lock` were held across `read_changes`, this would deadlock/time out.
+        adapter.write().commit_immediate(
+            slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t5".into(),
+                row: make_row("t5"),
+            }],
+        );
+        let pumped = tokio::time::timeout(Duration::from_secs(1), hub.pump_once())
+            .await
+            .expect("pump_once must not be blocked by concurrent subscribe read_changes")
+            .unwrap();
+        assert_eq!(pumped, 1);
+        assert!(matches!(
+            live_conn.rx.recv().await,
+            Some(ServerFrame::Tx(tx)) if tx.cursor == 5
+        ));
+
+        // Release `reconn`'s DB read: it must receive 2, 3, 4, AND 5 in strict order without gaps,
+        // followed by `CaughtUp` at cursor 5.
+        release_read.notify_one();
+        reconn_task.await.unwrap();
+
+        for expected in 2..=5 {
+            match tokio::time::timeout(Duration::from_secs(1), slow_reconn.rx.recv()).await {
+                Ok(Some(ServerFrame::Tx(tx))) => assert_eq!(tx.cursor, expected),
+                other => panic!("expected Tx({expected}), got {other:?}"),
+            }
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), slow_reconn.rx.recv())
+                .await
+                .unwrap(),
+            Some(ServerFrame::CaughtUp {
+                slice: slice.clone(),
+                cursor: 5,
+            })
         );
     }
 }

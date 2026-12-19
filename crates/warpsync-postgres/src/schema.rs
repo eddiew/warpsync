@@ -1,5 +1,22 @@
 use crate::error::PgSyncError;
 
+/// Postgres `LISTEN`/`NOTIFY` channel signaled by the HA publisher leader once per published batch
+/// so read-only follower nodes wake up immediately after `published_seq` commits.
+pub const PUBLISHED_CHANNEL: &str = "warpsync_published";
+
+/// Postgres `LISTEN`/`NOTIFY` channel signaled on cluster-wide control-plane events (such as
+/// slice revocations recorded in `sync_revocations`).
+pub const CONTROL_CHANNEL: &str = "warpsync_control";
+
+/// Postgres session advisory lock key held by the single active HA publisher leader.
+pub const ADVISORY_LOCK_PUBLISHER: i64 = 0x5753_5055_424C_0001;
+
+/// Postgres advisory lock key serializing concurrent startup DDL / trigger installation in HA mode.
+pub const ADVISORY_LOCK_MIGRATE: i64 = 0x5753_4D49_4752_0002;
+
+/// Postgres advisory lock key ensuring at most one HA node runs retention pruning at a time.
+pub const ADVISORY_LOCK_PRUNE: i64 = 0x5753_5052_554E_0003;
+
 /// DDL statements for the WarpSync Postgres outbox and retention metadata tables.
 pub const MIGRATION_SQL: &str = r#"
 CREATE SEQUENCE IF NOT EXISTS sync_outbox_write_seq;
@@ -92,6 +109,20 @@ CREATE TABLE IF NOT EXISTS sync_trigger_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sync_revocations (
+    seq BIGSERIAL PRIMARY KEY,
+    slice TEXT NOT NULL,
+    client_id TEXT,
+    origin_node TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE sync_revocations
+    ADD COLUMN IF NOT EXISTS origin_node TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_sync_revocations_created_at
+    ON sync_revocations (created_at);
 
 CREATE OR REPLACE FUNCTION warpsync_publish_outbox()
 RETURNS BIGINT
@@ -378,6 +409,317 @@ BEGIN
     END IF;
 END;
 $warpsync_tc$;
+
+CREATE OR REPLACE FUNCTION warpsync_read_changes_readonly(
+    p_slice TEXT,
+    p_after BIGINT,
+    p_limit BIGINT
+)
+RETURNS TABLE (
+    retention_floor BIGINT,
+    last_published_seq BIGINT,
+    published_seq BIGINT,
+    xid BIGINT,
+    slice TEXT,
+    ops JSONB,
+    request_id TEXT
+)
+LANGUAGE plpgsql
+AS $warpsync_rc_ro$
+DECLARE
+    v_floor BIGINT;
+    v_last BIGINT;
+BEGIN
+    SELECT COALESCE(m.retention_floor, 0), COALESCE(m.last_published_seq, 0)
+    INTO v_floor, v_last
+    FROM sync_outbox_meta m
+    WHERE m.id = 1;
+
+    IF p_after < v_floor OR p_after >= v_last OR p_limit <= 0 THEN
+        RETURN QUERY
+        SELECT
+            v_floor,
+            v_last,
+            NULL::BIGINT,
+            NULL::BIGINT,
+            NULL::TEXT,
+            NULL::JSONB,
+            NULL::TEXT;
+        RETURN;
+    END IF;
+
+    RETURN QUERY
+    WITH matched AS (
+        SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+        FROM sync_outbox o
+        WHERE o.slice = p_slice
+          AND o.published_seq IS NOT NULL
+          AND o.published_seq > p_after
+          AND o.published_seq <= v_last
+        ORDER BY o.published_seq ASC
+        LIMIT p_limit
+    )
+    SELECT
+        v_floor,
+        v_last,
+        matched.published_seq,
+        matched.xid,
+        matched.slice,
+        matched.ops,
+        matched.request_id
+    FROM (SELECT 1) AS _sentinel
+    LEFT JOIN matched ON TRUE
+    ORDER BY matched.published_seq ASC NULLS LAST;
+END;
+$warpsync_rc_ro$;
+
+CREATE OR REPLACE FUNCTION warpsync_tail_committed_readonly(
+    p_after BIGINT,
+    p_limit BIGINT
+)
+RETURNS TABLE (
+    retention_floor BIGINT,
+    last_published_seq BIGINT,
+    published_seq BIGINT,
+    xid BIGINT,
+    slice TEXT,
+    ops JSONB,
+    request_id TEXT
+)
+LANGUAGE plpgsql
+AS $warpsync_tc_ro$
+DECLARE
+    v_floor BIGINT;
+    v_last BIGINT;
+BEGIN
+    SELECT COALESCE(m.retention_floor, 0), COALESCE(m.last_published_seq, 0)
+    INTO v_floor, v_last
+    FROM sync_outbox_meta m
+    WHERE m.id = 1;
+
+    IF p_after < v_floor OR p_after >= v_last OR p_limit <= 0 THEN
+        RETURN QUERY
+        SELECT
+            v_floor,
+            v_last,
+            NULL::BIGINT,
+            NULL::BIGINT,
+            NULL::TEXT,
+            NULL::JSONB,
+            NULL::TEXT;
+        RETURN;
+    END IF;
+
+    IF (v_last - p_after) <= p_limit THEN
+        RETURN QUERY
+        WITH matched AS (
+            SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            FROM sync_outbox o
+            WHERE o.published_seq IS NOT NULL
+              AND o.published_seq > p_after
+              AND o.published_seq <= v_last
+            ORDER BY o.published_seq ASC, o.slice ASC
+        )
+        SELECT
+            v_floor,
+            v_last,
+            matched.published_seq,
+            matched.xid,
+            matched.slice,
+            matched.ops,
+            matched.request_id
+        FROM (SELECT 1) AS _sentinel
+        LEFT JOIN matched ON TRUE
+        ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+    ELSE
+        RETURN QUERY
+        WITH page_seqs AS (
+            SELECT DISTINCT o.published_seq
+            FROM sync_outbox o
+            WHERE o.published_seq IS NOT NULL
+              AND o.published_seq > p_after
+              AND o.published_seq <= v_last
+            ORDER BY o.published_seq ASC
+            LIMIT p_limit
+        ),
+        matched AS (
+            SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            FROM sync_outbox o
+            INNER JOIN page_seqs p ON o.published_seq = p.published_seq
+        )
+        SELECT
+            v_floor,
+            v_last,
+            matched.published_seq,
+            matched.xid,
+            matched.slice,
+            matched.ops,
+            matched.request_id
+        FROM (SELECT 1) AS _sentinel
+        LEFT JOIN matched ON TRUE
+        ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+    END IF;
+END;
+$warpsync_tc_ro$;
+
+CREATE OR REPLACE FUNCTION warpsync_tail_committed_leader(
+    p_after BIGINT,
+    p_limit BIGINT
+)
+RETURNS TABLE (
+    retention_floor BIGINT,
+    last_published_seq BIGINT,
+    published_seq BIGINT,
+    xid BIGINT,
+    slice TEXT,
+    ops JSONB,
+    request_id TEXT
+)
+LANGUAGE plpgsql
+AS $warpsync_tc_lead$
+DECLARE
+    v_floor BIGINT;
+    v_last BIGINT;
+    v_prev_last BIGINT;
+    v_has_unpublished BOOLEAN;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1 FROM sync_outbox o WHERE o.published_seq IS NULL
+    ) INTO v_has_unpublished;
+
+    IF v_has_unpublished THEN
+        SELECT COALESCE(m.retention_floor, 0), COALESCE(m.last_published_seq, 0)
+        INTO v_floor, v_last
+        FROM sync_outbox_meta m
+        WHERE m.id = 1
+        FOR UPDATE;
+
+        v_prev_last := v_last;
+
+        IF p_limit > 0 AND p_after = v_last AND p_after >= v_floor THEN
+            RETURN QUERY
+            WITH batch AS (
+                SELECT
+                    o.xid,
+                    v_last + ROW_NUMBER() OVER (ORDER BY MAX(o.write_seq) ASC, o.xid ASC) AS pseq
+                FROM sync_outbox o
+                WHERE o.published_seq IS NULL
+                GROUP BY o.xid
+                ORDER BY MAX(o.write_seq) ASC, o.xid ASC
+                LIMIT p_limit
+            ),
+            upd AS (
+                UPDATE sync_outbox o
+                SET published_seq = b.pseq
+                FROM batch b
+                WHERE o.xid = b.xid
+                  AND o.published_seq IS NULL
+                RETURNING o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            ),
+            max_p AS (
+                SELECT COALESCE(MAX(u.published_seq), v_last) AS next_last FROM upd u
+            ),
+            meta_upd AS (
+                UPDATE sync_outbox_meta m
+                SET last_published_seq = mp.next_last
+                FROM max_p mp
+                WHERE m.id = 1 AND mp.next_last > v_last
+            )
+            SELECT
+                v_floor,
+                mp.next_last,
+                u.published_seq,
+                u.xid,
+                u.slice,
+                u.ops,
+                u.request_id
+            FROM max_p mp
+            LEFT JOIN upd u ON TRUE
+            ORDER BY u.published_seq ASC NULLS LAST, u.slice ASC NULLS LAST;
+
+            IF EXISTS (
+                SELECT 1 FROM sync_outbox_meta m WHERE m.id = 1 AND m.last_published_seq > v_prev_last
+            ) THEN
+                PERFORM pg_notify('warpsync_published', '');
+            END IF;
+            RETURN;
+        END IF;
+
+        v_last := warpsync_publish_outbox();
+        IF v_last > v_prev_last THEN
+            PERFORM pg_notify('warpsync_published', '');
+        END IF;
+    ELSE
+        SELECT COALESCE(m.retention_floor, 0), COALESCE(m.last_published_seq, 0)
+        INTO v_floor, v_last
+        FROM sync_outbox_meta m
+        WHERE m.id = 1;
+    END IF;
+
+    IF p_after < v_floor OR p_after >= v_last OR p_limit <= 0 THEN
+        RETURN QUERY
+        SELECT
+            v_floor,
+            v_last,
+            NULL::BIGINT,
+            NULL::BIGINT,
+            NULL::TEXT,
+            NULL::JSONB,
+            NULL::TEXT;
+        RETURN;
+    END IF;
+
+    IF (v_last - p_after) <= p_limit THEN
+        RETURN QUERY
+        WITH matched AS (
+            SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            FROM sync_outbox o
+            WHERE o.published_seq IS NOT NULL
+              AND o.published_seq > p_after
+              AND o.published_seq <= v_last
+            ORDER BY o.published_seq ASC, o.slice ASC
+        )
+        SELECT
+            v_floor,
+            v_last,
+            matched.published_seq,
+            matched.xid,
+            matched.slice,
+            matched.ops,
+            matched.request_id
+        FROM (SELECT 1) AS _sentinel
+        LEFT JOIN matched ON TRUE
+        ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+    ELSE
+        RETURN QUERY
+        WITH page_seqs AS (
+            SELECT DISTINCT o.published_seq
+            FROM sync_outbox o
+            WHERE o.published_seq IS NOT NULL
+              AND o.published_seq > p_after
+              AND o.published_seq <= v_last
+            ORDER BY o.published_seq ASC
+            LIMIT p_limit
+        ),
+        matched AS (
+            SELECT o.published_seq, o.xid, o.slice, o.ops, o.request_id
+            FROM sync_outbox o
+            INNER JOIN page_seqs p ON o.published_seq = p.published_seq
+        )
+        SELECT
+            v_floor,
+            v_last,
+            matched.published_seq,
+            matched.xid,
+            matched.slice,
+            matched.ops,
+            matched.request_id
+        FROM (SELECT 1) AS _sentinel
+        LEFT JOIN matched ON TRUE
+        ORDER BY matched.published_seq ASC NULLS LAST, matched.slice ASC NULLS LAST;
+    END IF;
+END;
+$warpsync_tc_lead$;
 "#;
 
 /// Applies the WarpSync outbox schema migration using an existing `tokio_postgres::Client`.
@@ -386,8 +728,28 @@ pub async fn migrate_client(client: &tokio_postgres::Client) -> Result<(), PgSyn
     Ok(())
 }
 
+/// Applies the WarpSync outbox schema migration while holding [`ADVISORY_LOCK_MIGRATE`] so
+/// concurrent HA startups never deadlock on DDL statements.
+pub async fn migrate_client_locked(client: &tokio_postgres::Client) -> Result<(), PgSyncError> {
+    client
+        .execute("SELECT pg_advisory_lock($1)", &[&ADVISORY_LOCK_MIGRATE])
+        .await?;
+    let res = migrate_client(client).await;
+    let _ = client
+        .execute("SELECT pg_advisory_unlock($1)", &[&ADVISORY_LOCK_MIGRATE])
+        .await;
+    res
+}
+
 /// Applies the WarpSync outbox schema migration using a `deadpool_postgres::Pool`.
 pub async fn migrate_pool(pool: &deadpool_postgres::Pool) -> Result<(), PgSyncError> {
     let client = pool.get().await?;
     migrate_client(&client).await
+}
+
+/// Applies the WarpSync outbox schema migration using a `deadpool_postgres::Pool` serialized
+/// behind [`ADVISORY_LOCK_MIGRATE`].
+pub async fn migrate_pool_locked(pool: &deadpool_postgres::Pool) -> Result<(), PgSyncError> {
+    let client = pool.get().await?;
+    migrate_client_locked(&client).await
 }

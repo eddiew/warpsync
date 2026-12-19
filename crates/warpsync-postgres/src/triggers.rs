@@ -801,6 +801,29 @@ pub async fn apply_capture_triggers_with_options(
     }
 }
 
+/// Idempotently installs or updates capture triggers while holding
+/// [`crate::schema::ADVISORY_LOCK_MIGRATE`] so concurrent HA boots never deadlock on trigger DDL.
+pub async fn apply_capture_triggers_with_options_locked(
+    client: &tokio_postgres::Client,
+    schema: &SnapshotSchema,
+    options: TriggerOptions,
+) -> Result<TriggerReport, PgSyncError> {
+    client
+        .execute(
+            "SELECT pg_advisory_lock($1)",
+            &[&crate::schema::ADVISORY_LOCK_MIGRATE],
+        )
+        .await?;
+    let res = apply_capture_triggers_with_options(client, schema, options).await;
+    let _ = client
+        .execute(
+            "SELECT pg_advisory_unlock($1)",
+            &[&crate::schema::ADVISORY_LOCK_MIGRATE],
+        )
+        .await;
+    res
+}
+
 /// Verifies that `sync_trigger_meta` matches `schema` and that every expected capture trigger
 /// exists and is enabled (`tgenabled != 'D'`) in `pg_trigger`.
 pub async fn verify_capture_triggers(

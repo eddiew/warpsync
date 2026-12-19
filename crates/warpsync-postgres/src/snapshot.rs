@@ -527,7 +527,7 @@ pub async fn read_snapshot_client(
     schema: &SnapshotSchema,
     slice: &SliceId,
 ) -> Result<SliceSnapshot, PgSyncError> {
-    read_snapshot_client_with_cache(client, schema, slice, None).await
+    read_snapshot_client_with_cache(client, schema, slice, None, true).await
 }
 
 pub(crate) async fn read_snapshot_client_with_cache(
@@ -535,10 +535,15 @@ pub(crate) async fn read_snapshot_client_with_cache(
     schema: &SnapshotSchema,
     slice: &SliceId,
     cast_cache: Option<&ParamCastCache>,
+    publish_outbox: bool,
 ) -> Result<SliceSnapshot, PgSyncError> {
-    // Publish any committable outbox rows behind current xmin first so the snapshot cursor starts
-    // at the latest published frontier and avoids needlessly replaying already-snapshotted history.
-    client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
+    // Publish any committable outbox rows behind current xmin first when enabled so the snapshot
+    // cursor starts at the latest published frontier and avoids needlessly replaying
+    // already-snapshotted history. Skipped on HA follower nodes so snapshots stay 100% read-only
+    // with zero write-lock contention on `sync_outbox_meta`.
+    if publish_outbox {
+        client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
+    }
 
     let tx = client
         .build_transaction()
@@ -608,7 +613,7 @@ pub async fn read_snapshot_raw_client(
     schema: &SnapshotSchema,
     slice: &SliceId,
 ) -> Result<RawSliceSnapshot, PgSyncError> {
-    read_snapshot_raw_client_with_cache(client, schema, slice, None).await
+    read_snapshot_raw_client_with_cache(client, schema, slice, None, true).await
 }
 
 pub(crate) async fn read_snapshot_raw_client_with_cache(
@@ -616,8 +621,11 @@ pub(crate) async fn read_snapshot_raw_client_with_cache(
     schema: &SnapshotSchema,
     slice: &SliceId,
     cast_cache: Option<&ParamCastCache>,
+    publish_outbox: bool,
 ) -> Result<RawSliceSnapshot, PgSyncError> {
-    client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
+    if publish_outbox {
+        client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
+    }
 
     let tx = client
         .build_transaction()

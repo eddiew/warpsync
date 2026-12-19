@@ -121,6 +121,9 @@ Environment variables override values from the JSON config file.
 | `WARPSYNC_VERIFY_TRIGGERS` | Fail startup if capture triggers do not match config | `false` |
 | `WARPSYNC_LISTEN_NOTIFY` | Listen on Postgres `warpsync_wakeup` channel | `true` |
 | `WARPSYNC_NOTIFY_ON_WRITE` | Emit `pg_notify('warpsync_wakeup', '')` from capture triggers | `true` |
+| `WARPSYNC_HA_MODE` | Enable multi-node HA coordination (leader election, read-only followers, cluster revocations) | `false` |
+| `WARPSYNC_SHUTDOWN_DRAIN_MS` | Staggered graceful client drain window on SIGTERM/SIGINT (ms); `/readyz` returns `503` immediately | `0` |
+| `WARPSYNC_LEADER_RETRY_MS` | Interval between HA follower leader-election checks (ms, `ha_mode: true` only) | `1000` |
 | `RUST_LOG` | Tracing filter (e.g. `info`, `warpsync_server=debug`) | `info` |
 
 Always set `WARPSYNC_INTERNAL_SECRET` in production and keep `/internal/*` off the public internet (or behind private networking).
@@ -269,4 +272,17 @@ app = "warpsync-server"
     path = "/readyz"
 ```
 
-Set secrets with `fly secrets set DATABASE_URL=... WARPSYNC_JWT_PUBLIC_KEY_PEM=... WARPSYNC_INTERNAL_SECRET=...`. Each machine runs its own tailer against Postgres; use `LISTEN warpsync_wakeup`, send `POST /internal/wakeup` over Fly private networking (`6pn`), or rely on `fallback_poll_ms` for multi-instance fan-out.
+Set secrets with `fly secrets set DATABASE_URL=... WARPSYNC_JWT_PUBLIC_KEY_PEM=... WARPSYNC_INTERNAL_SECRET=...`.
+
+## High Availability (Multi-Node SQL Sync)
+
+Set `ha_mode: true` (or `WARPSYNC_HA_MODE=true`) when running multiple `warpsync-server` replicas against a shared Postgres database. Leaving `ha_mode: false` (the default) keeps single-node deployments free of any extra coordination overhead.
+
+When `ha_mode: true`:
+
+- **Single-leader outbox publishing:** One replica holds a Postgres session advisory lock (`pg_try_advisory_lock`) and publishes new transactions via `warpsync_tail_committed_leader`, emitting one `NOTIFY warpsync_published` per published batch. Follower replicas tail read-only via `warpsync_tail_committed_readonly` and serve read-only snapshots with zero `FOR UPDATE` row-lock contention. If the leader crashes or shuts down, a follower promotes automatically within `leader_retry_ms` (default `1000` ms).
+- **Cluster-wide revocations & wakeups:** `POST /internal/revoke` applies locally immediately and records the revocation in `sync_revocations` with `NOTIFY warpsync_control` so every replica invalidates its `CachedSliceAuthorizer` and revokes active sockets. When `notify_on_write: false`, `POST /internal/wakeup` sent to any follower forwards `NOTIFY warpsync_wakeup` to the leader.
+- **Fast rolling deploys:** Newly booted replicas seed their starting watermark from `sync_outbox_meta.last_published_seq` instead of replaying historical outbox rows. Set `shutdown_drain_ms` (for example `15000`) so `SIGTERM` immediately flips `/readyz` to `503`, releases publisher leadership, and drains connected clients in staggered waves.
+- **Startup DDL & pruning:** `auto_migrate` and `auto_manage_triggers` serialize behind a Postgres advisory lock in `ha_mode`, and retention pruning runs on at most one node at a time. For zero-downtime schema upgrades across rolling versions, run migrations and trigger updates as a one-shot deploy step and set `auto_manage_triggers: false` on serving replicas.
+- **Session-capable `DATABASE_URL`:** `ha_mode` uses Postgres session advisory locks and `LISTEN`/`NOTIFY` on one dedicated session connection per node, so point `DATABASE_URL` at a session-capable endpoint (not a transaction-mode pooler).
+- **Note on Yjs & ephemeral channels:** `ha_mode` makes relational SQL sync HA. Yjs rooms and ephemeral channels remain single-node in-memory until cross-node room ownership and forwarding are added.

@@ -18,7 +18,8 @@ pub use config::ChannelsAppConfig;
 #[cfg(feature = "yjs")]
 pub use config::YjsAppConfig;
 pub use http::{
-    build_router, build_router_with_authorizer, build_router_with_readiness, ReadinessCheck,
+    apply_local_revocation, build_router, build_router_with_authorizer,
+    build_router_with_readiness, ClusterRevokeHook, ClusterWakeupHook, ReadinessCheck,
     ServerBuilder, ServerConfig,
 };
 pub use hub::{

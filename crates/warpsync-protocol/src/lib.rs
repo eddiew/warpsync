@@ -616,6 +616,20 @@ pub trait AsyncChangeSource: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>>;
 
+    /// Read already-published committed transactions for `slice` strictly after `after_cursor`
+    /// without triggering outbox publication or acquiring write locks.
+    ///
+    /// Used by the hub when catching up a client against a watermark that has already been
+    /// published. Defaults to [`Self::read_changes`].
+    fn read_changes_published<'a>(
+        &'a self,
+        slice: &'a SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
+        self.read_changes(slice, after_cursor, limit)
+    }
+
     /// Read a consistent point-in-time snapshot of `slice` along with its exact cursor.
     fn read_snapshot<'a>(
         &'a self,
