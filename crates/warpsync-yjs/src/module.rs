@@ -47,6 +47,8 @@ struct YjsCounters {
 
 struct RoomPeer {
     client_id: String,
+    /// The same for every peer of a room.
+    channel_id: ChannelId,
     connection_id: u64,
     sink: Arc<dyn PeerSink>,
     active: Arc<AtomicBool>,
@@ -224,8 +226,6 @@ fn retry_delay(failed_attempts: u32) -> Duration {
 }
 
 struct RoomInner {
-    /// Set by the first peer to join. A room without peers has nobody to address frames to.
-    channel_id: Option<ChannelId>,
     doc: Doc,
     generation: String,
     peers: Vec<RoomPeer>,
@@ -244,7 +244,7 @@ impl RoomInner {
 
     /// Encodes an update for the room's peers, or `None` if nobody has joined.
     fn encode_for_peers(&self, kind: u8, payload: &[u8]) -> Option<Bytes> {
-        let channel_id = self.channel_id.filter(|_| !self.peers.is_empty())?;
+        let channel_id = self.peers.first()?.channel_id;
         Some(encode_channel_frame(channel_id, kind, payload))
     }
 
@@ -720,7 +720,6 @@ async fn load_room_from_store(
     Ok(Arc::new(YjsRoom {
         doc_name: doc_name.to_string(),
         inner: RwLock::new(RoomInner {
-            channel_id: None,
             doc,
             generation: stored.generation,
             peers: Vec::new(),
@@ -1369,11 +1368,11 @@ impl ChannelModule for YjsModule {
                         });
                     }
                 }
-                guard.channel_id = Some(ctx.channel_id);
                 guard.lifecycle = RoomLifecycle::Active;
                 guard.peers.retain(|p| p.connection_id != ctx.connection_id);
                 guard.peers.push(RoomPeer {
                     client_id: ctx.client_id.clone(),
+                    channel_id: ctx.channel_id,
                     connection_id: ctx.connection_id,
                     sink: Arc::clone(&ctx.peer),
                     active: Arc::clone(&active),
@@ -1416,7 +1415,6 @@ impl ChannelModule for YjsModule {
                 .inner
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let channel_id = guard.channel_id;
             let mut remaining = Vec::with_capacity(guard.peers.len());
             for peer in guard.peers.drain(..) {
                 let matches = client_id.map(|cid| peer.client_id == cid).unwrap_or(true);
@@ -1424,7 +1422,7 @@ impl ChannelModule for YjsModule {
                     peer.active.store(false, Ordering::Release);
                     peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
                         channel: channel.to_string(),
-                        channel_id,
+                        channel_id: peer.channel_id,
                         reason: Some("revoked".into()),
                     });
                 } else {
@@ -1753,11 +1751,8 @@ mod tests {
         ) -> BoxFuture<'a, Result<(i64, String), YjsStoreError>> {
             Box::pin(async move {
                 self.appends.fetch_add(1, Ordering::SeqCst);
-                let should_fail = self
-                    .failing_appends
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok();
-                if should_fail {
+                if self.failing_appends.load(Ordering::SeqCst) > 0 {
+                    self.failing_appends.fetch_sub(1, Ordering::SeqCst);
                     return Err(YjsStoreError::Other("database is down".into()));
                 }
                 self.inner.append_update(doc_name, update).await
