@@ -65,11 +65,13 @@ INSERT INTO sync_outbox_meta (id, retention_floor, last_published_seq)
 VALUES (1, 0, 0)
 ON CONFLICT (id) DO NOTHING;
 
+-- Upgrades an outbox from before `published_seq`, when cursors were transaction ids. Existing rows
+-- keep theirs. Numbering continues after the newest transaction id in the whole database: clients
+-- hold cursors up to that, and would skip any later change numbered below their own.
 DO $$
 DECLARE
     v_floor BIGINT;
     v_last BIGINT;
-    v_max_xid BIGINT;
 BEGIN
     SELECT retention_floor, last_published_seq
     INTO v_floor, v_last
@@ -78,17 +80,14 @@ BEGIN
     FOR UPDATE;
 
     IF v_last = 0 THEN
-        SELECT COALESCE(MAX(xid), 0) INTO v_max_xid
-        FROM sync_outbox
-        WHERE published_seq IS NULL;
-
-        IF v_floor > 0 OR v_max_xid > 0 THEN
+        IF v_floor > 0 OR EXISTS (SELECT 1 FROM sync_outbox WHERE published_seq IS NULL) THEN
             UPDATE sync_outbox
             SET published_seq = xid
             WHERE published_seq IS NULL;
 
             UPDATE sync_outbox_meta
-            SET last_published_seq = GREATEST(v_floor, v_max_xid)
+            SET last_published_seq =
+                GREATEST(v_floor, pg_snapshot_xmax(pg_current_snapshot())::text::bigint)
             WHERE id = 1;
         END IF;
     END IF;

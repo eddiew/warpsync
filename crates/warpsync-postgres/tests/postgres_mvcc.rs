@@ -1590,3 +1590,64 @@ async fn unchanged_slices_reports_only_quiet_slices_with_retained_cursors() {
     source.prune_up_to(b2).await.unwrap();
     assert!(source.unchanged_slices(&[(quiet, q1)]).await.unwrap().is_empty());
 }
+
+/// Before `published_seq`, cursors were transaction ids, and a snapshot's cursor was the newest
+/// finished transaction in the whole database, not just in the outbox.
+#[tokio::test]
+async fn upgrading_a_transaction_id_outbox_never_hides_changes_from_existing_cursors() {
+    let pg = TempPostgres::start().await;
+    let schema = setup_tasks_table(&pg.pool).await;
+    let slice = SliceId::new("workspace:old");
+    let mut conn = pg.connect_raw().await;
+    conn.batch_execute(
+        "DROP TABLE sync_outbox, sync_outbox_meta;
+         DROP SEQUENCE sync_outbox_write_seq;
+         CREATE TABLE sync_outbox (
+             xid BIGINT NOT NULL,
+             slice TEXT NOT NULL,
+             ops JSONB NOT NULL,
+             request_id TEXT,
+             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+             PRIMARY KEY (xid, slice)
+         );
+         CREATE TABLE sync_outbox_meta (
+             id SMALLINT PRIMARY KEY CHECK (id = 1),
+             retention_floor BIGINT NOT NULL DEFAULT 0
+         );
+         INSERT INTO sync_outbox_meta VALUES (1, 0);
+         INSERT INTO sync_outbox (xid, slice, ops)
+         VALUES (pg_current_xact_id()::text::bigint, 'workspace:old', '[]');",
+    )
+    .await
+    .unwrap();
+    // Writes to tables that are not synced use up transaction ids too.
+    for _ in 0..20 {
+        conn.execute("SELECT pg_current_xact_id()", &[]).await.unwrap();
+    }
+    let client_cursor: i64 = conn
+        .query_one(
+            "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint - 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    migrate_pool(&pg.pool).await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    let op = RowOp::Upsert {
+        table: "tasks".into(),
+        id: "new".into(),
+        row: make_task_row("new", "old", "after the upgrade", false),
+    };
+    write_tx(&tx, &slice, None, std::slice::from_ref(&op)).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let source = PostgresChangeSource::new(pg.pool.clone(), schema);
+    let missed = source
+        .read_changes(&slice, client_cursor as u64, 100)
+        .await
+        .unwrap();
+    assert_eq!(missed.len(), 1);
+    assert_eq!(missed[0].ops, vec![op]);
+}
