@@ -913,7 +913,8 @@ async fn sliced_schema_rebuild_only_resyncs_affected_slices() {
 
     assert_eq!(source.snapshot_count(&ws_slice), 1);
     assert_eq!(source.snapshot_count(&notes_slice), 1);
-    assert_eq!(client.cursor(&ws_slice).await.unwrap(), Some(1));
+    // `workspace:w1` last changed at 1, but the server said it is current up to 2.
+    assert_eq!(client.cursor(&ws_slice).await.unwrap(), Some(2));
     assert_eq!(client.cursor(&notes_slice).await.unwrap(), Some(2));
 
     // Breaking rebuild on `notes` only (adding non-null `pinned` without default).

@@ -5173,14 +5173,13 @@ mod tests {
         drop(actor_tx);
         let (batch_sizes, single_frames) = mock_actor.await.unwrap();
         assert_eq!(batch_sizes, vec![5]);
-        assert_eq!(single_frames.len(), 2);
         assert!(matches!(
-            single_frames[0],
-            ServerFrame::ResyncRequired { .. }
-        ));
-        assert!(matches!(
-            single_frames[1],
-            ServerFrame::SliceRevoked { .. }
+            single_frames.as_slice(),
+            [
+                ServerFrame::CaughtUp { cursor: 10, .. },
+                ServerFrame::ResyncRequired { .. },
+                ServerFrame::SliceRevoked { .. },
+            ]
         ));
     }
 
