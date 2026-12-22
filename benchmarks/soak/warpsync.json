@@ -1,0 +1,28 @@
+{
+  "bind_addr": "127.0.0.1:4040",
+  "auto_migrate": true,
+  "auto_manage_triggers": true,
+  "jwt_secret": "soak",
+  "internal_secret": "soak",
+  "outbox_retention_secs": 3600,
+  "ring_max_bytes": 4194304,
+  "channels": { "enabled": true },
+  "yjs": {
+    "enabled": true,
+    "prefixes": ["doc"],
+    "auto_migrate": true,
+    "flush_interval_ms": 500,
+    "compact_after_updates": 50,
+    "idle_unload_secs": 2
+  },
+  "prefix_slices": {
+    "workspace": [
+      {
+        "table": "tasks",
+        "id_column": "id",
+        "columns": ["id", "workspace_id", "body"],
+        "slice_column": "workspace_id"
+      }
+    ]
+  }
+}
