@@ -190,10 +190,35 @@ jobs:
           path: dist/${{ matrix.asset_name }}
           if-no-files-found: error
 
+  build-server-image:
+    name: Server image (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image and save it for `docker load`
+        run: |
+          docker build -t warpsync-server:${{ matrix.arch }} .
+          mkdir -p dist
+          docker save warpsync-server:${{ matrix.arch }} | gzip > dist/warpsync-server-image-${{ matrix.arch }}.tar.gz
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: warpsync-server-image-${{ matrix.arch }}
+          path: dist/warpsync-server-image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [build-node, build-ios-xcframework, build-android-jni, build-server]
+    needs: [build-node, build-ios-xcframework, build-android-jni, build-server, build-server-image]
     permissions:
       contents: write
     steps:
