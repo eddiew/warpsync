@@ -13,6 +13,11 @@ use warpsync_protocol::{
     ServerFrame, SliceId, SliceSubscription, SourceError, PROTOCOL_VERSION,
 };
 
+/// How long a snapshot or backlog waits for a client that isn't reading.
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The protocol version that added `ServerFrame::CaughtUp`.
+const CAUGHT_UP_PROTOCOL_VERSION: u32 = 2;
+
 /// Tuning parameters for [`AsyncSyncHub`].
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -250,17 +255,16 @@ impl HubState {
         Some(removed)
     }
 
-    fn add_subscription(&mut self, client_id: &str, slice: SliceId) -> bool {
+    fn add_subscription(&mut self, client_id: &str, slice: &SliceId) {
         let Some(handle) = self.clients.get_mut(client_id) else {
-            return false;
+            return;
         };
         if handle.subscribed.insert(slice.clone()) {
             self.slice_subscribers
-                .entry(slice)
+                .entry(slice.clone())
                 .or_default()
                 .insert(client_id.to_string());
         }
-        true
     }
 
     fn remove_subscription(&mut self, client_id: &str, slice: &SliceId) {
@@ -288,7 +292,7 @@ impl HubState {
         slice: &SliceId,
         backlog: &[HistoryTx],
     ) {
-        self.add_subscription(client_id, slice.clone());
+        self.add_subscription(client_id, slice);
         for tx in backlog {
             if !self.try_send_json(counters, client_id, &tx.json) {
                 return;
@@ -297,7 +301,7 @@ impl HubState {
         self.send_caught_up(counters, client_id, slice, self.watermark);
     }
 
-    /// Sends `CaughtUp` to clients that know the frame, which protocol 2 added.
+    /// Sends `CaughtUp` to clients that know the frame.
     fn send_caught_up(
         &mut self,
         counters: &HubCounters,
@@ -308,7 +312,7 @@ impl HubState {
         let understands = self
             .clients
             .get(client_id)
-            .is_some_and(|handle| handle.protocol_version >= 2);
+            .is_some_and(|handle| handle.protocol_version >= CAUGHT_UP_PROTOCOL_VERSION);
         if understands {
             self.try_send(
                 counters,
@@ -405,19 +409,11 @@ impl HubState {
     }
 }
 
-/// A snapshot serialized once for every client that has to resync.
-struct EncodedSnapshot {
-    cursor: Cursor,
-    frames: Vec<Arc<str>>,
-}
-
-/// Where a client stands on a slice when its catch-up starts.
-#[derive(Debug, Clone, Copy)]
-enum CatchUpFrom {
-    /// The cursor the client asked to resume from. It may be older than the source retains.
-    ClientCursor(Cursor),
-    /// The client is known to hold everything up to this cursor.
-    Confirmed(Cursor),
+/// The connection a subscribe is serving. A reconnect under the same client id is a different one.
+struct Subscriber<'a> {
+    client_id: &'a str,
+    connection_id: u64,
+    tx: ClientSender,
 }
 
 /// How a catch-up ended.
@@ -968,10 +964,10 @@ impl AsyncSyncHub {
         if subs.iter().any(|sub| sub.cursor.is_some()) {
             self.ensure_fresh_drain_coalesced().await;
         }
-        let (confirmed_through, unchanged) = self.find_unchanged_slices(&subs).await;
+        let (unchanged_through, unchanged) = self.find_unchanged_slices(&subs).await;
 
         for sub in subs {
-            let allowed = {
+            let client = {
                 let mut state = self.state.write().expect("hub state lock poisoned");
                 let Some(handle) = state.clients.get(client_id) else {
                     return;
@@ -985,28 +981,27 @@ impl AsyncSyncHub {
                             message: format!("slice {:?} not granted", sub.slice),
                         },
                     );
-                    false
-                } else {
-                    true
+                    continue;
+                }
+                Subscriber {
+                    client_id,
+                    connection_id: handle.connection_id,
+                    tx: handle.tx.clone(),
                 }
             };
-            if !allowed {
-                continue;
-            }
 
-            match sub.cursor {
-                None => {
-                    self.subscribe_with_snapshot(client_id, &sub.slice, false)
-                        .await;
-                }
-                Some(cursor) => {
-                    let from = if unchanged.contains(&sub.slice) {
-                        CatchUpFrom::Confirmed(cursor.max(confirmed_through))
-                    } else {
-                        CatchUpFrom::ClientCursor(cursor)
-                    };
-                    self.subscribe_with_cursor(client_id, &sub.slice, from).await;
-                }
+            let Some(cursor) = sub.cursor else {
+                self.subscribe_with_snapshot(&client, &sub.slice, false).await;
+                continue;
+            };
+            let cursor = if unchanged.contains(&sub.slice) {
+                cursor.max(unchanged_through)
+            } else {
+                cursor
+            };
+            let outcome = self.catchup_and_attach(&client, &sub.slice, cursor).await;
+            if outcome == CatchUpOutcome::CursorExpired {
+                self.subscribe_with_snapshot(&client, &sub.slice, true).await;
             }
         }
     }
@@ -1046,21 +1041,10 @@ impl AsyncSyncHub {
 
     async fn subscribe_with_snapshot(
         &self,
-        client_id: &str,
+        client: &Subscriber<'_>,
         slice: &SliceId,
         send_resync_required: bool,
     ) {
-        let (tx_sender, conn_id) = {
-            let state = self.state.read().expect("hub state lock poisoned");
-            let Some(handle) = state.clients.get(client_id) else {
-                return;
-            };
-            if !handle.granted.contains(slice) {
-                return;
-            }
-            (handle.tx.clone(), handle.connection_id)
-        };
-
         // Stream the snapshot frames asynchronously with backpressure BEFORE adding `slice`
         // to `handle.subscribed`. Because live fan-out only targets `subscribed` slices, no
         // live `Tx` can interleave before `SnapshotEnd`, and snapshots larger than
@@ -1072,7 +1056,7 @@ impl AsyncSyncHub {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 self.send_frame(
-                    client_id,
+                    client.client_id,
                     ServerFrame::Error {
                         code: "snapshot_failed".into(),
                         message: err.to_string(),
@@ -1086,8 +1070,7 @@ impl AsyncSyncHub {
             let frame = ServerFrame::ResyncRequired {
                 slice: slice.clone(),
             };
-            if !with_backpressure(&self.counters, 1, tx_sender.send_frame(frame)).await {
-                self.disconnect_client_connection(client_id, conn_id);
+            if !self.stream_frame(client, client.tx.send_frame(frame)).await {
                 return;
             }
             self.counters
@@ -1096,8 +1079,7 @@ impl AsyncSyncHub {
         }
 
         for frame in snapshot_frames(&snapshot, self.config.snapshot_chunk_size) {
-            if !with_backpressure(&self.counters, 1, tx_sender.send_json(frame)).await {
-                self.disconnect_client_connection(client_id, conn_id);
+            if !self.stream_frame(client, client.tx.send_json(frame)).await {
                 return;
             }
         }
@@ -1109,33 +1091,19 @@ impl AsyncSyncHub {
         // Catch up any transactions committed after the snapshot without holding `pump_lock`
         // across database I/O, then atomically attach `slice` to `subscribed` and emit `CaughtUp`.
         self.ensure_fresh_drain_coalesced().await;
-        self.catchup_and_attach(
-            client_id,
-            conn_id,
-            &tx_sender,
-            slice,
-            CatchUpFrom::Confirmed(snapshot.cursor),
-        )
-        .await;
-    }
-
-    async fn subscribe_with_cursor(&self, client_id: &str, slice: &SliceId, from: CatchUpFrom) {
-        let (tx_sender, conn_id) = {
-            let state = self.state.read().expect("hub state lock poisoned");
-            let Some(handle) = state.clients.get(client_id) else {
-                return;
-            };
-            if !handle.granted.contains(slice) {
-                return;
-            }
-            (handle.tx.clone(), handle.connection_id)
-        };
-
         let outcome = self
-            .catchup_and_attach(client_id, conn_id, &tx_sender, slice, from)
+            .catchup_and_attach(client, slice, snapshot.cursor)
             .await;
         if outcome == CatchUpOutcome::CursorExpired {
-            self.subscribe_with_snapshot(client_id, slice, true).await;
+            // Changes were pruned while the snapshot streamed. Another snapshot could lose the
+            // same race, so let the client decide when to retry.
+            self.send_frame(
+                client.client_id,
+                ServerFrame::Error {
+                    code: "storage_error".into(),
+                    message: format!("changes to slice {slice:?} were pruned during its snapshot"),
+                },
+            );
         }
     }
 
@@ -1162,74 +1130,54 @@ impl AsyncSyncHub {
     /// many transactions never looks like being a slow consumer.
     async fn catchup_and_attach(
         &self,
-        client_id: &str,
-        conn_id: u64,
-        tx_sender: &ClientSender,
+        client: &Subscriber<'_>,
         slice: &SliceId,
-        mut from: CatchUpFrom,
+        mut cursor: Cursor,
     ) -> CatchUpOutcome {
-        enum Step {
-            Stream(Vec<HistoryTx>),
-            ReadSource { after: Cursor, through: Cursor },
-        }
-
         loop {
-            let step = {
+            // The history always covers a cursor at the watermark, so the source is only read
+            // while the client is behind it.
+            let (recent, watermark) = {
                 let mut state = self.state.write().expect("hub state lock poisoned");
-                let eligible = state
-                    .clients
-                    .get(client_id)
-                    .is_some_and(|h| h.connection_id == conn_id && h.granted.contains(slice));
+                let eligible = state.clients.get(client.client_id).is_some_and(|handle| {
+                    handle.connection_id == client.connection_id && handle.granted.contains(slice)
+                });
                 if !eligible {
                     return CatchUpOutcome::Finished;
                 }
-
-                let (CatchUpFrom::ClientCursor(cursor) | CatchUpFrom::Confirmed(cursor)) = from;
-                let watermark = state.watermark;
-                let backlog = match (state.history.since(slice, cursor), from) {
-                    (Some(backlog), _) => Some(backlog),
-                    (None, CatchUpFrom::Confirmed(_)) if cursor >= watermark => Some(Vec::new()),
-                    (None, _) => None,
-                };
-                match backlog {
-                    // Attach only if the backlog and `CaughtUp` both fit in the queue.
-                    Some(backlog) if backlog.len() < tx_sender.free_slots() => {
-                        state.finish_subscribe(&self.counters, client_id, slice, &backlog);
+                let recent = state.history.since(slice, cursor);
+                // Attach only if the backlog and `CaughtUp` both fit in the queue.
+                if let Some(backlog) = &recent {
+                    if backlog.len() < client.tx.free_slots() {
+                        state.finish_subscribe(&self.counters, client.client_id, slice, backlog);
                         return CatchUpOutcome::Finished;
                     }
-                    Some(backlog) => Step::Stream(backlog),
-                    None => Step::ReadSource {
-                        after: cursor,
-                        through: watermark,
-                    },
                 }
+                (recent, state.watermark)
             };
 
-            let backlog = match step {
-                Step::Stream(backlog) => {
-                    if let Some(last) = backlog.last() {
-                        from = CatchUpFrom::Confirmed(last.cursor);
-                    }
-                    backlog
-                }
-                Step::ReadSource { after, through } => {
+            let backlog = match recent {
+                Some(backlog) => backlog,
+                None => {
+                    let limit = self.config.tail_batch_limit;
                     match self
-                        .read_all_changes_up_to_watermark(slice, after, through)
+                        .source
+                        .read_changes_published(slice, cursor, limit)
                         .await
                     {
-                        Ok(txs) => {
-                            // Every transaction of `slice` in `(after, through]` is in `txs`.
-                            from = CatchUpFrom::Confirmed(after.max(through));
-                            txs.into_iter().map(|tx| encode_tx(&tx)).collect()
+                        Ok(page) => {
+                            if page.len() < limit {
+                                // The last page holds everything up to the watermark.
+                                cursor = cursor.max(watermark);
+                            }
+                            page.iter().map(encode_tx).collect()
                         }
-                        Err(SourceError::CursorExpired { .. })
-                            if matches!(from, CatchUpFrom::ClientCursor(_)) =>
-                        {
+                        Err(SourceError::CursorExpired { .. }) => {
                             return CatchUpOutcome::CursorExpired;
                         }
                         Err(err) => {
                             self.send_frame(
-                                client_id,
+                                client.client_id,
                                 ServerFrame::Error {
                                     code: "storage_error".into(),
                                     message: err.to_string(),
@@ -1240,49 +1188,53 @@ impl AsyncSyncHub {
                     }
                 }
             };
-            if !stream_backlog(tx_sender, backlog, &self.counters).await {
-                self.disconnect_client_connection(client_id, conn_id);
+
+            for tx in backlog {
+                cursor = cursor.max(tx.cursor);
+                if !self.stream_frame(client, client.tx.send_json(tx.json)).await {
+                    return CatchUpOutcome::Finished;
+                }
+            }
+            if !self.wait_for_client(client, client.tx.wait_for_free_slot()).await {
                 return CatchUpOutcome::Finished;
             }
         }
     }
 
-    async fn read_all_changes_up_to_watermark(
+    /// Sends one frame of a snapshot or backlog at the pace the client reads. Returns whether it
+    /// was sent.
+    async fn stream_frame(
         &self,
-        slice: &SliceId,
-        after_cursor: Cursor,
-        watermark: Cursor,
-    ) -> Result<Vec<CommittedTx>, SourceError> {
-        let batch_limit = self.config.tail_batch_limit;
-        let mut cur = after_cursor;
-        let mut out = Vec::new();
-        let mut saw_newer_than_watermark = false;
+        client: &Subscriber<'_>,
+        sending: impl Future<Output = Result<(), SendFailure>>,
+    ) -> bool {
+        let sent = self.wait_for_client(client, sending).await;
+        if sent {
+            self.counters
+                .frames_sent_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        sent
+    }
 
-        loop {
-            let batch = self
-                .source
-                .read_changes_published(slice, cur, batch_limit)
-                .await?;
-            let batch_len = batch.len();
-            if let Some(last) = batch.last() {
-                cur = last.cursor;
-            }
-            for tx in batch {
-                if tx.cursor <= watermark {
-                    out.push(tx);
-                } else {
-                    saw_newer_than_watermark = true;
-                }
-            }
-            if batch_len < batch_limit || saw_newer_than_watermark {
-                break;
+    /// Waits for `ready` as long as the client keeps reading. Disconnects the client and returns
+    /// `false` if it left or stopped reading.
+    async fn wait_for_client(
+        &self,
+        client: &Subscriber<'_>,
+        ready: impl Future<Output = Result<(), SendFailure>>,
+    ) -> bool {
+        match tokio::time::timeout(CLIENT_READ_TIMEOUT, ready).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(_)) => {}
+            Err(_timeout) => {
+                self.counters
+                    .slow_consumers_evicted_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
-
-        if saw_newer_than_watermark {
-            self.notify_wakeup();
-        }
-        Ok(out)
+        self.disconnect_client_connection(client.client_id, client.connection_id);
+        false
     }
 
     /// Tails newly committed transactions once, updates ring buffers, and fans out `ServerFrame::Tx`
@@ -1363,99 +1315,65 @@ impl AsyncSyncHub {
                     }
                     retried_after_expiry = true;
 
-                    let (resync_targets, unique_slices) = {
+                    let slices: Vec<SliceId> = {
                         let mut state = self.state.write().expect("hub state lock poisoned");
-                        state.watermark = state.watermark.max(min_retained);
-                        let watermark = state.watermark;
+                        let watermark = state.watermark.max(min_retained);
+                        state.watermark = watermark;
                         state.history.restart_after(watermark);
-
-                        let mut targets = Vec::new();
-                        let mut slices = BTreeSet::new();
-                        for (slice, subs) in &state.slice_subscribers {
-                            slices.insert(slice.clone());
-                            for cid in subs {
-                                targets.push((cid.clone(), slice.clone()));
-                            }
-                        }
-                        (targets, slices)
+                        state.slice_subscribers.keys().cloned().collect()
                     };
-
-                    // Fetch one fresh snapshot per distinct affected slice.
-                    let mut snapshots: BTreeMap<SliceId, Result<EncodedSnapshot, SourceError>> =
-                        BTreeMap::new();
-                    for slice in unique_slices {
-                        let encoded = self.source.read_snapshot_raw(&slice).await.map(|snapshot| {
-                            EncodedSnapshot {
-                                cursor: snapshot.cursor,
-                                frames: snapshot_frames(&snapshot, self.config.snapshot_chunk_size)
-                                    .collect(),
-                            }
-                        });
-                        snapshots.insert(slice, encoded);
-                    }
-
-                    let mut state = self.state.write().expect("hub state lock poisoned");
-                    for (cid, slice) in resync_targets {
-                        if !state.try_send(
-                            &self.counters,
-                            &cid,
-                            ServerFrame::ResyncRequired {
-                                slice: slice.clone(),
-                            },
-                        ) {
-                            continue;
-                        }
-                        self.counters
-                            .resyncs_triggered_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        match snapshots.get(&slice) {
-                            Some(Ok(snap)) => {
-                                // The snapshot was read after the watermark moved, so the
-                                // client is caught up as soon as it has applied it.
-                                if state.enqueue_snapshot(&self.counters, &cid, &snap.frames) {
-                                    state.send_caught_up(&self.counters, &cid, &slice, snap.cursor);
-                                }
-                            }
-                            Some(Err(err)) => {
-                                state.try_send(
-                                    &self.counters,
-                                    &cid,
-                                    ServerFrame::Error {
-                                        code: "snapshot_failed".into(),
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                            None => {}
-                        }
+                    for slice in slices {
+                        self.resync_subscribers(&slice).await;
                     }
                 }
                 Err(err) => return Err(err),
             }
         }
     }
-}
 
-const SNAPSHOT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Replaces the data of every client subscribed to `slice` with a snapshot that is read and
+    /// serialized once. The caller holds `pump_lock`, so no live `Tx` lands in between.
+    async fn resync_subscribers(&self, slice: &SliceId) {
+        let snapshot = self.source.read_snapshot_raw(slice).await.map(|snapshot| {
+            let frames: Vec<Arc<str>> =
+                snapshot_frames(&snapshot, self.config.snapshot_chunk_size).collect();
+            (snapshot.cursor, frames)
+        });
 
-/// Waits for `sending` as long as the client keeps reading, then counts `frames` as sent.
-/// Returns `false` if the client is gone or stopped reading.
-async fn with_backpressure(
-    counters: &HubCounters,
-    frames: u64,
-    sending: impl Future<Output = Result<(), SendFailure>>,
-) -> bool {
-    match tokio::time::timeout(SNAPSHOT_SEND_TIMEOUT, sending).await {
-        Ok(Ok(())) => {
-            counters.frames_sent_total.fetch_add(frames, Ordering::Relaxed);
-            true
-        }
-        Ok(Err(_)) => false,
-        Err(_timeout) => {
-            counters
-                .slow_consumers_evicted_total
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        let client_ids: Vec<String> = state
+            .slice_subscribers
+            .get(slice)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        for client_id in &client_ids {
+            let resync = ServerFrame::ResyncRequired {
+                slice: slice.clone(),
+            };
+            if !state.try_send(&self.counters, client_id, resync) {
+                continue;
+            }
+            self.counters
+                .resyncs_triggered_total
                 .fetch_add(1, Ordering::Relaxed);
-            false
+            match &snapshot {
+                Ok((cursor, frames)) => {
+                    // The snapshot was read after the watermark moved, so the client is caught up
+                    // as soon as it has applied it.
+                    if state.enqueue_snapshot(&self.counters, client_id, frames) {
+                        state.send_caught_up(&self.counters, client_id, slice, *cursor);
+                    }
+                }
+                Err(err) => {
+                    let error = ServerFrame::Error {
+                        code: "snapshot_failed".into(),
+                        message: err.to_string(),
+                    };
+                    state.try_send(&self.counters, client_id, error);
+                }
+            }
         }
     }
 }
@@ -1492,20 +1410,6 @@ fn format_raw_snapshot_chunk_json(
     }
     buf.push_str("]}");
     buf
-}
-
-/// Sends `backlog` as fast as the client reads it, then waits for room for one more frame.
-async fn stream_backlog(
-    tx: &ClientSender,
-    backlog: Vec<HistoryTx>,
-    counters: &HubCounters,
-) -> bool {
-    for entry in backlog {
-        if !with_backpressure(counters, 1, tx.send_json(entry.json)).await {
-            return false;
-        }
-    }
-    with_backpressure(counters, 0, tx.wait_for_free_slot()).await
 }
 
 /// Serializes `snapshot` into the frames a client receives, one chunk of rows at a time.
