@@ -8,6 +8,7 @@ use crate::triggers::WAKEUP_CHANNEL;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
+use tokio_postgres::types::Json;
 use warpsync_protocol::{
     AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RawSliceSnapshot, RequestId, RowOp, SliceId,
     SliceSnapshot, SourceError,
@@ -667,9 +668,10 @@ fn decode_cte_outbox_rows(rows: Vec<tokio_postgres::Row>) -> Result<Vec<Committe
         let cursor = i64_to_u64(pseq_i64, "published_seq")?;
         let xid = i64_to_u64(xid_i64, "xid")?;
         let slice_str: String = row.get(4);
-        let ops_val: serde_json::Value = row.get(5);
+        let Json(ops) = row
+            .try_get::<_, Json<Vec<RowOp>>>(5)
+            .map_err(PgSyncError::from)?;
         let request_id: Option<String> = row.get(6);
-        let ops: Vec<RowOp> = serde_json::from_value(ops_val).map_err(PgSyncError::from)?;
         txs.push(CommittedTx {
             slice: SliceId::new(slice_str),
             cursor,

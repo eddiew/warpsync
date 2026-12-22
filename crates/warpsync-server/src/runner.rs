@@ -7,6 +7,7 @@ use crate::http::{
     ServerConfig,
 };
 use crate::hub::AsyncSyncHub;
+use axum::serve::ListenerExt;
 use deadpool_postgres::{Manager, Pool, Runtime};
 use futures_util::future::poll_fn;
 use rustls::ClientConfig;
@@ -405,6 +406,13 @@ pub async fn run_server_on_listener(
         let _ = shutdown_bg.send(true);
     };
 
+    // Changes are small and arrive in bursts. With Nagle's algorithm on, the second frame of a burst
+    // waits for the client to acknowledge the first, which can take 40 ms.
+    let listener = listener.tap_io(|socket| {
+        if let Err(err) = socket.set_nodelay(true) {
+            tracing::warn!(error = %err, "could not set TCP_NODELAY");
+        }
+    });
     let serve_res = axum::serve(listener, router)
         .with_graceful_shutdown(graceful)
         .await;

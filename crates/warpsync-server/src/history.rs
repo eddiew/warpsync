@@ -4,15 +4,15 @@
 //! kept as the JSON already broadcast to clients, so replaying one copies a pointer, and memory use
 //! can be measured in bytes.
 
+use axum::extract::ws::Utf8Bytes;
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
 use warpsync_protocol::{Cursor, SliceId};
 
 /// A committed transaction as its serialized `ServerFrame::Tx`.
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryTx {
     pub cursor: Cursor,
-    pub json: Arc<str>,
+    pub json: Utf8Bytes,
 }
 
 impl HistoryTx {

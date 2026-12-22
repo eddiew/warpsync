@@ -29,6 +29,9 @@ const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Frames read ahead of the one being handled before the socket applies backpressure.
 const INBOUND_QUEUE_FRAMES: usize = 64;
+/// Every open socket holds a read buffer this large. Clients send small frames, so the library's
+/// default of 128 KiB is mostly waste.
+const WS_READ_BUFFER_BYTES: usize = 16 * 1024;
 const MAX_EXPIRY_SLEEP_CHUNK_MS: u64 = 86_400_000; // 24h
 
 /// Asynchronous readiness probe callback invoked by `GET /readyz`.
@@ -536,7 +539,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.read_buffer_size(WS_READ_BUFFER_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 /// A frame that needs handling, as opposed to a ping, pong or close.
@@ -702,10 +706,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 maybe_ctrl = ctrl_rx.recv() => {
                     match maybe_ctrl {
                         Some(msg) => {
-                            if tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg))
-                                .await
-                                .is_err()
-                            {
+                            let sent = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(msg)).await;
+                            if !matches!(sent, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -721,7 +723,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             let Some(first_msg) = outbound_to_ws_message(first) else {
                                 break;
                             };
-                            if tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+                            let sent = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
                                 ws_tx.feed(first_msg).await?;
                                 let mut batched = 1usize;
                                 while batched < 32 {
@@ -737,9 +739,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 }
                                 ws_tx.flush().await
                             })
-                            .await
-                            .is_err()
-                            {
+                            .await;
+                            if !matches!(sent, Ok(Ok(()))) {
                                 break;
                             }
                         }
@@ -1136,7 +1137,7 @@ async fn read_hello(
 
 fn outbound_to_ws_message(frame: OutboundFrame) -> Option<Message> {
     match frame {
-        OutboundFrame::RawJson(raw) => Some(Message::Text(raw.as_ref().into())),
+        OutboundFrame::RawJson(raw) => Some(Message::Text(raw)),
         OutboundFrame::Frame(f) => serde_json::to_string(&f).ok().map(|s| Message::Text(s.into())),
         OutboundFrame::Binary(bin) => Some(Message::Binary(bin)),
     }

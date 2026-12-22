@@ -1,4 +1,5 @@
 use crate::history::{HistoryTx, TxHistory};
+use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -80,12 +81,12 @@ struct HubCounters {
 /// Outbound frame delivered to raw WebSocket connections.
 ///
 /// Broadcast frames (`ServerFrame::Tx`, `ServerFrame::SliceRevoked`) are serialized once into a
-/// shared `Arc<str>` and fanned out zero-copy across all subscribed clients. Binary channel frames
+/// shared [`Utf8Bytes`] and fanned out zero-copy across all subscribed clients. Binary channel frames
 /// (`OutboundFrame::Binary`) are likewise shared zero-copy via `bytes::Bytes`.
 #[derive(Debug, Clone)]
 pub enum OutboundFrame {
     Frame(ServerFrame),
-    RawJson(Arc<str>),
+    RawJson(Utf8Bytes),
     Binary(Bytes),
 }
 
@@ -106,7 +107,7 @@ pub struct RawClientConnection {
 }
 
 /// Borrowed wire-compatible mirror of `ServerFrame` variants used for zero-clone broadcast
-/// and raw snapshot serialization into `Arc<str>`.
+/// and raw snapshot serialization.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BorrowedServerFrame<'a> {
@@ -156,9 +157,9 @@ impl ClientSender {
         }
     }
 
-    fn try_send_json(&self, json: &Arc<str>) -> Result<(), SendFailure> {
+    fn try_send_json(&self, json: &Utf8Bytes) -> Result<(), SendFailure> {
         match self {
-            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::RawJson(Arc::clone(json))).map_err(SendFailure::from),
+            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::RawJson(json.clone())).map_err(SendFailure::from),
             ClientSender::Typed(tx) => tx.try_send(decode_own_frame(json)).map_err(SendFailure::from),
         }
     }
@@ -171,7 +172,7 @@ impl ClientSender {
         sent.then_some(()).ok_or(SendFailure::Closed)
     }
 
-    async fn send_json(&self, json: Arc<str>) -> Result<(), SendFailure> {
+    async fn send_json(&self, json: Utf8Bytes) -> Result<(), SendFailure> {
         let sent = match self {
             ClientSender::Raw(tx) => tx.send(OutboundFrame::RawJson(json)).await.is_ok(),
             ClientSender::Typed(tx) => tx.send(decode_own_frame(&json)).await.is_ok(),
@@ -209,10 +210,12 @@ fn decode_own_frame(json: &str) -> ServerFrame {
     deserialize_server_frame(json).expect("the hub's own frames always decode")
 }
 
-fn encode_frame(frame: &BorrowedServerFrame<'_>) -> Arc<str> {
-    serde_json::to_string(frame)
-        .expect("server frame serialization cannot fail")
-        .into()
+fn encode_frame(frame: &BorrowedServerFrame<'_>) -> Utf8Bytes {
+    let mut json =
+        serde_json::to_string(frame).expect("server frame serialization cannot fail");
+    // The history may keep this for hours, so don't hold on to spare capacity.
+    json.shrink_to_fit();
+    json.into()
 }
 
 struct ClientHandle {
@@ -336,7 +339,7 @@ impl HubState {
     }
 
     /// [`Self::try_send`] for a frame that is already serialized.
-    fn try_send_json(&mut self, counters: &HubCounters, client_id: &str, json: &Arc<str>) -> bool {
+    fn try_send_json(&mut self, counters: &HubCounters, client_id: &str, json: &Utf8Bytes) -> bool {
         let Some(handle) = self.clients.get(client_id) else {
             return false;
         };
@@ -395,7 +398,7 @@ impl HubState {
         &mut self,
         counters: &HubCounters,
         client_id: &str,
-        frames: &[Arc<str>],
+        frames: &[Utf8Bytes],
     ) -> bool {
         let queued = frames
             .iter()
@@ -1335,7 +1338,7 @@ impl AsyncSyncHub {
     /// serialized once. The caller holds `pump_lock`, so no live `Tx` lands in between.
     async fn resync_subscribers(&self, slice: &SliceId) {
         let snapshot = self.source.read_snapshot_raw(slice).await.map(|snapshot| {
-            let frames: Vec<Arc<str>> =
+            let frames: Vec<Utf8Bytes> =
                 snapshot_frames(&snapshot, self.config.snapshot_chunk_size).collect();
             (snapshot.cursor, frames)
         });
@@ -1416,7 +1419,7 @@ fn format_raw_snapshot_chunk_json(
 fn snapshot_frames(
     snapshot: &RawSliceSnapshot,
     chunk_size: usize,
-) -> impl Iterator<Item = Arc<str>> + '_ {
+) -> impl Iterator<Item = Utf8Bytes> + '_ {
     let begin = encode_frame(&BorrowedServerFrame::SnapshotBegin {
         slice: &snapshot.slice,
         cursor: snapshot.cursor,
@@ -1993,7 +1996,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_copy_arc_str_fanout_1000_clients() {
+    async fn zero_copy_fanout_1000_clients() {
         const SUBSCRIBERS: usize = 1_000;
         const OTHER_CLIENTS: usize = 200;
         const TX_COUNT: usize = 10;
@@ -2065,17 +2068,18 @@ mod tests {
         }
         let fanout_elapsed = t0.elapsed();
 
-        // Verify every single one of the 1,000 hot subscribers got the EXACT SAME `Arc<str>`
-        // allocation (`Arc::ptr_eq`) for every transaction, and valid JSON decoding to `ServerFrame::Tx`.
+        // Verify every single one of the 1,000 hot subscribers got the SAME allocation
+        // for every transaction, and valid JSON decoding to `ServerFrame::Tx`.
         for tx_idx in 1..=TX_COUNT {
-            let mut shared_ptr: Option<Arc<str>> = None;
+            let mut shared: Option<Utf8Bytes> = None;
             for conn in &mut hot_conns {
                 match conn.rx.try_recv() {
                     Ok(OutboundFrame::RawJson(raw)) => {
-                        if let Some(ref first) = shared_ptr {
-                            assert!(
-                                Arc::ptr_eq(first, &raw),
-                                "expected zero-copy shared Arc<str> across all 1,000 clients"
+                        if let Some(ref first) = shared {
+                            assert_eq!(
+                                first.as_ptr(),
+                                raw.as_ptr(),
+                                "expected all 1,000 clients to share one allocation"
                             );
                         } else {
                             let parsed: ServerFrame = serde_json::from_str(&raw).unwrap();
@@ -2083,7 +2087,7 @@ mod tests {
                                 ServerFrame::Tx(tx) => assert_eq!(tx.cursor, tx_idx as u64),
                                 other => panic!("expected ServerFrame::Tx, got {other:?}"),
                             }
-                            shared_ptr = Some(raw);
+                            shared = Some(raw);
                         }
                     }
                     other => panic!("expected OutboundFrame::RawJson, got {other:?}"),
@@ -2097,7 +2101,7 @@ mod tests {
         }
 
         eprintln!(
-            "zero-copy Arc<str> fan-out: {} txs x {} clients ({} frames) in {:.2} ms",
+            "zero-copy fan-out: {} txs x {} clients ({} frames) in {:.2} ms",
             TX_COUNT,
             SUBSCRIBERS,
             TX_COUNT * SUBSCRIBERS,

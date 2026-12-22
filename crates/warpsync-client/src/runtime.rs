@@ -3843,7 +3843,9 @@ async fn run_session(
     // 2. Establish WebSocket connection with timeout.
     ensure_rustls_provider();
     let ws_url = normalize_ws_url(&ctx.config.ws_url);
-    let connect_fut = tokio_tungstenite::connect_async(&ws_url);
+    // Edits are small and frequent, so send each at once rather than wait to fill a packet.
+    let disable_nagle = true;
+    let connect_fut = tokio_tungstenite::connect_async_with_config(&ws_url, None, disable_nagle);
     let ws_stream = tokio::select! {
         biased;
         _ = ctx.stop.wait() => return SessionOutcome::Shutdown,

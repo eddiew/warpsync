@@ -68,9 +68,9 @@ jobs:
         if: ${{ !cancelled() && matrix.tool == 'perf' }}
         working-directory: benchmarks/soak/out
         run: |
-          echo "=== self"; sudo perf report -i perf.data --no-children -g none --percent-limit 0.6 --stdio 2>/dev/null | grep -v '^#' | head -60
-          echo "=== inclusive"; sudo perf report -i perf.data --children -g none --percent-limit 2 --stdio 2>/dev/null | grep -E 'warpsync|tokio_postgres|serde|yrs' | head -60
-          echo "=== callers of memcpy"; sudo perf report -i perf.data --no-children -g caller,0.5,callee --symbol-filter=memmove --stdio 2>/dev/null | grep -v '^#' | head -80
+          echo "=== self"; sudo perf report -f -i perf.data --no-children -g none --percent-limit 0.6 --stdio 2>/dev/null | grep -v '^#' | head -60
+          echo "=== inclusive"; sudo perf report -f -i perf.data --children -g none --percent-limit 2 --stdio 2>/dev/null | grep -E 'warpsync|tokio_postgres|serde|yrs' | head -60
+          echo "=== callers of memcpy"; sudo perf report -f -i perf.data --no-children -g caller,0.5,callee --symbol-filter=memmove --stdio 2>/dev/null | grep -v '^#' | head -80
 
       - name: Report heap
         if: ${{ !cancelled() && matrix.tool == 'heaptrack' }}
