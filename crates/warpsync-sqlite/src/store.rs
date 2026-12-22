@@ -110,6 +110,9 @@ pub struct ApplyOutcome {
     pub dirty_tables: BTreeSet<String>,
     /// Whether any durable store state changed.
     pub changed: bool,
+    /// Client request IDs confirmed as committed into local SQLite by this frame or batch
+    /// (from incoming `Tx.request_id` or `SnapshotEnd.settled_request_ids`).
+    pub settled_request_ids: Vec<RequestId>,
 }
 
 /// Result of executing a local SQL statement or batch against co-located non-synced tables.
@@ -979,6 +982,7 @@ impl SqliteClientStore {
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
+            settled_request_ids: Vec::new(),
         })
     }
 
@@ -1143,6 +1147,7 @@ impl SqliteClientStore {
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
+            settled_request_ids: Vec::new(),
         })
     }
 
@@ -1156,6 +1161,9 @@ impl SqliteClientStore {
             let outcome = self.apply_frame(frame)?;
             combined.changed |= outcome.changed;
             combined.dirty_tables.extend(outcome.dirty_tables);
+            combined
+                .settled_request_ids
+                .extend(outcome.settled_request_ids);
         }
         Ok(combined)
     }
@@ -1293,6 +1301,7 @@ impl SqliteClientStore {
         Ok(ApplyOutcome {
             dirty_tables,
             changed,
+            settled_request_ids: Vec::new(),
         })
     }
 
@@ -1553,6 +1562,7 @@ impl SqliteClientStore {
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
+            settled_request_ids,
         })
     }
 
@@ -1658,6 +1668,7 @@ impl SqliteClientStore {
             return Ok(ApplyOutcome {
                 dirty_tables,
                 changed: true,
+                settled_request_ids: committed_tx.request_id.into_iter().collect(),
             });
         }
 
@@ -1763,6 +1774,7 @@ impl SqliteClientStore {
         Ok(ApplyOutcome {
             dirty_tables,
             changed: true,
+            settled_request_ids: committed_tx.request_id.into_iter().collect(),
         })
     }
 
@@ -1852,6 +1864,7 @@ impl SqliteClientStore {
                 || had_pending
                 || !dirty_tables.is_empty(),
             dirty_tables,
+            settled_request_ids: Vec::new(),
         })
     }
 
@@ -1877,6 +1890,7 @@ impl SqliteClientStore {
         Ok(ApplyOutcome {
             dirty_tables: BTreeSet::new(),
             changed: true,
+            settled_request_ids: Vec::new(),
         })
     }
 

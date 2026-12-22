@@ -5,7 +5,7 @@ use crate::token::TokenProvider;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -32,6 +32,73 @@ use warpsync_sqlite::{
 const MAX_TIMER_CHUNK_MS: u64 = 86_400_000; // 24h chunk to avoid Instant overflow
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const TABLE_CHANGE_CHANNEL_CAPACITY: usize = 64;
+const MAX_TRACKED_SETTLED_REQUESTS: usize = 4_096;
+
+struct SettledRequestRing {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+    generation: u64,
+}
+
+struct SettledRequestTracker {
+    ring: StdMutex<SettledRequestRing>,
+    tx: watch::Sender<u64>,
+}
+
+impl SettledRequestTracker {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(0u64);
+        Self {
+            ring: StdMutex::new(SettledRequestRing {
+                order: VecDeque::new(),
+                set: HashSet::new(),
+                generation: 0,
+            }),
+            tx,
+        }
+    }
+
+    fn record(&self, ids: &[RequestId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let next_gen = {
+            let mut ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+            let mut added = false;
+            for rid in ids {
+                if ring.set.insert(rid.0.clone()) {
+                    ring.order.push_back(rid.0.clone());
+                    added = true;
+                }
+            }
+            while ring.order.len() > MAX_TRACKED_SETTLED_REQUESTS {
+                if let Some(oldest) = ring.order.pop_front() {
+                    ring.set.remove(&oldest);
+                }
+            }
+            if !added {
+                return;
+            }
+            ring.generation = ring.generation.wrapping_add(1);
+            ring.generation
+        };
+        let _ = self.tx.send(next_gen);
+    }
+
+    fn is_settled(&self, request_id: &str) -> bool {
+        let ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+        ring.set.contains(request_id)
+    }
+
+    fn all_settled(&self, request_ids: &[String]) -> bool {
+        let ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+        request_ids.iter().all(|id| ring.set.contains(id.as_str()))
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+}
 
 /// Default number of concurrent read-only WAL SQLite connections opened for file-backed DBs.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -1340,11 +1407,15 @@ fn release_channel_handle(inner: &ClientInner, channel: &str, handle_id: u64) {
 
 struct SqliteActor {
     reactive: ReactiveSqliteClient,
+    settled_requests: Arc<SettledRequestTracker>,
 }
 
 impl SqliteActor {
-    fn new(reactive: ReactiveSqliteClient) -> Self {
-        Self { reactive }
+    fn new(reactive: ReactiveSqliteClient, settled_requests: Arc<SettledRequestTracker>) -> Self {
+        Self {
+            reactive,
+            settled_requests,
+        }
     }
 
     fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
@@ -1656,7 +1727,10 @@ impl SqliteActor {
                     let res = self
                         .reactive
                         .apply_frame(frame)
-                        .and_then(|_| self.reactive.pending_count())
+                        .and_then(|outcome| {
+                            self.settled_requests.record(&outcome.settled_request_ids);
+                            self.reactive.pending_count()
+                        })
                         .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
@@ -1665,7 +1739,10 @@ impl SqliteActor {
                     let res = self
                         .reactive
                         .apply_frames_batch(frames)
-                        .and_then(|_| self.reactive.pending_count())
+                        .and_then(|outcome| {
+                            self.settled_requests.record(&outcome.settled_request_ids);
+                            self.reactive.pending_count()
+                        })
                         .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
@@ -2300,6 +2377,7 @@ struct ClientInner {
     runtime_handle: tokio::runtime::Handle,
     status_tx: watch::Sender<SyncStatus>,
     shutdown_tx: watch::Sender<bool>,
+    settled_requests: Arc<SettledRequestTracker>,
     send_queue: SendQueue,
     supervisor: AsyncMutex<Option<ActiveSupervisor>>,
     actor_handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
@@ -2335,6 +2413,8 @@ impl WarpSyncClient {
     /// Local queries, local writes, reactive subscriptions, and interactive transactions work
     /// immediately while offline. Call [`Self::connect_sync`] to attach live WebSocket sync.
     pub async fn open_local(config: LocalClientConfig) -> Result<Self, ClientError> {
+        let settled_requests = Arc::new(SettledRequestTracker::new());
+        let actor_settled_requests = Arc::clone(&settled_requests);
         let (actor_tx, actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
         let (init_tx, init_rx) = oneshot::channel::<Result<usize, ClientError>>();
 
@@ -2377,7 +2457,7 @@ impl WarpSyncClient {
                 };
                 let reactive = ReactiveSqliteClient::new(store);
                 let _ = init_tx.send(Ok(initial_pending));
-                SqliteActor::new(reactive).run(actor_rx);
+                SqliteActor::new(reactive, actor_settled_requests).run(actor_rx);
             })
             .map_err(|err| {
                 ClientError::Transport(format!("failed to spawn sqlite actor thread: {err}"))
@@ -2457,6 +2537,7 @@ impl WarpSyncClient {
                 runtime_handle,
                 status_tx,
                 shutdown_tx,
+                settled_requests,
                 send_queue: SendQueue::new(),
                 supervisor: AsyncMutex::new(None),
                 actor_handle: StdMutex::new(Some(actor_join)),
@@ -3344,6 +3425,61 @@ impl WarpSyncClient {
                     if st.connected && st.synced_slices.iter().any(|s| s == slice) {
                         return Ok(());
                     }
+                }
+                tokio::select! {
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return Err(ClientError::Closed);
+                        }
+                    }
+                }
+            }
+        };
+
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(res) => res,
+            Err(_) => Err(ClientError::Timeout),
+        }
+    }
+
+    /// Returns `true` if `request_id` has recently been observed as committed into local SQLite
+    /// (via an incoming `Tx` delta or `SnapshotEnd.settled_request_ids`).
+    pub fn is_request_settled(&self, request_id: &str) -> bool {
+        self.inner.settled_requests.is_settled(request_id)
+    }
+
+    /// Waits until every request ID in `request_ids` has been observed as committed into local
+    /// SQLite (via incoming `Tx` deltas or `SnapshotEnd.settled_request_ids`), returning
+    /// `Err(ClientError::Timeout)` on deadline or `Err(ClientError::Closed)` if the client shuts down.
+    pub async fn wait_for_requests(
+        &self,
+        request_ids: &[String],
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        if request_ids.is_empty() {
+            return Ok(());
+        }
+        if self.inner.is_shutdown.load(Ordering::Acquire) {
+            return Err(ClientError::Closed);
+        }
+        if self.inner.settled_requests.all_settled(request_ids) {
+            return Ok(());
+        }
+        let mut rx = self.inner.settled_requests.subscribe();
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let fut = async {
+            loop {
+                if *shutdown_rx.borrow() {
+                    return Err(ClientError::Closed);
+                }
+                let _ = rx.borrow_and_update();
+                if self.inner.settled_requests.all_settled(request_ids) {
+                    return Ok(());
                 }
                 tokio::select! {
                     res = rx.changed() => {

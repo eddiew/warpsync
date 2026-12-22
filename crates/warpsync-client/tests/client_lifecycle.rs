@@ -2914,3 +2914,109 @@ async fn send_queue_hands_out_one_at_a_time_retries_and_settles() {
     assert!(matches!(waiter.await.unwrap(), Err(ClientError::Closed)));
     server.shutdown(&["send-order"]).await;
 }
+
+#[tokio::test]
+async fn wait_for_requests_observes_snapshot_and_live_deltas() {
+    let dir = TempDir::new().unwrap();
+    let slice = SliceId::new("workspace:req-obs");
+    let adapter = SyncSourceAdapter::in_memory();
+    let snap_req = RequestId::new("req-from-snapshot");
+    let live_req = RequestId::new("req-from-live-delta");
+
+    // Commit one request before the client connects so it arrives via SnapshotEnd.settled_request_ids.
+    adapter.write().commit_immediate(
+        slice.clone(),
+        Some(snap_req.clone()),
+        vec![RowOp::Upsert {
+            table: "tasks".to_string(),
+            id: "t1".to_string(),
+            row: task_row("t1", "From snapshot", false),
+        }],
+    );
+
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start(
+        "127.0.0.1:0".parse().unwrap(),
+        adapter.clone(),
+        auth.clone(),
+    )
+    .await;
+    let token = auth
+        .sign_for_duration("user-req-obs", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![slice.clone()]));
+
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(dir.path().join("req_obs.sqlite")),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap();
+
+    // Empty request list returns immediately.
+    client
+        .wait_for_requests(&[], Duration::from_millis(50))
+        .await
+        .unwrap();
+    assert!(!client.is_request_settled(&snap_req.0));
+
+    let mut sync_cfg = SyncSessionConfig::new(server.ws_url(), "req-obs-client", token_provider);
+    sync_cfg.initial_slices = vec![slice.clone()];
+    client.connect_sync(sync_cfg).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    // Snapshot settled request is already recorded and returns immediately.
+    assert!(client.is_request_settled(&snap_req.0));
+    client
+        .wait_for_requests(std::slice::from_ref(&snap_req.0), Duration::from_millis(100))
+        .await
+        .unwrap();
+
+    // Unknown request times out cleanly.
+    assert!(matches!(
+        client
+            .wait_for_requests(&["req-never".to_string()], Duration::from_millis(60))
+            .await,
+        Err(ClientError::Timeout)
+    ));
+
+    // Wait for a live delta request ID that arrives asynchronously (without using mutate_optimistic).
+    let waiter = tokio::spawn({
+        let client = client.clone();
+        let req_id = live_req.0.clone();
+        async move {
+            client
+                .wait_for_requests(&[req_id], Duration::from_secs(5))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    adapter.write().commit_immediate(
+        slice.clone(),
+        Some(live_req.clone()),
+        vec![RowOp::Upsert {
+            table: "tasks".to_string(),
+            id: "t2".to_string(),
+            row: task_row("t2", "From live delta", false),
+        }],
+    );
+    waiter.await.unwrap().unwrap();
+    assert!(client.is_request_settled(&live_req.0));
+    assert_eq!(title_of(&client, "t2").await, json!("From live delta"));
+
+    // Waiting request returns Closed on shutdown.
+    let closed_waiter = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .wait_for_requests(&["req-after-close".to_string()], Duration::from_secs(5))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    client.shutdown().await.unwrap();
+    assert!(matches!(closed_waiter.await.unwrap(), Err(ClientError::Closed)));
+    server.shutdown(&["req-obs-client"]).await;
+}

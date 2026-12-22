@@ -1694,6 +1694,11 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func executeUncheckedMany(sql: String, paramRowsJson: String) throws  -> MobileLocalWriteResult
     
     /**
+     * Returns `true` if `request_id` has recently been observed as committed into local SQLite.
+     */
+    func isRequestSettled(requestId: String)  -> Bool
+    
+    /**
      * Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
      * to `observer`.
      */
@@ -1817,6 +1822,12 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
      * Waits until every desired granted slice with `priority <= max_priority` has finished syncing.
      */
     func waitForPriority(maxPriority: UInt8, timeoutMs: UInt64) throws 
+    
+    /**
+     * Waits until every request ID in `request_ids` has been observed as committed into local
+     * SQLite (via incoming `Tx` deltas or `SnapshotEnd.settled_request_ids`).
+     */
+    func waitForRequests(requestIds: [String], timeoutMs: UInt64) throws 
     
     /**
      * Waits until `slice` has finished syncing on the current connection.
@@ -2067,6 +2078,17 @@ open func executeUncheckedMany(sql: String, paramRowsJson: String)throws  -> Mob
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(self.uniffiClonePointer(),
         FfiConverterString.lower(sql),
         FfiConverterString.lower(paramRowsJson),$0
+    )
+})
+}
+    
+    /**
+     * Returns `true` if `request_id` has recently been observed as committed into local SQLite.
+     */
+open func isRequestSettled(requestId: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_is_request_settled(self.uniffiClonePointer(),
+        FfiConverterString.lower(requestId),$0
     )
 })
 }
@@ -2327,6 +2349,18 @@ open func updateToken(token: String, slices: [String]) {try! rustCall() {
 open func waitForPriority(maxPriority: UInt8, timeoutMs: UInt64)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_priority(self.uniffiClonePointer(),
         FfiConverterUInt8.lower(maxPriority),
+        FfiConverterUInt64.lower(timeoutMs),$0
+    )
+}
+}
+    
+    /**
+     * Waits until every request ID in `request_ids` has been observed as committed into local
+     * SQLite (via incoming `Tx` deltas or `SnapshotEnd.settled_request_ids`).
+     */
+open func waitForRequests(requestIds: [String], timeoutMs: UInt64)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_requests(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(requestIds),
         FfiConverterUInt64.lower(timeoutMs),$0
     )
 }
@@ -3916,6 +3950,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many() != 33440) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_is_request_settled() != 34735) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel() != 41191) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3980,6 +4017,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_priority() != 46) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_requests() != 33733) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_slice() != 3573) {

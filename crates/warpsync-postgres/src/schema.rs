@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS sync_settled_requests (
 CREATE INDEX IF NOT EXISTS idx_sync_settled_requests_slice_xid
     ON sync_settled_requests (slice, xid);
 
+CREATE INDEX IF NOT EXISTS idx_sync_settled_requests_created_at
+    ON sync_settled_requests (created_at);
+
 CREATE TABLE IF NOT EXISTS sync_trigger_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

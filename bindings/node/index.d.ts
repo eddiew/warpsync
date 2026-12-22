@@ -270,6 +270,8 @@ export declare class NativeWarpSyncClient {
   updateToken(token: string, slices: string[]): Promise<void>;
   waitSynced(timeoutMs?: number | null): Promise<void>;
   waitForSlice(slice: string, timeoutMs?: number | null): Promise<void>;
+  waitForRequests(requestIds: string[], timeoutMs?: number | null): Promise<void>;
+  isRequestSettled(requestId: string): boolean;
   waitForPriority(maxPriority: number, timeoutMs?: number | null): Promise<void>;
   subscribeSlice(
     slice: string,
@@ -331,6 +333,8 @@ export declare class WarpSyncClient {
   updateToken(token: string, slices: string[]): Promise<void>;
   waitSynced(timeoutMs?: number): Promise<void>;
   waitForSlice(slice: string, timeoutMs?: number): Promise<void>;
+  waitForRequests(requestIds: string[], timeoutMs?: number): Promise<void>;
+  isRequestSettled(requestId: string): boolean;
   waitForPriority(maxPriority: number, timeoutMs?: number): Promise<void>;
   subscribeSlice(
     slice: string,

@@ -1059,6 +1059,23 @@ impl WarpSyncMobileClient {
             .map_err(client_err)
     }
 
+    /// Waits until every request ID in `request_ids` has been observed as committed into local
+    /// SQLite (via incoming `Tx` deltas or `SnapshotEnd.settled_request_ids`).
+    pub fn wait_for_requests(
+        &self,
+        request_ids: Vec<String>,
+        timeout_ms: u64,
+    ) -> Result<(), MobileSyncError> {
+        let timeout = Duration::from_millis(timeout_ms);
+        self.block_on(self.client.wait_for_requests(&request_ids, timeout))
+            .map_err(client_err)
+    }
+
+    /// Returns `true` if `request_id` has recently been observed as committed into local SQLite.
+    pub fn is_request_settled(&self, request_id: String) -> bool {
+        self.client.is_request_settled(&request_id)
+    }
+
     /// Waits until every desired granted slice with `priority <= max_priority` has finished syncing.
     pub fn wait_for_priority(
         &self,

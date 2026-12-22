@@ -960,6 +960,10 @@ internal open class UniffiVTableCallbackInterfaceTableChangeObserver(
 
 
 
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1085,6 +1089,8 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramRowsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_is_request_settled(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_join_channel(`ptr`: Pointer,`channel`: RustBuffer.ByValue,`metaJson`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_mutate(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`slice`: RustBuffer.ByValue,`opsJson`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1128,6 +1134,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_update_token(`ptr`: Pointer,`token`: RustBuffer.ByValue,`slices`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_priority(`ptr`: Pointer,`maxPriority`: Byte,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_requests(`ptr`: Pointer,`requestIds`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1323,6 +1331,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_is_request_settled(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_mutate(
@@ -1366,6 +1376,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_update_token(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_priority(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_requests(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_slice(
     ): Short
@@ -1513,6 +1525,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_execute_unchecked_many() != 33440.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_is_request_settled() != 34735.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_join_channel() != 41191.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1577,6 +1592,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_priority() != 46.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_requests() != 33733.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_slice() != 3573.toShort()) {
@@ -3914,6 +3932,11 @@ public interface WarpSyncMobileClientInterface {
     fun `executeUncheckedMany`(`sql`: kotlin.String, `paramRowsJson`: kotlin.String): MobileLocalWriteResult
     
     /**
+     * Returns `true` if `request_id` has recently been observed as committed into local SQLite.
+     */
+    fun `isRequestSettled`(`requestId`: kotlin.String): kotlin.Boolean
+    
+    /**
      * Joins a multiplexed binary channel on the existing WarpSync WebSocket and forwards events
      * to `observer`.
      */
@@ -4037,6 +4060,12 @@ public interface WarpSyncMobileClientInterface {
      * Waits until every desired granted slice with `priority <= max_priority` has finished syncing.
      */
     fun `waitForPriority`(`maxPriority`: kotlin.UByte, `timeoutMs`: kotlin.ULong)
+    
+    /**
+     * Waits until every request ID in `request_ids` has been observed as committed into local
+     * SQLite (via incoming `Tx` deltas or `SnapshotEnd.settled_request_ids`).
+     */
+    fun `waitForRequests`(`requestIds`: List<kotlin.String>, `timeoutMs`: kotlin.ULong)
     
     /**
      * Waits until `slice` has finished syncing on the current connection.
@@ -4360,6 +4389,21 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_execute_unchecked_many(
         it, FfiConverterString.lower(`sql`),FfiConverterString.lower(`paramRowsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns `true` if `request_id` has recently been observed as committed into local SQLite.
+     */override fun `isRequestSettled`(`requestId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_is_request_settled(
+        it, FfiConverterString.lower(`requestId`),_status)
 }
     }
     )
@@ -4716,6 +4760,22 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_priority(
         it, FfiConverterUByte.lower(`maxPriority`),FfiConverterULong.lower(`timeoutMs`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Waits until every request ID in `request_ids` has been observed as committed into local
+     * SQLite (via incoming `Tx` deltas or `SnapshotEnd.settled_request_ids`).
+     */
+    @Throws(MobileSyncException::class)override fun `waitForRequests`(`requestIds`: List<kotlin.String>, `timeoutMs`: kotlin.ULong)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_requests(
+        it, FfiConverterSequenceString.lower(`requestIds`),FfiConverterULong.lower(`timeoutMs`),_status)
 }
     }
     

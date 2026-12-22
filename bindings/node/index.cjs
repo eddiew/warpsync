@@ -299,6 +299,25 @@ class WarpSyncClient {
   }
 
   /**
+   * Waits until every request ID in `requestIds` has been observed as committed into local SQLite.
+   * @param {string[]} requestIds
+   * @param {number} [timeoutMs]
+   * @returns {Promise<void>}
+   */
+  waitForRequests(requestIds, timeoutMs) {
+    return this._native.waitForRequests(requestIds, timeoutMs ?? null);
+  }
+
+  /**
+   * Returns `true` if `requestId` has recently been observed as committed into local SQLite.
+   * @param {string} requestId
+   * @returns {boolean}
+   */
+  isRequestSettled(requestId) {
+    return this._native.isRequestSettled(requestId);
+  }
+
+  /**
    * Waits until every currently desired granted slice with `priority <= maxPriority` has synced.
    * @param {number} maxPriority
    * @param {number} [timeoutMs]
