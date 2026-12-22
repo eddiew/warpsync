@@ -21,9 +21,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { version: baseline, tool: perf }
-          - { version: head, tool: perf }
-          - { version: head, tool: heaptrack }
+          - { version: baseline, tool: perf, cycles: 4 }
+          # Long enough to tell a slow leak from an allocator that is still warming up.
+          - { version: head, tool: perf, cycles: 12 }
+          - { version: head, tool: heaptrack, cycles: 4 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,6 +61,8 @@ jobs:
         working-directory: ${{ runner.temp }}/build
 
       - name: Soak
+        env:
+          CYCLES: ${{ matrix.cycles }}
         run: |
           npm install --prefix benchmarks/soak --no-audit --no-fund --silent
           benchmarks/soak/run.sh ${{ matrix.tool }} "$RUNNER_TEMP/build/target/release/warpsync-server"
