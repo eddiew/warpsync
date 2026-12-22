@@ -247,16 +247,7 @@ impl PostgresChangeSource {
     /// Prunes historical rows from `sync_revocations` older than `max_age_secs` seconds.
     pub async fn prune_revocations_older_than(&self, max_age_secs: i64) -> Result<u64, SourceError> {
         let client = self.pool.get().await.map_err(PgSyncError::from)?;
-        let secs = max_age_secs as f64;
-        let deleted = client
-            .execute(
-                "DELETE FROM sync_revocations \
-                 WHERE created_at < now() - make_interval(secs => $1::double precision)",
-                &[&secs],
-            )
-            .await
-            .map_err(PgSyncError::from)?;
-        Ok(deleted)
+        prune_revocations_on(&**client, max_age_secs).await
     }
 
     /// Emits `pg_notify('warpsync_wakeup', '')` to nudge the active publisher leader (e.g. when
@@ -270,17 +261,24 @@ impl PostgresChangeSource {
         Ok(())
     }
 
-    /// Attempts to run one retention-pruning pass while holding `ADVISORY_LOCK_PRUNE`.
+    /// Attempts to run one retention-pruning pass while holding `ADVISORY_LOCK_PRUNE` scoped to a
+    /// single transaction (`pg_try_advisory_xact_lock`).
     ///
     /// Returns `Ok(None)` immediately without blocking if another HA node is already pruning.
+    /// Using a transaction-scoped advisory lock guarantees the lock is released automatically on
+    /// commit, rollback, error, or dropped future, and works cleanly behind transaction poolers.
     pub async fn try_prune_cycle_locked(
         &self,
         outbox_retention_secs: Option<i64>,
         settled_request_retention_secs: Option<i64>,
     ) -> Result<Option<(Option<u64>, u64, u64)>, SourceError> {
-        let client = self.pool.get().await.map_err(PgSyncError::from)?;
-        let acquired: bool = client
-            .query_one("SELECT pg_try_advisory_lock($1)", &[&ADVISORY_LOCK_PRUNE])
+        let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(PgSyncError::from)?;
+        let acquired: bool = tx
+            .query_one("SELECT pg_try_advisory_xact_lock($1)", &[&ADVISORY_LOCK_PRUNE])
             .await
             .map_err(PgSyncError::from)?
             .get(0);
@@ -288,30 +286,24 @@ impl PostgresChangeSource {
             return Ok(None);
         }
 
-        let res = async {
-            let floor = match outbox_retention_secs {
-                Some(secs) => self.prune_older_than(secs).await?,
-                None => None,
-            };
-            let settled = match settled_request_retention_secs {
-                Some(secs) => self.prune_settled_requests_older_than(secs).await?,
-                None => 0,
-            };
-            let rev_secs = outbox_retention_secs
-                .or(settled_request_retention_secs)
-                .map(|s| s.max(3600));
-            let revocations = match rev_secs {
-                Some(secs) => self.prune_revocations_older_than(secs).await?,
-                None => 0,
-            };
-            Ok((floor, settled, revocations))
-        }
-        .await;
+        let floor = match outbox_retention_secs {
+            Some(secs) => prune_older_than_on_tx(&tx, secs).await?,
+            None => None,
+        };
+        let settled = match settled_request_retention_secs {
+            Some(secs) => prune_settled_requests_on(&*tx, secs).await?,
+            None => 0,
+        };
+        let rev_secs = outbox_retention_secs
+            .or(settled_request_retention_secs)
+            .map(|s| s.max(3600));
+        let revocations = match rev_secs {
+            Some(secs) => prune_revocations_on(&*tx, secs).await?,
+            None => 0,
+        };
 
-        let _ = client
-            .execute("SELECT pg_advisory_unlock($1)", &[&ADVISORY_LOCK_PRUNE])
-            .await;
-        res.map(Some)
+        tx.commit().await.map_err(PgSyncError::from)?;
+        Ok(Some((floor, settled, revocations)))
     }
 
     /// Atomically prunes `sync_outbox` entries up to `effective_floor = min(target_cursor, last_published_seq)`
@@ -325,45 +317,7 @@ impl PostgresChangeSource {
             .transaction()
             .await
             .map_err(PgSyncError::from)?;
-
-        // Publish any committable rows behind current xmin before inspecting last_published_seq.
-        tx.query_one("SELECT warpsync_publish_outbox()", &[])
-            .await
-            .map_err(PgSyncError::from)?;
-
-        // Serialize concurrent pruners on the singleton metadata row.
-        let meta_row = tx
-            .query_one(
-                "SELECT retention_floor, last_published_seq \
-                 FROM sync_outbox_meta \
-                 WHERE id = 1 \
-                 FOR UPDATE",
-                &[],
-            )
-            .await
-            .map_err(PgSyncError::from)?;
-
-        let _current_floor = i64_to_u64(meta_row.get(0), "retention_floor")?;
-        let last_published = i64_to_u64(meta_row.get(1), "last_published_seq")?;
-        let effective_floor = target_cursor.min(last_published);
-        let floor_i64 = u64_to_i64(effective_floor, "effective_floor")?;
-
-        tx.execute(
-            "DELETE FROM sync_outbox WHERE published_seq IS NOT NULL AND published_seq <= $1",
-            &[&floor_i64],
-        )
-        .await
-        .map_err(PgSyncError::from)?;
-
-        tx.execute(
-            "UPDATE sync_outbox_meta \
-             SET retention_floor = GREATEST(retention_floor, $1) \
-             WHERE id = 1",
-            &[&floor_i64],
-        )
-        .await
-        .map_err(PgSyncError::from)?;
-
+        let effective_floor = prune_up_to_on_tx(&tx, target_cursor, true).await?;
         tx.commit().await.map_err(PgSyncError::from)?;
         Ok(effective_floor)
     }
@@ -374,31 +328,14 @@ impl PostgresChangeSource {
     /// [`Self::prune_up_to`] so `retention_floor` is updated atomically and never overtakes
     /// unpublished or in-flight transactions. Returns `Ok(None)` when no outbox rows qualify.
     pub async fn prune_older_than(&self, max_age_secs: i64) -> Result<Option<u64>, SourceError> {
-        let client = self.pool.get().await.map_err(PgSyncError::from)?;
-        client
-            .query_one("SELECT warpsync_publish_outbox()", &[])
+        let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let tx = client
+            .transaction()
             .await
             .map_err(PgSyncError::from)?;
-        let secs = max_age_secs as f64;
-        let row = client
-            .query_one(
-                "SELECT MAX(published_seq) \
-                 FROM sync_outbox \
-                 WHERE published_seq IS NOT NULL \
-                   AND created_at < now() - make_interval(secs => $1::double precision)",
-                &[&secs],
-            )
-            .await
-            .map_err(PgSyncError::from)?;
-        let maybe_max_seq: Option<i64> = row.get(0);
-        match maybe_max_seq {
-            Some(max_seq) => {
-                let target_cursor = i64_to_u64(max_seq, "target_cursor")?;
-                let effective_floor = self.prune_up_to(target_cursor).await?;
-                Ok(Some(effective_floor))
-            }
-            None => Ok(None),
-        }
+        let effective_floor = prune_older_than_on_tx(&tx, max_age_secs).await?;
+        tx.commit().await.map_err(PgSyncError::from)?;
+        Ok(effective_floor)
     }
 
     /// Deletes rows from `sync_settled_requests` older than `max_age_secs` seconds whose `xid`
@@ -408,17 +345,7 @@ impl PostgresChangeSource {
         max_age_secs: i64,
     ) -> Result<u64, SourceError> {
         let client = self.pool.get().await.map_err(PgSyncError::from)?;
-        let secs = max_age_secs as f64;
-        let deleted = client
-            .execute(
-                "DELETE FROM sync_settled_requests \
-                 WHERE created_at < now() - make_interval(secs => $1::double precision) \
-                   AND xid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
-                &[&secs],
-            )
-            .await
-            .map_err(PgSyncError::from)?;
-        Ok(deleted)
+        prune_settled_requests_on(&**client, max_age_secs).await
     }
 
     /// Executes a lightweight `SELECT 1` liveness/readiness check against the Postgres pool.
@@ -646,6 +573,116 @@ impl AsyncChangeSource for PostgresChangeSource {
     ) -> BoxFuture<'a, Result<(Cursor, Vec<CommittedTx>), SourceError>> {
         Box::pin(self.tail_committed_impl(after_watermark, limit))
     }
+}
+
+async fn prune_up_to_on_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    target_cursor: u64,
+    publish_outbox: bool,
+) -> Result<u64, SourceError> {
+    if publish_outbox {
+        // Publish any committable rows behind current xmin before inspecting last_published_seq.
+        tx.query_one("SELECT warpsync_publish_outbox()", &[])
+            .await
+            .map_err(PgSyncError::from)?;
+    }
+
+    // Serialize concurrent pruners on the singleton metadata row.
+    let meta_row = tx
+        .query_one(
+            "SELECT retention_floor, last_published_seq \
+             FROM sync_outbox_meta \
+             WHERE id = 1 \
+             FOR UPDATE",
+            &[],
+        )
+        .await
+        .map_err(PgSyncError::from)?;
+
+    let _current_floor = i64_to_u64(meta_row.get(0), "retention_floor")?;
+    let last_published = i64_to_u64(meta_row.get(1), "last_published_seq")?;
+    let effective_floor = target_cursor.min(last_published);
+    let floor_i64 = u64_to_i64(effective_floor, "effective_floor")?;
+
+    tx.execute(
+        "DELETE FROM sync_outbox WHERE published_seq IS NOT NULL AND published_seq <= $1",
+        &[&floor_i64],
+    )
+    .await
+    .map_err(PgSyncError::from)?;
+
+    tx.execute(
+        "UPDATE sync_outbox_meta \
+         SET retention_floor = GREATEST(retention_floor, $1) \
+         WHERE id = 1",
+        &[&floor_i64],
+    )
+    .await
+    .map_err(PgSyncError::from)?;
+
+    Ok(effective_floor)
+}
+
+async fn prune_older_than_on_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    max_age_secs: i64,
+) -> Result<Option<u64>, SourceError> {
+    tx.query_one("SELECT warpsync_publish_outbox()", &[])
+        .await
+        .map_err(PgSyncError::from)?;
+    let secs = max_age_secs as f64;
+    let row = tx
+        .query_one(
+            "SELECT MAX(published_seq) \
+             FROM sync_outbox \
+             WHERE published_seq IS NOT NULL \
+               AND created_at < now() - make_interval(secs => $1::double precision)",
+            &[&secs],
+        )
+        .await
+        .map_err(PgSyncError::from)?;
+    let maybe_max_seq: Option<i64> = row.get(0);
+    match maybe_max_seq {
+        Some(max_seq) => {
+            let target_cursor = i64_to_u64(max_seq, "target_cursor")?;
+            let effective_floor = prune_up_to_on_tx(tx, target_cursor, false).await?;
+            Ok(Some(effective_floor))
+        }
+        None => Ok(None),
+    }
+}
+
+async fn prune_settled_requests_on<C: tokio_postgres::GenericClient>(
+    client: &C,
+    max_age_secs: i64,
+) -> Result<u64, SourceError> {
+    let secs = max_age_secs as f64;
+    let deleted = client
+        .execute(
+            "DELETE FROM sync_settled_requests \
+             WHERE created_at < now() - make_interval(secs => $1::double precision) \
+               AND xid < pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
+            &[&secs],
+        )
+        .await
+        .map_err(PgSyncError::from)?;
+    Ok(deleted)
+}
+
+async fn prune_revocations_on<C: tokio_postgres::GenericClient>(
+    client: &C,
+    max_age_secs: i64,
+) -> Result<u64, SourceError> {
+    let secs = max_age_secs as f64;
+    let deleted = client
+        .execute(
+            "DELETE FROM sync_revocations \
+             WHERE created_at < now() - make_interval(secs => $1::double precision)",
+            &[&secs],
+        )
+        .await
+        .map_err(PgSyncError::from)?;
+    Ok(deleted)
 }
 
 fn decode_cte_outbox_rows(rows: Vec<tokio_postgres::Row>) -> Result<Vec<CommittedTx>, SourceError> {

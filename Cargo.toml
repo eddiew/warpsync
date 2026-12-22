@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/eddiew/warpsync"
@@ -26,14 +26,14 @@ categories = ["database"]
 
 [workspace.dependencies]
 # Internal crates. The version is what crates.io resolves; keep it equal to the workspace version.
-warpsync-protocol = { path = "crates/warpsync-protocol", version = "0.5.1" }
-warpsync-core = { path = "crates/warpsync-core", version = "0.5.1" }
-warpsync-postgres = { path = "crates/warpsync-postgres", version = "0.5.1" }
-warpsync-channels = { path = "crates/warpsync-channels", version = "0.5.1" }
-warpsync-yjs = { path = "crates/warpsync-yjs", version = "0.5.1" }
-warpsync-server = { path = "crates/warpsync-server", version = "0.5.1" }
-warpsync-sqlite = { path = "crates/warpsync-sqlite", version = "0.5.1" }
-warpsync-client = { path = "crates/warpsync-client", version = "0.5.1" }
+warpsync-protocol = { path = "crates/warpsync-protocol", version = "0.5.2" }
+warpsync-core = { path = "crates/warpsync-core", version = "0.5.2" }
+warpsync-postgres = { path = "crates/warpsync-postgres", version = "0.5.2" }
+warpsync-channels = { path = "crates/warpsync-channels", version = "0.5.2" }
+warpsync-yjs = { path = "crates/warpsync-yjs", version = "0.5.2" }
+warpsync-server = { path = "crates/warpsync-server", version = "0.5.2" }
+warpsync-sqlite = { path = "crates/warpsync-sqlite", version = "0.5.2" }
+warpsync-client = { path = "crates/warpsync-client", version = "0.5.2" }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

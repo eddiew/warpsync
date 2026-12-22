@@ -1363,9 +1363,9 @@ fn send_channel_binary_inner(
     kind: u8,
     payload: &[u8],
 ) -> Result<(), ClientError> {
-    if inner.is_shutdown.load(Ordering::Acquire) {
-        return Err(ClientError::Closed);
-    }
+    let Some(tx) = inner.active_control_tx()? else {
+        return Err(ClientError::Transport("sync session is not connected".into()));
+    };
     let channel_id = inner
         .channel_manager
         .lock()
@@ -1375,14 +1375,6 @@ fn send_channel_binary_inner(
             ClientError::Transport(format!("channel {channel:?} is not currently joined"))
         })?;
     let encoded = encode_channel_frame(channel_id, kind, payload);
-    let tx_opt = inner
-        .active_control_tx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let Some(tx) = tx_opt else {
-        return Err(ClientError::Transport("sync session is not connected".into()));
-    };
     tx.send(SupervisorControl::ChannelBinary(encoded))
         .map_err(|_| ClientError::Transport("sync session closed".into()))
 }
@@ -1394,12 +1386,7 @@ fn release_channel_handle(inner: &ClientInner, channel: &str, handle_id: u64) {
         .unwrap_or_else(|p| p.into_inner())
         .unregister(channel, handle_id);
     if let Some(channel_id) = leave_id {
-        let tx_opt = inner
-            .active_control_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(tx) = tx_opt {
+        if let Ok(Some(tx)) = inner.active_control_tx() {
             let _ = tx.send(SupervisorControl::ChannelLeave { channel_id });
         }
     }
@@ -1797,51 +1784,6 @@ impl SqliteActor {
     }
 }
 
-/// Explicit authorization mode and server-granted slice set for an active WebSocket session.
-#[derive(Debug, Clone)]
-enum SessionGrants {
-    Capability(BTreeSet<SliceId>),
-    Identity(BTreeSet<SliceId>),
-}
-
-impl SessionGrants {
-    fn from_ready(slices_granted: &[SliceId]) -> Self {
-        let granted: BTreeSet<SliceId> = slices_granted.iter().cloned().collect();
-        if granted.is_empty() {
-            Self::Identity(granted)
-        } else {
-            Self::Capability(granted)
-        }
-    }
-
-    fn is_identity(&self) -> bool {
-        matches!(self, Self::Identity(_))
-    }
-
-    fn set(&self) -> &BTreeSet<SliceId> {
-        match self {
-            Self::Capability(s) | Self::Identity(s) => s,
-        }
-    }
-
-    fn set_mut(&mut self) -> &mut BTreeSet<SliceId> {
-        match self {
-            Self::Capability(s) | Self::Identity(s) => s,
-        }
-    }
-
-    fn contains(&self, slice: &SliceId) -> bool {
-        self.set().contains(slice)
-    }
-
-    fn allows_subscribe(&self, slice: &SliceId) -> bool {
-        match self {
-            Self::Identity(_) => true,
-            Self::Capability(s) => s.contains(slice),
-        }
-    }
-}
-
 /// Explicit per-slice wire sync lifecycle for an active session.
 #[derive(Debug)]
 enum SlicePhase {
@@ -1859,26 +1801,38 @@ enum SlicePhase {
 }
 
 struct SessionState {
-    grants: SessionGrants,
+    slice_manager: Arc<StdMutex<SliceManager>>,
     slices: BTreeMap<SliceId, SlicePhase>,
     evicted: BTreeSet<SliceId>,
 }
 
 impl SessionState {
-    fn new(slices_granted: &[SliceId]) -> Self {
+    fn new(slice_manager: Arc<StdMutex<SliceManager>>, slices_granted: &[SliceId]) -> Self {
+        slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_auth = SessionAuth::from_ready(slices_granted);
         Self {
-            grants: SessionGrants::from_ready(slices_granted),
+            slice_manager,
             slices: BTreeMap::new(),
             evicted: BTreeSet::new(),
         }
     }
 
     fn is_identity(&self) -> bool {
-        self.grants.is_identity()
+        self.slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_auth
+            .is_identity()
     }
 
     fn allows_subscribe(&self, slice: &SliceId) -> bool {
-        self.grants.allows_subscribe(slice)
+        self.slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_auth
+            .allows_subscribe(slice)
     }
 
     fn is_subscribed(&self, slice: &SliceId) -> bool {
@@ -1904,7 +1858,13 @@ impl SessionState {
     }
 
     fn mark_subscribed(&mut self, sub: &SliceSubscription) {
-        let phase = if self.grants.contains(&sub.slice) {
+        let is_granted = self
+            .slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_auth
+            .contains_granted(&sub.slice);
+        let phase = if is_granted {
             if sub.cursor.is_some() {
                 SlicePhase::CatchingUp
             } else {
@@ -1937,9 +1897,11 @@ impl SessionState {
     }
 
     fn active_granted_for_store(&self) -> Vec<SliceId> {
-        self.grants
-            .set()
-            .iter()
+        let mgr = self.slice_manager.lock().unwrap_or_else(|p| p.into_inner());
+        mgr.session_auth
+            .granted_set()
+            .into_iter()
+            .flatten()
             .filter(|s| !self.evicted.contains(*s))
             .cloned()
             .collect()
@@ -2001,8 +1963,14 @@ impl SessionState {
     }
 
     fn on_resync_required(&mut self, slice: &SliceId) {
+        let is_granted = self
+            .slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_auth
+            .contains_granted(slice);
         if let Some(phase) = self.slices.get_mut(slice) {
-            *phase = if self.grants.contains(slice) {
+            *phase = if is_granted {
                 SlicePhase::AwaitingSnapshot
             } else {
                 SlicePhase::PendingAuth {
@@ -2013,9 +1981,11 @@ impl SessionState {
     }
 
     fn on_ready(&mut self, slices_granted: Vec<SliceId>) {
-        *self.grants.set_mut() = slices_granted.into_iter().collect();
+        let mut mgr = self.slice_manager.lock().unwrap_or_else(|p| p.into_inner());
+        mgr.session_auth.on_ready(slices_granted);
         self.evicted.clear();
-        self.slices.retain(|s, _| self.grants.contains(s));
+        self.slices
+            .retain(|s, _| mgr.session_auth.contains_granted(s));
         for phase in self.slices.values_mut() {
             if let SlicePhase::PendingAuth {
                 resumed_from_cursor,
@@ -2031,41 +2001,39 @@ impl SessionState {
     }
 
     fn on_slice_revoked(&mut self, slice: &SliceId) {
-        self.grants.set_mut().remove(slice);
+        self.slice_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_auth
+            .on_slice_revoked(slice);
         self.slices.remove(slice);
         self.evicted.remove(slice);
     }
 
-    fn on_error(
-        &mut self,
-        code: &str,
-        message: &str,
-        extra_candidates: impl IntoIterator<Item = SliceId>,
-    ) -> Vec<SliceId> {
+    fn on_error(&mut self, code: &str, message: &str) {
         if !matches!(code, "forbidden_slice" | "auth_error") {
-            return Vec::new();
+            return;
         }
+        let mut mgr = self.slice_manager.lock().unwrap_or_else(|p| p.into_inner());
+        let matches_msg = |s: &SliceId, auth: &SessionAuth| {
+            !auth.contains_granted(s)
+                && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
+        };
         let mut matched: Vec<SliceId> = self
             .slices
             .keys()
-            .filter(|s| {
-                !self.grants.contains(s)
-                    && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
-            })
+            .filter(|s| matches_msg(s, &mgr.session_auth))
             .cloned()
             .collect();
-        for s in extra_candidates {
-            if !self.grants.contains(&s)
-                && (message.contains(&format!("{s:?}")) || message.contains(&s.0))
-                && !matched.contains(&s)
-            {
-                matched.push(s);
+        for s in mgr.pinned.iter().chain(mgr.entries.keys()) {
+            if matches_msg(s, &mgr.session_auth) && !matched.contains(s) {
+                matched.push(s.clone());
             }
         }
         for s in &matched {
             self.slices.remove(s);
         }
-        matched
+        mgr.session_auth.mark_rejected_all(matched);
     }
 }
 
@@ -2104,40 +2072,51 @@ impl SliceRetention {
 }
 
 /// Explicit source of pinned priority-0 slices: either the token provider's session default
-/// or an explicit list supplied via `connect_sync` / `set_slices`.
+/// or an explicit set supplied via `connect_sync` / `set_slices`.
 enum PinnedSlices {
-    SessionDefault(Vec<SliceId>),
-    Explicit(Vec<SliceId>),
+    SessionDefault(BTreeSet<SliceId>),
+    Explicit(BTreeSet<SliceId>),
 }
 
 impl Default for PinnedSlices {
     fn default() -> Self {
-        Self::SessionDefault(Vec::new())
+        Self::SessionDefault(BTreeSet::new())
     }
 }
 
 impl PinnedSlices {
-    fn as_slice(&self) -> &[SliceId] {
+    fn set(&self) -> &BTreeSet<SliceId> {
         match self {
-            Self::SessionDefault(v) | Self::Explicit(v) => v,
+            Self::SessionDefault(s) | Self::Explicit(s) => s,
         }
+    }
+
+    fn contains(&self, slice: &SliceId) -> bool {
+        self.set().contains(slice)
+    }
+
+    fn iter(&self) -> std::collections::btree_set::Iter<'_, SliceId> {
+        self.set().iter()
     }
 
     fn set_session_default(&mut self, slices: Vec<SliceId>) {
         if matches!(self, Self::SessionDefault(_)) {
-            *self = Self::SessionDefault(slices);
+            *self = Self::SessionDefault(slices.into_iter().collect());
         }
     }
 
     fn remove(&mut self, slice: &SliceId) {
         match self {
-            Self::SessionDefault(v) | Self::Explicit(v) => v.retain(|s| s != slice),
+            Self::SessionDefault(s) | Self::Explicit(s) => {
+                s.remove(slice);
+            }
         }
     }
 }
 
-/// Explicit session authorization mirror kept on [`SliceManager`] for priority-wait checks.
-#[derive(Default)]
+/// Single authoritative session authorization state shared by [`SessionState`] and
+/// [`SliceManager`] (no duplicated grant sets).
+#[derive(Debug, Default)]
 enum SessionAuth {
     #[default]
     Disconnected,
@@ -2151,35 +2130,72 @@ enum SessionAuth {
 }
 
 impl SessionAuth {
-    fn start_session(&mut self, grants: &SessionGrants) {
-        *self = match grants {
-            SessionGrants::Capability(g) => Self::Capability { granted: g.clone() },
-            SessionGrants::Identity(g) => Self::Identity {
-                granted: g.clone(),
+    fn from_ready(slices_granted: &[SliceId]) -> Self {
+        let granted: BTreeSet<SliceId> = slices_granted.iter().cloned().collect();
+        if granted.is_empty() {
+            Self::Identity {
+                granted,
                 rejected: BTreeSet::new(),
-            },
-        };
-    }
-
-    fn sync_granted(&mut self, grants: &SessionGrants) {
-        match self {
-            Self::Capability { granted } => *granted = grants.set().clone(),
-            Self::Identity { granted, rejected } => {
-                *granted = grants.set().clone();
-                for s in granted.iter() {
-                    rejected.remove(s);
-                }
             }
-            Self::Disconnected => self.start_session(grants),
+        } else {
+            Self::Capability { granted }
         }
     }
 
-    fn mark_revoked(&mut self, grants: &SessionGrants, slice: SliceId) {
+    fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity { .. })
+    }
+
+    fn granted_set(&self) -> Option<&BTreeSet<SliceId>> {
         match self {
-            Self::Capability { granted } => *granted = grants.set().clone(),
+            Self::Disconnected => None,
+            Self::Capability { granted } | Self::Identity { granted, .. } => Some(granted),
+        }
+    }
+
+    fn contains_granted(&self, slice: &SliceId) -> bool {
+        self.granted_set().is_some_and(|g| g.contains(slice))
+    }
+
+    fn allows_subscribe(&self, slice: &SliceId) -> bool {
+        match self {
+            Self::Disconnected => false,
+            Self::Identity { .. } => true,
+            Self::Capability { granted } => granted.contains(slice),
+        }
+    }
+
+    fn on_ready(&mut self, slices_granted: Vec<SliceId>) {
+        let next: BTreeSet<SliceId> = slices_granted.into_iter().collect();
+        match self {
+            Self::Capability { granted } => *granted = next,
             Self::Identity { granted, rejected } => {
-                *granted = grants.set().clone();
-                rejected.insert(slice);
+                for s in &next {
+                    rejected.remove(s);
+                }
+                *granted = next;
+            }
+            Self::Disconnected => {
+                *self = if next.is_empty() {
+                    Self::Identity {
+                        granted: next,
+                        rejected: BTreeSet::new(),
+                    }
+                } else {
+                    Self::Capability { granted: next }
+                };
+            }
+        }
+    }
+
+    fn on_slice_revoked(&mut self, slice: &SliceId) {
+        match self {
+            Self::Capability { granted } => {
+                granted.remove(slice);
+            }
+            Self::Identity { granted, rejected } => {
+                granted.remove(slice);
+                rejected.insert(slice.clone());
             }
             Self::Disconnected => {}
         }
@@ -2220,7 +2236,7 @@ struct SliceManager {
 
 impl SliceManager {
     fn is_pinned(&self, slice: &SliceId) -> bool {
-        self.pinned.as_slice().iter().any(|s| s == slice)
+        self.pinned.contains(slice)
     }
 
     fn is_desired(&self, slice: &SliceId) -> bool {
@@ -2232,7 +2248,7 @@ impl SliceManager {
             self.pending_evictions.remove(s);
             self.session_auth.clear_rejected(s);
         }
-        self.pinned = PinnedSlices::Explicit(slices);
+        self.pinned = PinnedSlices::Explicit(slices.into_iter().collect());
     }
 
     fn acquire_handle(&mut self, slice: SliceId, options: SliceOptions) -> (u64, bool) {
@@ -2277,7 +2293,7 @@ impl SliceManager {
     /// Computes `pinned_slices (priority 0) ∪ active_handle_slices (min priority) ∪ ttl_grace_slices`.
     fn resolve_desired_with_priority(&self) -> BTreeMap<SliceId, u8> {
         let mut out = BTreeMap::new();
-        for slice in self.pinned.as_slice() {
+        for slice in self.pinned.iter() {
             out.insert(slice.clone(), 0);
         }
         for (slice, retention) in &self.entries {
@@ -2289,16 +2305,25 @@ impl SliceManager {
         out
     }
 
-    /// Returns all currently desired slices granted by the server whose effective priority is `<= max_priority`.
-    fn required_granted_slices_for_priority(&self, max_priority: u8) -> Vec<SliceId> {
-        let desired = self.resolve_desired_with_priority();
-        desired
-            .into_iter()
-            .filter(|(slice, prio)| {
-                *prio <= max_priority && self.session_auth.expects_slice(slice)
-            })
-            .map(|(slice, _)| slice)
-            .collect()
+    /// Returns `true` when every desired slice with effective priority `<= max_priority` that is
+    /// expected under the current session auth is present in `synced_slices` (which is sorted).
+    fn all_priority_slices_synced(&self, max_priority: u8, synced_slices: &[SliceId]) -> bool {
+        let is_synced = |slice: &SliceId| synced_slices.binary_search(slice).is_ok();
+        for slice in self.pinned.iter() {
+            if self.session_auth.expects_slice(slice) && !is_synced(slice) {
+                return false;
+            }
+        }
+        for (slice, retention) in &self.entries {
+            if retention.effective_priority() <= max_priority
+                && !self.pinned.contains(slice)
+                && self.session_auth.expects_slice(slice)
+                && !is_synced(slice)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn reset_session(&mut self) {
@@ -2333,8 +2358,17 @@ fn apply_priorities_and_sort(
 }
 
 struct ActiveSupervisor {
+    control_tx: mpsc::UnboundedSender<SupervisorControl>,
     stop_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
+}
+
+/// Explicit lifecycle state of [`ClientInner`], replacing separate `is_shutdown`,
+/// `active_control_tx`, and `supervisor` fields so impossible combinations cannot exist.
+enum ClientState {
+    LocalOnly,
+    Syncing(ActiveSupervisor),
+    Closed,
 }
 
 struct StopSignal {
@@ -2371,7 +2405,8 @@ impl StopSignal {
 struct ClientInner {
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     read_pool: Option<Arc<ReadPool>>,
-    active_control_tx: StdMutex<Option<mpsc::UnboundedSender<SupervisorControl>>>,
+    state: StdMutex<ClientState>,
+    lifecycle_lock: AsyncMutex<()>,
     slice_manager: Arc<StdMutex<SliceManager>>,
     channel_manager: Arc<StdMutex<ChannelManager>>,
     runtime_handle: tokio::runtime::Handle,
@@ -2379,14 +2414,53 @@ struct ClientInner {
     shutdown_tx: watch::Sender<bool>,
     settled_requests: Arc<SettledRequestTracker>,
     send_queue: SendQueue,
-    supervisor: AsyncMutex<Option<ActiveSupervisor>>,
     actor_handle: StdMutex<Option<std::thread::JoinHandle<()>>>,
-    is_shutdown: AtomicBool,
+}
+
+impl ClientInner {
+    fn is_closed(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|p| p.into_inner()),
+            ClientState::Closed
+        )
+    }
+
+    fn active_control_tx(
+        &self,
+    ) -> Result<Option<mpsc::UnboundedSender<SupervisorControl>>, ClientError> {
+        match &*self.state.lock().unwrap_or_else(|p| p.into_inner()) {
+            ClientState::Closed => Err(ClientError::Closed),
+            ClientState::LocalOnly => Ok(None),
+            ClientState::Syncing(active) => Ok(Some(active.control_tx.clone())),
+        }
+    }
+
+    fn take_active_supervisor_for_local(&self) -> Result<Option<ActiveSupervisor>, ClientError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*guard {
+            ClientState::Closed => Err(ClientError::Closed),
+            ClientState::LocalOnly => Ok(None),
+            ClientState::Syncing(_) => {
+                match std::mem::replace(&mut *guard, ClientState::LocalOnly) {
+                    ClientState::Syncing(active) => Ok(Some(active)),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn mark_closed(&self) -> Option<ActiveSupervisor> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match std::mem::replace(&mut *guard, ClientState::Closed) {
+            ClientState::Syncing(active) => Some(active),
+            ClientState::LocalOnly | ClientState::Closed => None,
+        }
+    }
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        self.is_shutdown.store(true, Ordering::Release);
+        let _ = self.mark_closed();
         let _ = self.shutdown_tx.send(true);
         if let Some(pool) = &self.read_pool {
             pool.close();
@@ -2531,7 +2605,8 @@ impl WarpSyncClient {
             inner: Arc::new(ClientInner {
                 actor_tx,
                 read_pool,
-                active_control_tx: StdMutex::new(None),
+                state: StdMutex::new(ClientState::LocalOnly),
+                lifecycle_lock: AsyncMutex::new(()),
                 slice_manager,
                 channel_manager,
                 runtime_handle,
@@ -2539,9 +2614,7 @@ impl WarpSyncClient {
                 shutdown_tx,
                 settled_requests,
                 send_queue: SendQueue::new(),
-                supervisor: AsyncMutex::new(None),
                 actor_handle: StdMutex::new(Some(actor_join)),
-                is_shutdown: AtomicBool::new(false),
             }),
         })
     }
@@ -2552,23 +2625,18 @@ impl WarpSyncClient {
     /// If a sync supervisor is already running, it is stopped cleanly first without touching the
     /// SQLite actor, read pool, or active reactive subscriptions.
     pub async fn connect_sync(&self, config: SyncSessionConfig) -> Result<(), ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
 
-        let mut sup_guard = self.inner.supervisor.lock().await;
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
-            return Err(ClientError::Closed);
-        }
-
-        if let Some(prev) = sup_guard.take() {
-            *self
-                .inner
-                .active_control_tx
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
+        let _lifecycle = self.inner.lifecycle_lock.lock().await;
+        if let Some(prev) = self.inner.take_active_supervisor_for_local()? {
             let _ = prev.stop_tx.send(true);
             let _ = prev.handle.await;
+        }
+
+        if self.inner.is_closed() {
+            return Err(ClientError::Closed);
         }
 
         if !config.initial_slices.is_empty() {
@@ -2582,19 +2650,6 @@ impl WarpSyncClient {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let (control_tx, control_rx) = mpsc::unbounded_channel();
-        *self
-            .inner
-            .active_control_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(control_tx);
-
-        update_status(&self.inner.status_tx, |s| {
-            s.state = ConnectionState::Connecting;
-            s.connected = false;
-            s.synced_slices.clear();
-            s.reconnect_attempts = 0;
-            s.last_error = None;
-        });
 
         let supervisor_ctx = SupervisorContext {
             config,
@@ -2609,8 +2664,23 @@ impl WarpSyncClient {
             control_rx,
         };
 
+        let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*guard, ClientState::Closed) {
+            return Err(ClientError::Closed);
+        }
+        update_status(&self.inner.status_tx, |s| {
+            s.state = ConnectionState::Connecting;
+            s.connected = false;
+            s.synced_slices.clear();
+            s.reconnect_attempts = 0;
+            s.last_error = None;
+        });
         let handle = tokio::spawn(run_supervisor(supervisor_ctx));
-        *sup_guard = Some(ActiveSupervisor { stop_tx, handle });
+        *guard = ClientState::Syncing(ActiveSupervisor {
+            control_tx,
+            stop_tx,
+            handle,
+        });
         Ok(())
     }
 
@@ -2618,18 +2688,12 @@ impl WarpSyncClient {
     /// [`ConnectionState::Disconnected`], keeping the local SQLite actor, read pool, reactive
     /// subscriptions, and local reads/writes alive.
     pub async fn disconnect_sync(&self) -> Result<(), ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
 
-        let mut sup_guard = self.inner.supervisor.lock().await;
-        *self
-            .inner
-            .active_control_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
-
-        if let Some(active) = sup_guard.take() {
+        let _lifecycle = self.inner.lifecycle_lock.lock().await;
+        if let Some(active) = self.inner.take_active_supervisor_for_local()? {
             let _ = active.stop_tx.send(true);
             let _ = active.handle.await;
         }
@@ -2692,9 +2756,7 @@ impl WarpSyncClient {
         channel: impl Into<String>,
         meta: Option<JsonValue>,
     ) -> Result<(ChannelHandle, mpsc::UnboundedReceiver<ChannelEvent>), ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
-            return Err(ClientError::Closed);
-        }
+        let ctrl_opt = self.inner.active_control_tx()?;
         let channel = channel.into();
         let (tx, rx) = mpsc::unbounded_channel();
         let (handle_id, is_new, already_joined) = self
@@ -2711,12 +2773,6 @@ impl WarpSyncClient {
                 meta: joined_meta,
             });
         } else if is_new {
-            let ctrl_opt = self
-                .inner
-                .active_control_tx
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
             if let Some(ctrl_tx) = ctrl_opt {
                 let _ = ctrl_tx.send(SupervisorControl::ChannelJoin {
                     channel: channel.clone(),
@@ -2755,7 +2811,7 @@ impl WarpSyncClient {
         sql: impl Into<String>,
         params: Vec<SqlValue>,
     ) -> Result<Vec<RowMap>, ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         let sql = sql.into();
@@ -2781,7 +2837,7 @@ impl WarpSyncClient {
         sql: &str,
         params: &[JsonValue],
     ) -> Result<Vec<RowMap>, ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         if let Some(pool) = &self.inner.read_pool {
@@ -2814,7 +2870,7 @@ impl WarpSyncClient {
         sql: &str,
         params: &[JsonValue],
     ) -> Result<RawQueryResult, ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         if let Some(pool) = &self.inner.read_pool {
@@ -2984,7 +3040,7 @@ impl WarpSyncClient {
     /// runs concurrently without blocking the SQLite write actor. For `:memory:` databases, runs
     /// on the SQLite actor.
     pub async fn begin_read_tx(&self) -> Result<ReadTxHandle, ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         if let Some(pool) = &self.inner.read_pool {
@@ -3107,7 +3163,7 @@ impl WarpSyncClient {
             tokio::pin!(changed);
             changed.as_mut().enable();
 
-            if *shutdown_rx.borrow() || self.inner.is_shutdown.load(Ordering::Acquire) {
+            if *shutdown_rx.borrow() || self.inner.is_closed() {
                 return Err(ClientError::Closed);
             }
             if queue.stop_epoch() != stop_epoch {
@@ -3207,7 +3263,7 @@ impl WarpSyncClient {
     /// Works alongside [`Self::subscribe_slice`]: the effective desired slice set is
     /// `pinned_slices ∪ active_handle_slices ∪ ttl_grace_slices`.
     pub async fn set_slices(&self, slices: Vec<SliceId>) -> Result<(), ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         {
@@ -3235,7 +3291,7 @@ impl WarpSyncClient {
         slice: SliceId,
         options: SliceOptions,
     ) -> Result<SliceHandle, ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
 
@@ -3269,7 +3325,7 @@ impl WarpSyncClient {
     /// SQLite rows, cursor, and pending mutations for `slice` via `ReactiveSqliteClient::evict_slice`
     /// so reactive queries and table change listeners fire immediately.
     pub async fn evict_slice(&self, slice: &SliceId) -> Result<(), ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
 
@@ -3464,7 +3520,7 @@ impl WarpSyncClient {
         if request_ids.is_empty() {
             return Ok(());
         }
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         if self.inner.settled_requests.all_settled(request_ids) {
@@ -3522,16 +3578,13 @@ impl WarpSyncClient {
                 {
                     let st = rx.borrow_and_update();
                     if st.connected {
-                        let required = self
+                        let ready = self
                             .inner
                             .slice_manager
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .required_granted_slices_for_priority(max_priority);
-                        if required
-                            .iter()
-                            .all(|s| st.synced_slices.iter().any(|synced| synced == s))
-                        {
+                            .all_priority_slices_synced(max_priority, &st.synced_slices);
+                        if ready {
                             return Ok(());
                         }
                     }
@@ -3560,25 +3613,21 @@ impl WarpSyncClient {
     /// Gracefully closes the WebSocket connection, stops the supervisor task, clears the read
     /// pool, and joins the SQLite actor thread.
     pub async fn shutdown(&self) -> Result<(), ClientError> {
-        self.inner.is_shutdown.store(true, Ordering::Release);
         let _ = self.inner.shutdown_tx.send(true);
+        let active = self.inner.mark_closed();
         self.inner
             .slice_manager
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .abort_all_timers();
 
-        {
-            *self
-                .inner
-                .active_control_tx
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = None;
-            if let Some(active) = self.inner.supervisor.lock().await.take() {
-                let _ = active.stop_tx.send(true);
-                let _ = active.handle.await;
-            }
+        if let Some(active) = active {
+            let _ = active.stop_tx.send(true);
+            let _ = active.handle.await;
         }
+        // Wait for any in-flight `connect_sync` / `disconnect_sync` supervisor teardown to finish
+        // before closing the read pool and SQLite actor.
+        let _lifecycle = self.inner.lifecycle_lock.lock().await;
 
         if let Some(pool) = &self.inner.read_pool {
             pool.close();
@@ -3606,7 +3655,7 @@ impl WarpSyncClient {
     }
 
     fn send_actor(&self, cmd: ActorCmd) -> Result<(), ClientError> {
-        if self.inner.is_shutdown.load(Ordering::Acquire) {
+        if self.inner.is_closed() {
             return Err(ClientError::Closed);
         }
         self.inner
@@ -3627,15 +3676,7 @@ async fn notify_supervisor_and_wait_inner(
     inner: &ClientInner,
     make_msg: impl FnOnce(Option<oneshot::Sender<()>>) -> SupervisorControl,
 ) -> Result<(), ClientError> {
-    if inner.is_shutdown.load(Ordering::Acquire) {
-        return Err(ClientError::Closed);
-    }
-    let maybe_ctrl_tx = inner
-        .active_control_tx
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let Some(ctrl_tx) = maybe_ctrl_tx else {
+    let Some(ctrl_tx) = inner.active_control_tx()? else {
         return Ok(());
     };
     let was_connected = inner.status_tx.borrow().connected;
@@ -3672,7 +3713,7 @@ fn release_slice_handle_locked(
     handle_id: u64,
     force_evict: bool,
 ) -> bool {
-    if inner.is_shutdown.load(Ordering::Acquire) {
+    if inner.is_closed() {
         return false;
     }
 
@@ -3730,9 +3771,9 @@ fn release_slice_handle_locked(
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
                 };
-                if inner.is_shutdown.load(Ordering::Acquire) {
+                let Ok(maybe_ctrl_tx) = inner.active_control_tx() else {
                     return;
-                }
+                };
                 let should_notify = {
                     let mut mgr = inner
                         .slice_manager
@@ -3755,11 +3796,6 @@ fn release_slice_handle_locked(
                     }
                 };
                 if should_notify {
-                    let maybe_ctrl_tx = inner
-                        .active_control_tx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
                     if let Some(ctrl_tx) = maybe_ctrl_tx {
                         let _ = ctrl_tx.send(SupervisorControl::SlicesChanged(None));
                     } else {
@@ -3788,12 +3824,7 @@ fn release_slice_handle_locked(
 
 fn release_slice_handle_sync(inner: &Arc<ClientInner>, slice: &SliceId, handle_id: u64) {
     if release_slice_handle_locked(inner, slice, handle_id, false) {
-        if let Some(ctrl_tx) = inner
-            .active_control_tx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-        {
+        if let Ok(Some(ctrl_tx)) = inner.active_control_tx() {
             let _ = ctrl_tx.send(SupervisorControl::SlicesChanged(None));
         }
     }
@@ -4027,13 +4058,12 @@ async fn run_session(
     //    In identity-only JWT mode (`slices_granted.is_empty()`), skip applying an empty Ready
     //    when desired slices exist so cached offline SQLite rows/cursors survive until the server's
     //    `Subscribe` authorization responds with `Ready` (allowed) and `SliceRevoked` (denied).
-    let mut state = SessionState::new(&slices_granted);
+    let mut state = SessionState::new(Arc::clone(&ctx.slice_manager), &slices_granted);
     let desired_map = {
-        let mut mgr = ctx
+        let mgr = ctx
             .slice_manager
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        mgr.session_auth.start_session(&state.grants);
         mgr.resolve_desired_with_priority()
     };
 
@@ -4482,7 +4512,6 @@ async fn run_session(
                                     other,
                                     &ctx.actor_tx,
                                     &ctx.status_tx,
-                                    Some(&ctx.slice_manager),
                                     &mut state,
                                 )
                                 .await;
@@ -4542,7 +4571,6 @@ async fn handle_server_frame(
     frame: ServerFrame,
     actor_tx: &mpsc::UnboundedSender<ActorCmd>,
     status_tx: &watch::Sender<SyncStatus>,
-    slice_manager: Option<&StdMutex<SliceManager>>,
     state: &mut SessionState,
 ) -> Option<SessionOutcome> {
     // Buffer `SnapshotBegin` and `SnapshotChunk` locally per slice so the WebSocket reader
@@ -4672,17 +4700,9 @@ async fn handle_server_frame(
                 PostAction::None => {}
                 PostAction::Ready(slices_granted) => {
                     state.on_ready(slices_granted);
-                    if let Some(sm) = slice_manager {
-                        let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                        mgr.session_auth.sync_granted(&state.grants);
-                    }
                 }
                 PostAction::SliceRevoked(slice) => {
                     state.on_slice_revoked(&slice);
-                    if let Some(sm) = slice_manager {
-                        let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                        mgr.session_auth.mark_revoked(&state.grants, slice);
-                    }
                 }
                 PostAction::ResyncRequired(slice) => {
                     state.on_resync_required(&slice);
@@ -4692,21 +4712,7 @@ async fn handle_server_frame(
                     if code == "token_expired" || code == "unauthorized" {
                         return Some(SessionOutcome::Reconnect(ClientError::Auth(formatted)));
                     }
-                    if matches!(code.as_str(), "forbidden_slice" | "auth_error") {
-                        let extra_candidates: Vec<SliceId> = if let Some(sm) = slice_manager {
-                            let mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                            mgr.resolve_desired_with_priority().into_keys().collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let rejected = state.on_error(&code, &message, extra_candidates);
-                        if !rejected.is_empty() {
-                            if let Some(sm) = slice_manager {
-                                let mut mgr = sm.lock().unwrap_or_else(|p| p.into_inner());
-                                mgr.session_auth.mark_rejected_all(rejected);
-                            }
-                        }
-                    }
+                    state.on_error(&code, &message);
                     tracing::warn!(code = %code, message = %message, "received server error frame");
                     error_note = Some(formatted);
                 }
@@ -4876,11 +4882,10 @@ async fn flush_offline_evictions(
 ) -> Result<(), SessionOutcome> {
     let evictions = {
         let mut mgr = slice_manager.lock().unwrap_or_else(|p| p.into_inner());
-        let desired = mgr.resolve_desired_with_priority();
         let evictions: Vec<SliceId> = mgr
             .pending_evictions
             .iter()
-            .filter(|s| !desired.contains_key(*s))
+            .filter(|s| !mgr.is_desired(s))
             .cloned()
             .collect();
         mgr.pending_evictions.clear();
@@ -5132,7 +5137,11 @@ mod tests {
 
         let slice_a = SliceId::new("workspace:a");
         let slice_b = SliceId::new("workspace:b");
-        let mut state = SessionState::new(&[slice_a.clone(), slice_b.clone()]);
+        let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
+        let mut state = SessionState::new(
+            Arc::clone(&slice_manager),
+            &[slice_a.clone(), slice_b.clone()],
+        );
         state.mark_subscribed(&SliceSubscription::new(slice_a.clone(), None));
         state.mark_subscribed(&SliceSubscription::new(slice_b.clone(), None));
 
@@ -5144,7 +5153,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5159,7 +5167,6 @@ mod tests {
                 },
                 &actor_tx,
                 &status_tx,
-                None,
                 &mut state,
             )
             .await
@@ -5207,7 +5214,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5226,7 +5232,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5242,7 +5247,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5255,7 +5259,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5271,7 +5274,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5289,7 +5291,6 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
@@ -5300,13 +5301,16 @@ mod tests {
             },
             &actor_tx,
             &status_tx,
-            None,
             &mut state,
         )
         .await
         .is_none());
         assert!(!state.is_subscribed(&slice_b));
-        assert!(!state.grants.contains(&slice_b));
+        assert!(!slice_manager
+            .lock()
+            .unwrap()
+            .session_auth
+            .contains_granted(&slice_b));
 
         drop(actor_tx);
         let (batch_sizes, single_frames) = mock_actor.await.unwrap();
@@ -5377,7 +5381,8 @@ mod tests {
         let s_denied = SliceId::new("workspace:denied");
 
         // Identity mode starts with empty granted set.
-        let mut state = SessionState::new(&[]);
+        let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
+        let mut state = SessionState::new(slice_manager, &[]);
         assert!(state.is_identity());
         assert!(state.allows_subscribe(&s_resumed));
 

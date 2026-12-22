@@ -2,7 +2,7 @@ use crate::history::{HistoryTx, TxHistory};
 use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -219,9 +219,10 @@ fn encode_frame(frame: &BorrowedServerFrame<'_>) -> Utf8Bytes {
 }
 
 struct ClientHandle {
+    id: Arc<str>,
     connection_id: u64,
-    granted: BTreeSet<SliceId>,
-    subscribed: BTreeSet<SliceId>,
+    granted: HashSet<SliceId>,
+    subscribed: HashSet<SliceId>,
     tx: ClientSender,
     protocol_version: u32,
 }
@@ -230,8 +231,8 @@ struct HubState {
     next_connection_id: u64,
     watermark: Cursor,
     history: TxHistory,
-    clients: BTreeMap<String, ClientHandle>,
-    slice_subscribers: BTreeMap<SliceId, BTreeSet<String>>,
+    clients: HashMap<Arc<str>, ClientHandle>,
+    slice_subscribers: HashMap<SliceId, HashSet<Arc<str>>>,
 }
 
 impl HubState {
@@ -240,8 +241,8 @@ impl HubState {
             next_connection_id: 1,
             watermark: 0,
             history,
-            clients: BTreeMap::new(),
-            slice_subscribers: BTreeMap::new(),
+            clients: HashMap::new(),
+            slice_subscribers: HashMap::new(),
         }
     }
 
@@ -263,10 +264,11 @@ impl HubState {
             return;
         };
         if handle.subscribed.insert(slice.clone()) {
+            let client_key = Arc::clone(&handle.id);
             self.slice_subscribers
                 .entry(slice.clone())
                 .or_default()
-                .insert(client_id.to_string());
+                .insert(client_key);
         }
     }
 
@@ -371,26 +373,25 @@ impl HubState {
         false
     }
 
-    /// Sends one transaction to every subscriber of its slice and records it in the history.
-    /// It is serialized once and shared.
-    fn publish(&mut self, counters: &HubCounters, tx: CommittedTx) {
-        let encoded = encode_tx(&tx);
-        let mut failed: Vec<(String, SendFailure)> = Vec::new();
+    /// Sends one pre-encoded transaction to every subscriber of its slice and records it in the
+    /// history. Serialization happens before taking the state write lock.
+    fn publish(&mut self, counters: &HubCounters, slice: SliceId, encoded: HistoryTx) {
+        let mut failed: Vec<(Arc<str>, SendFailure)> = Vec::new();
         let mut sent = 0;
-        for client_id in self.slice_subscribers.get(&tx.slice).into_iter().flatten() {
+        for client_id in self.slice_subscribers.get(&slice).into_iter().flatten() {
             let Some(handle) = self.clients.get(client_id) else {
                 continue;
             };
             match handle.tx.try_send_json(&encoded.json) {
                 Ok(()) => sent += 1,
-                Err(failure) => failed.push((client_id.clone(), failure)),
+                Err(failure) => failed.push((Arc::clone(client_id), failure)),
             }
         }
         counters.frames_sent_total.fetch_add(sent, Ordering::Relaxed);
         for (client_id, failure) in failed {
             self.settle_send(counters, &client_id, Err(failure));
         }
-        self.history.push(tx.slice, encoded);
+        self.history.push(slice, encoded);
     }
 
     /// Queues an already serialized snapshot. Returns whether all of it was queued.
@@ -503,7 +504,7 @@ impl AsyncSyncHub {
         let state = self.state.read().expect("hub state lock poisoned");
         HubMetricsSnapshot {
             connected_clients: state.clients.len(),
-            active_subscriptions: state.slice_subscribers.values().map(BTreeSet::len).sum(),
+            active_subscriptions: state.slice_subscribers.values().map(HashSet::len).sum(),
             watermark: state.watermark,
             ring_entries: state.history.entries(),
             ring_bytes: state.history.bytes(),
@@ -572,7 +573,7 @@ impl AsyncSyncHub {
         sender: ClientSender,
         protocol_version: u32,
     ) -> u64 {
-        let granted_set: BTreeSet<SliceId> = granted.iter().cloned().collect();
+        let granted_set: HashSet<SliceId> = granted.iter().cloned().collect();
         let mut state = self.state.write().expect("hub state lock poisoned");
         let conn_id = state.next_connection_id;
         state.next_connection_id = state.next_connection_id.wrapping_add(1).max(1);
@@ -580,12 +581,14 @@ impl AsyncSyncHub {
         // Clean up any previous session's slice subscriptions before replacing `client_id`.
         state.remove_client(client_id);
 
+        let client_key: Arc<str> = Arc::from(client_id);
         state.clients.insert(
-            client_id.to_string(),
+            Arc::clone(&client_key),
             ClientHandle {
+                id: client_key,
                 connection_id: conn_id,
                 granted: granted_set,
-                subscribed: BTreeSet::new(),
+                subscribed: HashSet::new(),
                 tx: sender,
                 protocol_version,
             },
@@ -676,12 +679,12 @@ impl AsyncSyncHub {
             return;
         }
 
-        let targets: Vec<(String, u64)> = {
+        let targets: Vec<(Arc<str>, u64)> = {
             let state = self.state.read().expect("hub state lock poisoned");
             state
                 .clients
                 .iter()
-                .map(|(cid, h)| (cid.clone(), h.connection_id))
+                .map(|(cid, h)| (Arc::clone(cid), h.connection_id))
                 .collect()
         };
 
@@ -838,7 +841,8 @@ impl AsyncSyncHub {
             }
         }
         if added {
-            let slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
+            let mut slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
+            slices_granted.sort();
             state.try_send(
                 &self.counters,
                 client_id,
@@ -878,7 +882,8 @@ impl AsyncSyncHub {
             }
         }
         if added {
-            let slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
+            let mut slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
+            slices_granted.sort();
             state.try_send(
                 &self.counters,
                 client_id,
@@ -928,11 +933,11 @@ impl AsyncSyncHub {
         self.counters
             .revocation_epoch
             .fetch_add(1, Ordering::Release);
-        let targets: Vec<String> = state
+        let targets: Vec<Arc<str>> = state
             .clients
             .iter()
             .filter(|(_, h)| h.granted.contains(slice) || h.subscribed.contains(slice))
-            .map(|(cid, _)| cid.clone())
+            .map(|(cid, _)| Arc::clone(cid))
             .collect();
 
         if targets.is_empty() {
@@ -1300,11 +1305,21 @@ impl AsyncSyncHub {
                             .txs_pumped_total
                             .fetch_add(count as u64, Ordering::Relaxed);
                     }
+                    // Pre-serialize all transactions before acquiring the state write lock so
+                    // JSON encoding never stalls concurrent readers, subscribes, or disconnects.
+                    let encoded_txs: Vec<(SliceId, HistoryTx)> = txs
+                        .into_iter()
+                        .map(|tx| {
+                            let encoded = encode_tx(&tx);
+                            (tx.slice, encoded)
+                        })
+                        .collect();
+
                     let mut state = self.state.write().expect("hub state lock poisoned");
                     state.watermark = state.watermark.max(next_wm);
 
-                    for tx in txs {
-                        state.publish(&self.counters, tx);
+                    for (slice, encoded) in encoded_txs {
+                        state.publish(&self.counters, slice, encoded);
                     }
                     return Ok((count, has_more));
                 }
@@ -1344,7 +1359,7 @@ impl AsyncSyncHub {
         });
 
         let mut state = self.state.write().expect("hub state lock poisoned");
-        let client_ids: Vec<String> = state
+        let client_ids: Vec<Arc<str>> = state
             .slice_subscribers
             .get(slice)
             .into_iter()
@@ -1862,13 +1877,13 @@ mod tests {
             let state = hub.state.read().unwrap();
             // Every indexed (slice, cid) must match an active client subscribed to `slice`,
             // and no empty sets may linger in `slice_subscribers`.
-            let mut expected: BTreeMap<SliceId, BTreeSet<String>> = BTreeMap::new();
+            let mut expected: HashMap<SliceId, HashSet<Arc<str>>> = HashMap::new();
             for (cid, handle) in &state.clients {
                 for slice in &handle.subscribed {
                     expected
                         .entry(slice.clone())
                         .or_default()
-                        .insert(cid.clone());
+                        .insert(Arc::clone(cid));
                 }
             }
             for subs in state.slice_subscribers.values() {
