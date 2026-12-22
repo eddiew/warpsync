@@ -1548,3 +1548,45 @@ async fn randomized_concurrent_mvcc_same_row_chaos_converges_exactly() {
         );
     }
 }
+
+#[tokio::test]
+async fn unchanged_slices_reports_only_quiet_slices_with_retained_cursors() {
+    let pg = TempPostgres::start().await;
+    let schema = setup_tasks_table(&pg.pool).await;
+    let source = PostgresChangeSource::new(pg.pool.clone(), schema);
+    let quiet = SliceId::new("workspace:quiet");
+    let busy = SliceId::new("workspace:busy");
+    let never_written = SliceId::new("workspace:never");
+
+    let mut conn = pg.connect_raw().await;
+    for (slice, id) in [(&quiet, "q1"), (&busy, "b1"), (&busy, "b2")] {
+        let tx = conn.transaction().await.unwrap();
+        let op = RowOp::Upsert {
+            table: "tasks".into(),
+            id: id.into(),
+            row: make_task_row(id, "ws", "title", false),
+        };
+        write_tx(&tx, slice, None, std::slice::from_ref(&op)).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (_, txs) = source.tail_committed(0, 100).await.unwrap();
+    let [q1, b1, b2] = [txs[0].cursor, txs[1].cursor, txs[2].cursor];
+
+    let unchanged = source
+        .unchanged_slices(&[
+            (quiet.clone(), q1),
+            (busy.clone(), b1),
+            (never_written.clone(), q1),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(unchanged, [quiet.clone(), never_written].into());
+    assert_eq!(
+        source.unchanged_slices(&[(busy.clone(), b2)]).await.unwrap(),
+        [busy].into()
+    );
+
+    // A cursor behind the retention floor cannot vouch for anything.
+    source.prune_up_to(b2).await.unwrap();
+    assert!(source.unchanged_slices(&[(quiet, q1)]).await.unwrap().is_empty());
+}

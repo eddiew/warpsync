@@ -259,6 +259,8 @@ pub struct AppConfig {
     pub leader_retry_ms: u64,
     #[serde(default = "default_ring_capacity")]
     pub ring_capacity: usize,
+    #[serde(default = "default_ring_max_bytes")]
+    pub ring_max_bytes: usize,
     #[serde(default = "default_snapshot_chunk_size")]
     pub snapshot_chunk_size: usize,
     #[serde(default = "default_client_queue_capacity")]
@@ -315,6 +317,10 @@ fn default_ring_capacity() -> usize {
     1024
 }
 
+fn default_ring_max_bytes() -> usize {
+    32 * 1024 * 1024
+}
+
 fn default_snapshot_chunk_size() -> usize {
     500
 }
@@ -360,6 +366,7 @@ impl Default for AppConfig {
             shutdown_drain_ms: 0,
             leader_retry_ms: default_leader_retry_ms(),
             ring_capacity: default_ring_capacity(),
+            ring_max_bytes: default_ring_max_bytes(),
             snapshot_chunk_size: default_snapshot_chunk_size(),
             client_queue_capacity: default_client_queue_capacity(),
             fallback_poll_ms: default_fallback_poll_ms(),
@@ -631,6 +638,7 @@ impl AppConfig {
     pub fn to_hub_config(&self) -> HubConfig {
         HubConfig {
             ring_capacity: self.ring_capacity,
+            ring_max_bytes: self.ring_max_bytes,
             snapshot_chunk_size: self.snapshot_chunk_size,
             client_queue_capacity: self.client_queue_capacity,
             fallback_poll_interval: Duration::from_millis(self.fallback_poll_ms),
@@ -690,6 +698,7 @@ mod tests {
         assert!(!cfg.verify_triggers);
         assert!(cfg.listen_notify);
         assert_eq!(cfg.ring_capacity, 1024);
+        assert_eq!(cfg.ring_max_bytes, 32 * 1024 * 1024);
         assert_eq!(cfg.snapshot_chunk_size, 500);
         assert_eq!(cfg.client_queue_capacity, 256);
         assert_eq!(cfg.fallback_poll_ms, 2000);

@@ -9,8 +9,8 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use warpsync_core::InMemoryOutbox;
 use warpsync_protocol::{
-    ClientFrame, RequestId, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
-    PROTOCOL_VERSION,
+    AsyncChangeSource, BoxFuture, ClientFrame, CommittedTx, Cursor, RequestId, RowMap, RowOp,
+    ServerFrame, SliceId, SliceSnapshot, SliceSubscription, SourceError, PROTOCOL_VERSION,
 };
 use warpsync_server::{
     build_router, build_router_with_authorizer, AsyncSyncHub, AuthError, CachedSliceAuthorizer,
@@ -34,7 +34,15 @@ struct TestServer {
 impl TestServer {
     async fn start(hub_config: HubConfig) -> Self {
         let adapter = SyncSourceAdapter::new(InMemoryOutbox::new());
-        let hub = Arc::new(AsyncSyncHub::new(Arc::new(adapter.clone()), hub_config));
+        Self::start_with_source(adapter.clone(), Arc::new(adapter), hub_config).await
+    }
+
+    async fn start_with_source(
+        adapter: SyncSourceAdapter<InMemoryOutbox>,
+        source: Arc<dyn AsyncChangeSource>,
+        hub_config: HubConfig,
+    ) -> Self {
+        let hub = Arc::new(AsyncSyncHub::new(source, hub_config));
         let auth = Arc::new(Hs256JwtAuth::new("test-jwt-secret"));
         let internal_secret = "internal-test-secret".to_string();
 
@@ -1101,4 +1109,87 @@ async fn inflight_subscribe_racing_with_internal_revoke_does_not_grant_revoked_s
 
     let _ = ws.close(None).await;
     server_handle.abort();
+}
+
+/// A source whose snapshots take as long as the test wants.
+struct SlowSnapshotSource {
+    inner: SyncSourceAdapter<InMemoryOutbox>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl AsyncChangeSource for SlowSnapshotSource {
+    fn read_changes<'a>(
+        &'a self,
+        slice: &'a SliceId,
+        after_cursor: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
+        self.inner.read_changes(slice, after_cursor, limit)
+    }
+
+    fn read_snapshot<'a>(
+        &'a self,
+        slice: &'a SliceId,
+    ) -> BoxFuture<'a, Result<SliceSnapshot, SourceError>> {
+        Box::pin(async move {
+            self.release.notified().await;
+            self.inner.read_snapshot(slice).await
+        })
+    }
+
+    fn tail_committed<'a>(
+        &'a self,
+        after_watermark: Cursor,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<(Cursor, Vec<CommittedTx>), SourceError>> {
+        self.inner.tail_committed(after_watermark, limit)
+    }
+}
+
+#[tokio::test]
+async fn pings_are_answered_while_a_subscribe_is_still_running() {
+    let adapter = SyncSourceAdapter::new(InMemoryOutbox::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let source = SlowSnapshotSource {
+        inner: adapter.clone(),
+        release: Arc::clone(&release),
+    };
+    let server =
+        TestServer::start_with_source(adapter, Arc::new(source), HubConfig::default()).await;
+    let slice = SliceId::new("workspace:slow");
+    let token = server
+        .auth
+        .sign_for_duration("u1", std::slice::from_ref(&slice), Duration::from_secs(60))
+        .unwrap();
+
+    let mut ws = server.connect_ws().await;
+    send_frame(
+        &mut ws,
+        &ClientFrame::Hello {
+            token,
+            client_id: "c-slow".into(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut ws).await, ServerFrame::Ready { .. }));
+    send_frame(
+        &mut ws,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(slice.clone(), None)],
+        },
+    )
+    .await;
+
+    ws.send(WsMessage::Ping(b"still there?".to_vec().into()))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("the ping must be answered before the snapshot is ready");
+    assert!(matches!(reply, Some(Ok(WsMessage::Pong(_)))), "{reply:?}");
+
+    release.notify_one();
+    assert!(matches!(recv_frame(&mut ws).await, ServerFrame::SnapshotBegin { .. }));
+    server.shutdown().await;
 }

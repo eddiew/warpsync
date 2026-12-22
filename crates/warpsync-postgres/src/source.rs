@@ -5,7 +5,7 @@ use crate::snapshot::{
     SnapshotSchema,
 };
 use crate::triggers::WAKEUP_CHANNEL;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use warpsync_protocol::{
@@ -20,6 +20,16 @@ FROM warpsync_read_changes($1, $2, $3)";
 const READ_CHANGES_READONLY_SQL: &str = "\
 SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
 FROM warpsync_read_changes_readonly($1, $2, $3)";
+
+const UNCHANGED_SLICES_SQL: &str = "\
+SELECT p.slice \
+FROM sync_outbox_meta m, unnest($1::text[], $2::bigint[]) AS p(slice, after_cursor) \
+WHERE m.id = 1 \
+  AND p.after_cursor >= m.retention_floor \
+  AND NOT EXISTS ( \
+      SELECT 1 FROM sync_outbox o \
+      WHERE o.slice = p.slice AND o.published_seq > p.after_cursor \
+  )";
 
 const TAIL_COMMITTED_SQL: &str = "\
 SELECT retention_floor, last_published_seq, published_seq, xid, slice, ops, request_id \
@@ -484,6 +494,28 @@ impl PostgresChangeSource {
             .await
     }
 
+    async fn unchanged_slices_impl(
+        &self,
+        positions: &[(SliceId, Cursor)],
+    ) -> Result<BTreeSet<SliceId>, SourceError> {
+        let slices: Vec<&str> = positions.iter().map(|(slice, _)| slice.0.as_str()).collect();
+        let cursors: Vec<i64> = positions
+            .iter()
+            .map(|(_, cursor)| u64_to_i64(*cursor, "after_cursor"))
+            .collect::<Result<_, _>>()?;
+
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let stmt = client
+            .prepare_cached(UNCHANGED_SLICES_SQL)
+            .await
+            .map_err(PgSyncError::from)?;
+        let rows = client
+            .query(&stmt, &[&slices, &cursors])
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(rows.iter().map(|row| SliceId::new(row.get::<_, String>(0))).collect())
+    }
+
     async fn read_snapshot_impl(&self, slice: &SliceId) -> Result<SliceSnapshot, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
         let publish_outbox = self.tail_mode() != TailMode::Follower;
@@ -583,6 +615,13 @@ impl AsyncChangeSource for PostgresChangeSource {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
         Box::pin(self.read_changes_published_impl(slice, after_cursor, limit))
+    }
+
+    fn unchanged_slices<'a>(
+        &'a self,
+        positions: &'a [(SliceId, Cursor)],
+    ) -> BoxFuture<'a, Result<BTreeSet<SliceId>, SourceError>> {
+        Box::pin(self.unchanged_slices_impl(positions))
     }
 
     fn read_snapshot<'a>(

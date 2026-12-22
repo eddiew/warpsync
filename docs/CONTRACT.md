@@ -30,7 +30,7 @@ A local-first, database-agnostic sync engine in Rust verified with deterministic
 All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
 
 **Client → Server:**
-- `Hello { token, client_id, protocol_version }` — `protocol_version` must equal the server's (currently `2`), or the server answers `Error { code: "unsupported_protocol" }`.
+- `Hello { token, client_id, protocol_version }` — the server accepts `1` and `2`, and leaves `CaughtUp` out for version `1`. For any other version it answers `Error { code: "unsupported_protocol" }`.
 - `Subscribe { slices: [{ slice, cursor?, priority? }] }` — requests live sync (and catch-up or snapshot) for one or more slices. Lower `priority` syncs first (`0` is highest). No per-slice `grant_token` is passed on the wire.
 - `Unsubscribe { slices }` — stops live delivery for the listed slices.
 

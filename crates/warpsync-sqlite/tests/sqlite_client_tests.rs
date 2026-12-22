@@ -3495,3 +3495,36 @@ fn query_raw_execute_local_many_execute_unchecked_and_interactive_tx() {
         vec![vec![json!(5)]]
     );
 }
+
+#[test]
+fn caught_up_moves_the_stored_cursor_forward_only() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("caught_up.sqlite");
+    let slice = SliceId::new("workspace:ws1");
+    let caught_up = |slice: &str, cursor: u64| ServerFrame::CaughtUp {
+        slice: SliceId::new(slice),
+        cursor,
+    };
+    {
+        let mut store = SqliteClientStore::open(&path, basic_schema()).unwrap();
+        store.apply_frame(ready(&["workspace:ws1"])).unwrap();
+
+        // Without a snapshot there is nothing to resume from.
+        store.apply_frame(caught_up("workspace:ws1", 5)).unwrap();
+        assert_eq!(store.cursor(&slice).unwrap(), None);
+
+        for frame in snapshot_frames("workspace:ws1", 10, "tasks", vec![], vec![]) {
+            store.apply_frame(frame).unwrap();
+        }
+        store.apply_frame(caught_up("workspace:ws1", 900)).unwrap();
+        store.apply_frame(caught_up("workspace:ws1", 850)).unwrap();
+        store.apply_frame(caught_up("workspace:other", 900)).unwrap();
+        assert_eq!(store.cursor(&slice).unwrap(), Some(900));
+        assert_eq!(store.cursor(&SliceId::new("workspace:other")).unwrap(), None);
+    }
+
+    // The cursor is durable, so a slice quiet for days resumes after a restart.
+    let store = SqliteClientStore::open(&path, basic_schema()).unwrap();
+    let subs = store.build_subscriptions(std::slice::from_ref(&slice)).unwrap();
+    assert_eq!(subs[0].cursor, Some(900));
+}

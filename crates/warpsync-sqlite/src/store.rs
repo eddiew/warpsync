@@ -1191,8 +1191,8 @@ impl SqliteClientStore {
             ServerFrame::Tx(tx) => self.apply_tx(tx),
             ServerFrame::SliceRevoked { slice } => self.evict_slice(&slice),
             ServerFrame::ResyncRequired { slice } => self.apply_resync_required(slice),
-            ServerFrame::CaughtUp { .. }
-            | ServerFrame::ChannelJoined { .. }
+            ServerFrame::CaughtUp { slice, cursor } => self.apply_caught_up(slice, cursor),
+            ServerFrame::ChannelJoined { .. }
             | ServerFrame::ChannelRevoked { .. }
             | ServerFrame::ChannelError { .. }
             | ServerFrame::Error { .. } => Ok(ApplyOutcome::default()),
@@ -1294,6 +1294,26 @@ impl SqliteClientStore {
             dirty_tables,
             changed,
         })
+    }
+
+    /// Moves the slice's cursor up to the server's position. Everything the slice changed before
+    /// `cursor` has been applied, so resuming from there misses nothing.
+    fn apply_caught_up(
+        &mut self,
+        slice: SliceId,
+        cursor: Cursor,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        let is_newer = self
+            .cursors
+            .get(&slice.0)
+            .is_some_and(|stored| cursor > *stored);
+        if is_newer && self.active_slices.contains(&slice.0) {
+            self.conn
+                .prepare_cached(SQL_UPSERT_CURSOR)?
+                .execute(params![&slice.0, cursor as i64, now_ms()])?;
+            self.cursors.insert(slice.0, cursor);
+        }
+        Ok(ApplyOutcome::default())
     }
 
     fn apply_snapshot_end(

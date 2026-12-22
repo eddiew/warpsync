@@ -167,6 +167,8 @@ async fn postgres_yjs_store_deltas_replay_compaction_and_delete() {
     assert!(seq2 > seq1);
     assert_eq!(gen1, created.generation);
     assert_eq!(gen2, created.generation);
+    let size = store.uncompacted_size("doc:p1").await.unwrap();
+    assert_eq!((size.updates, size.bytes), (2, d1.len() + d2.len()));
 
     // Crash-safe replay reconstructs full text from snapshot + 2 deltas.
     let loaded = store.load("doc:p1").await.unwrap().unwrap();

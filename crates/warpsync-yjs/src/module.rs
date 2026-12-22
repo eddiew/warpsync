@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell};
+use tokio::time::Instant;
 use warpsync_channels::{
     ChannelError, ChannelModule, ChannelSession, JoinAccepted, JoinContext, PeerSink,
 };
@@ -108,13 +109,127 @@ impl MirrorState {
     }
 }
 
+/// Updates taken from a room to be written as one delta.
+struct FlushBatch {
+    updates: Vec<Bytes>,
+    /// Writes of these updates that have already failed.
+    failed_attempts: u32,
+}
+
+/// Explicit state machine for the edits a room holds in memory but has not stored yet.
+///
+/// A batch being written is owned by the flush, so edits that arrive meanwhile start a new one.
+#[derive(Debug, Default)]
+enum UnsavedEdits {
+    #[default]
+    None,
+    /// Collecting edits until `due`, or until there are enough bytes to write early.
+    Collecting {
+        updates: Vec<Bytes>,
+        bytes: usize,
+        due: Instant,
+    },
+    /// The last write failed. Edits keep collecting until the next attempt at `retry_at`.
+    Retrying {
+        updates: Vec<Bytes>,
+        failed_attempts: u32,
+        retry_at: Instant,
+    },
+}
+
+impl UnsavedEdits {
+    fn is_none(&self) -> bool {
+        matches!(self, UnsavedEdits::None)
+    }
+
+    /// Adds an edit. Returns `true` if the room's task has to reconsider when to flush.
+    fn push(&mut self, update: Bytes, now: Instant, config: &YjsConfig) -> bool {
+        match self {
+            UnsavedEdits::None => {
+                let bytes = update.len();
+                let interval = Duration::from_millis(config.flush_interval_ms.max(20));
+                let is_full = bytes >= config.flush_batch_bytes;
+                *self = UnsavedEdits::Collecting {
+                    updates: vec![update],
+                    bytes,
+                    due: if is_full { now } else { now + interval },
+                };
+                true
+            }
+            UnsavedEdits::Collecting {
+                updates,
+                bytes,
+                due,
+            } => {
+                *bytes += update.len();
+                updates.push(update);
+                let is_full = *bytes >= config.flush_batch_bytes && *due > now;
+                if is_full {
+                    *due = now;
+                }
+                is_full
+            }
+            UnsavedEdits::Retrying { updates, .. } => {
+                updates.push(update);
+                false
+            }
+        }
+    }
+
+    fn flush_at(&self) -> Option<Instant> {
+        match self {
+            UnsavedEdits::None => None,
+            UnsavedEdits::Collecting { due, .. } => Some(*due),
+            UnsavedEdits::Retrying { retry_at, .. } => Some(*retry_at),
+        }
+    }
+
+    fn take(&mut self) -> Option<FlushBatch> {
+        match std::mem::take(self) {
+            UnsavedEdits::None => None,
+            UnsavedEdits::Collecting { updates, .. } => Some(FlushBatch {
+                updates,
+                failed_attempts: 0,
+            }),
+            UnsavedEdits::Retrying {
+                updates,
+                failed_attempts,
+                ..
+            } => Some(FlushBatch {
+                updates,
+                failed_attempts,
+            }),
+        }
+    }
+
+    /// Puts a batch back after its write failed, ahead of edits that arrived during the write.
+    fn restore(&mut self, batch: FlushBatch, now: Instant) {
+        let mut updates = batch.updates;
+        if let Some(newer) = self.take() {
+            updates.extend(newer.updates);
+        }
+        let failed_attempts = batch.failed_attempts + 1;
+        *self = UnsavedEdits::Retrying {
+            updates,
+            failed_attempts,
+            retry_at: now + retry_delay(failed_attempts),
+        };
+    }
+}
+
+/// Doubles from half a second to 30 seconds.
+fn retry_delay(failed_attempts: u32) -> Duration {
+    let doublings = failed_attempts.saturating_sub(1).min(6);
+    (Duration::from_millis(500) * 2u32.pow(doublings)).min(Duration::from_secs(30))
+}
+
 struct RoomInner {
-    channel_id: ChannelId,
+    /// Set by the first peer to join. A room without peers has nobody to address frames to.
+    channel_id: Option<ChannelId>,
     doc: Doc,
     generation: String,
     peers: Vec<RoomPeer>,
-    pending_updates: Vec<Bytes>,
-    pending_bytes: usize,
+    unsaved: UnsavedEdits,
     uncompacted_count: usize,
     uncompacted_bytes: usize,
     last_persisted_seq: i64,
@@ -125,6 +240,22 @@ struct RoomInner {
 impl RoomInner {
     fn is_unloaded(&self) -> bool {
         matches!(self.lifecycle, RoomLifecycle::Unloaded)
+    }
+
+    /// Encodes an update for the room's peers, or `None` if nobody has joined.
+    fn encode_for_peers(&self, kind: u8, payload: &[u8]) -> Option<Bytes> {
+        let channel_id = self.channel_id.filter(|_| !self.peers.is_empty())?;
+        Some(encode_channel_frame(channel_id, kind, payload))
+    }
+
+    /// Sends a reliable frame to every peer except `sender`. Returns the peers too slow for it.
+    fn broadcast(&self, frame: &Bytes, sender: Option<u64>) -> Vec<Arc<dyn PeerSink>> {
+        self.peers
+            .iter()
+            .filter(|peer| Some(peer.connection_id) != sender)
+            .filter(|peer| !peer.sink.try_send_binary(frame.clone()))
+            .map(|peer| Arc::clone(&peer.sink))
+            .collect()
     }
 
     fn transition_idle_if_empty(&mut self) -> bool {
@@ -280,62 +411,15 @@ impl YjsModule {
         update_bytes: &[u8],
         skip_mirror: bool,
     ) -> Result<String, ChannelError> {
-        // Validate synchronously in an inner block so non-Send `yrs::Update` never crosses `.await`.
-        let applied = {
-            let parsed = Update::decode_v1(update_bytes)
-                .map_err(|e| ChannelError::InvalidFrame(format!("invalid Yjs update: {e}")))?;
-            if let Some(room) = self.get_loaded_room(doc_name) {
-                let mut guard = room
-                    .inner
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.is_unloaded() {
-                    None
-                } else {
-                    {
-                        let mut txn = guard.doc.transact_mut();
-                        txn.apply_update(parsed).map_err(|e| {
-                            ChannelError::InvalidFrame(format!("failed to apply Yjs update: {e}"))
-                        })?;
-                    }
-                    let encoded = encode_channel_frame(
-                        guard.channel_id,
-                        channel_frame_kind::YJS_UPDATE,
-                        update_bytes,
-                    );
-                    let mut slow_peers: Vec<Arc<dyn PeerSink>> = Vec::new();
-                    for peer in &guard.peers {
-                        if !peer.sink.try_send_binary(encoded.clone()) {
-                            slow_peers.push(Arc::clone(&peer.sink));
-                        }
-                    }
-                    guard
-                        .pending_updates
-                        .push(encoded.slice(warpsync_protocol::CHANNEL_FRAME_HEADER_LEN..));
-                    guard.pending_bytes += update_bytes.len();
-                    if !skip_mirror {
-                        guard.mirror.mark_dirty(Instant::now());
-                    }
-                    Some((Arc::clone(&room), guard.generation.clone(), slow_peers))
-                }
-            } else {
-                None
+        if let Some(room) = self.get_loaded_room(doc_name) {
+            if let Some(generation) = self.apply_to_room(&room, update_bytes, skip_mirror)? {
+                return Ok(generation);
             }
-        };
-
-        if let Some((room, generation, slow_peers)) = applied {
-            for sink in slow_peers {
-                sink.disconnect();
-            }
-            self.inner
-                .counters
-                .updates_applied_total
-                .fetch_add(1, Ordering::Relaxed);
-            room.flush_notify.notify_one();
-            return Ok(generation);
         }
 
-        // Document is not currently loaded in RAM: append the validated delta directly to storage.
+        // The document is not in memory: append the delta straight to storage once it is known to
+        // be valid.
+        decode_update(update_bytes)?;
         let (_seq, generation) = self
             .inner
             .store
@@ -350,7 +434,91 @@ impl YjsModule {
             .counters
             .deltas_flushed_total
             .fetch_add(1, Ordering::Relaxed);
+
+        // A room that was loading meanwhile may have read storage before the append. Applying
+        // the same update twice is harmless in Yjs.
+        let is_loading = self.inner.loading.lock().await.contains_key(doc_name);
+        let racing_room = if is_loading {
+            Some(self.load_or_get_room(doc_name).await?)
+        } else {
+            self.get_loaded_room(doc_name)
+        };
+        match racing_room {
+            Some(room) => {
+                self.apply_to_room(&room, update_bytes, skip_mirror)?;
+            }
+            None => self.compact_unloaded_doc_if_needed(doc_name).await,
+        }
         Ok(generation)
+    }
+
+    /// Applies an update to a loaded room and broadcasts it. Returns the document's generation,
+    /// or `None` if the room has just unloaded.
+    fn apply_to_room(
+        &self,
+        room: &YjsRoom,
+        update_bytes: &[u8],
+        skip_mirror: bool,
+    ) -> Result<Option<String>, ChannelError> {
+        let update = decode_update(update_bytes)?;
+        let (generation, slow_peers, reschedule) = {
+            let mut guard = room
+                .inner
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_unloaded() {
+                return Ok(None);
+            }
+            apply_update(&guard.doc, update)?;
+            let now = Instant::now();
+            let (stored, slow_peers) =
+                match guard.encode_for_peers(channel_frame_kind::YJS_UPDATE, update_bytes) {
+                    // Keep a view of the frame rather than another copy of the update.
+                    Some(frame) => (
+                        frame.slice(warpsync_protocol::CHANNEL_FRAME_HEADER_LEN..),
+                        guard.broadcast(&frame, None),
+                    ),
+                    None => (Bytes::copy_from_slice(update_bytes), Vec::new()),
+                };
+            let reschedule = guard.unsaved.push(stored, now, &self.inner.config);
+            if !skip_mirror {
+                guard.mirror.mark_dirty(now);
+            }
+            (guard.generation.clone(), slow_peers, reschedule || !skip_mirror)
+        };
+        for sink in slow_peers {
+            sink.disconnect();
+        }
+        self.inner
+            .counters
+            .updates_applied_total
+            .fetch_add(1, Ordering::Relaxed);
+        if reschedule {
+            room.flush_notify.notify_one();
+        }
+        Ok(Some(generation))
+    }
+
+    /// Compacts a document that only the server edits. Nobody opens it, so no room ever would.
+    ///
+    /// Loading the room is enough: it compacts when it unloads, and anyone who joins meanwhile
+    /// shares it.
+    async fn compact_unloaded_doc_if_needed(&self, doc_name: &str) {
+        let config = &self.inner.config;
+        let result = match self.inner.store.uncompacted_size(doc_name).await {
+            Ok(size)
+                if size.updates >= config.compact_after_updates
+                    || size.bytes >= config.compact_after_bytes =>
+            {
+                self.load_or_get_room(doc_name).await.map(|_| ())
+            }
+            Ok(_) => Ok(()),
+            Err(err) => Err(ChannelError::Internal(err.to_string())),
+        };
+        // The update itself is stored, and the next one checks again.
+        if let Err(err) = result {
+            tracing::warn!(doc = %doc_name, error = %err, "could not compact yjs document");
+        }
     }
 
     /// Broadcasts a stateless payload (e.g. a title-refusal notice) to every peer currently open
@@ -363,21 +531,14 @@ impl YjsModule {
             .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_unloaded() || guard.peers.is_empty() {
+        let Some(frame) = guard.encode_for_peers(channel_frame_kind::YJS_STATELESS, payload) else {
             return 0;
-        }
-        let encoded = encode_channel_frame(
-            guard.channel_id,
-            channel_frame_kind::YJS_STATELESS,
-            payload,
-        );
-        let mut delivered = 0usize;
-        for peer in &guard.peers {
-            if peer.sink.try_send_binary(encoded.clone()) {
-                delivered += 1;
-            }
-        }
-        delivered
+        };
+        guard
+            .peers
+            .iter()
+            .filter(|peer| peer.sink.try_send_binary(frame.clone()))
+            .count()
     }
 
     /// Deletes a document from memory and storage, revoking any active peers.
@@ -397,8 +558,7 @@ impl YjsModule {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 r.lifecycle = RoomLifecycle::Unloaded;
-                r.pending_updates.clear();
-                r.pending_bytes = 0;
+                r.unsaved = UnsavedEdits::None;
                 r.mirror = MirrorState::Clean;
             }
             room.flush_notify.notify_one();
@@ -432,7 +592,6 @@ impl YjsModule {
     async fn load_or_get_room(
         &self,
         doc_name: &str,
-        channel_id: ChannelId,
     ) -> Result<Arc<YjsRoom>, ChannelError> {
         loop {
             if let Some(existing) = self.get_loaded_room(doc_name) {
@@ -458,7 +617,7 @@ impl YjsModule {
             let name_owned = doc_name.to_string();
             let result = cell
                 .get_or_init(|| async move {
-                    let loaded = load_room_from_store(&inner, &name_owned, channel_id).await;
+                    let loaded = load_room_from_store(&inner, &name_owned).await;
                     if let Ok(ref room) = loaded {
                         {
                             let mut rooms = inner
@@ -493,6 +652,17 @@ impl YjsModule {
     }
 }
 
+fn decode_update(bytes: &[u8]) -> Result<Update, ChannelError> {
+    Update::decode_v1(bytes)
+        .map_err(|e| ChannelError::InvalidFrame(format!("invalid Yjs update: {e}")))
+}
+
+fn apply_update(doc: &Doc, update: Update) -> Result<(), ChannelError> {
+    doc.transact_mut()
+        .apply_update(update)
+        .map_err(|e| ChannelError::InvalidFrame(format!("failed to apply Yjs update: {e}")))
+}
+
 fn decode_stored_doc(stored: &StoredYjsDoc) -> Result<Doc, ChannelError> {
     let doc = Doc::new();
     {
@@ -523,7 +693,6 @@ fn decode_stored_doc(stored: &StoredYjsDoc) -> Result<Doc, ChannelError> {
 async fn load_room_from_store(
     inner: &Arc<YjsModuleInner>,
     doc_name: &str,
-    channel_id: ChannelId,
 ) -> Result<Arc<YjsRoom>, ChannelError> {
     let stored = match inner
         .store
@@ -551,12 +720,11 @@ async fn load_room_from_store(
     Ok(Arc::new(YjsRoom {
         doc_name: doc_name.to_string(),
         inner: RwLock::new(RoomInner {
-            channel_id,
+            channel_id: None,
             doc,
             generation: stored.generation,
             peers: Vec::new(),
-            pending_updates: Vec::new(),
-            pending_bytes: 0,
+            unsaved: UnsavedEdits::None,
             uncompacted_count,
             uncompacted_bytes,
             last_persisted_seq,
@@ -654,55 +822,83 @@ async fn fire_mirror_webhook(
     }
 }
 
+/// Stores the room's unsaved edits, then compacts its deltas into a snapshot if there are enough
+/// of them or `force_compact` is set.
 async fn flush_and_maybe_compact(
     inner: &YjsModuleInner,
     room: &YjsRoom,
     force_compact: bool,
 ) -> Result<(), ChannelError> {
     let _flush_guard = room.flush_lock.lock().await;
-    let batch: Vec<Bytes> = {
-        let mut guard = room
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.pending_updates.is_empty() {
-            Vec::new()
-        } else {
-            guard.pending_bytes = 0;
-            std::mem::take(&mut guard.pending_updates)
-        }
+    flush_unsaved(inner, room).await?;
+    compact_if_needed(inner, room, force_compact).await
+}
+
+/// Appends the unsaved edits to storage as one delta. On failure they go back to the room, which
+/// tries again later and stays loaded until they are stored.
+async fn flush_unsaved(inner: &YjsModuleInner, room: &YjsRoom) -> Result<(), ChannelError> {
+    let Some(mut batch) = room
+        .inner
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unsaved
+        .take()
+    else {
+        return Ok(());
     };
 
-    if !batch.is_empty() {
-        let merged: Bytes = if batch.len() == 1 {
-            batch.into_iter().next().unwrap()
-        } else {
-            let slices: Vec<&[u8]> = batch.iter().map(Bytes::as_ref).collect();
-            Bytes::from(merge_updates_v1(&slices).map_err(|e| {
-                ChannelError::Internal(format!("failed to merge Yjs update batch: {e}"))
-            })?)
-        };
-        let merged_len = merged.len();
-        let (seq, generation) = inner
+    let stored = match merge_batch(&mut batch) {
+        Ok(delta) => inner
             .store
-            .append_update(&room.doc_name, &merged)
+            .append_update(&room.doc_name, &delta)
             .await
-            .map_err(|e| ChannelError::Internal(e.to_string()))?;
-        inner
-            .counters
-            .deltas_flushed_total
-            .fetch_add(1, Ordering::Relaxed);
+            .map(|(seq, generation)| (seq, generation, delta.len()))
+            .map_err(|e| ChannelError::Internal(e.to_string())),
+        Err(err) => Err(err),
+    };
 
-        let mut guard = room
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.generation = generation;
-        guard.last_persisted_seq = guard.last_persisted_seq.max(seq);
-        guard.uncompacted_count += 1;
-        guard.uncompacted_bytes += merged_len;
+    let mut guard = room
+        .inner
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match stored {
+        Ok((seq, generation, delta_len)) => {
+            guard.generation = generation;
+            guard.last_persisted_seq = guard.last_persisted_seq.max(seq);
+            guard.uncompacted_count += 1;
+            guard.uncompacted_bytes += delta_len;
+            inner
+                .counters
+                .deltas_flushed_total
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(err) => {
+            guard.unsaved.restore(batch, Instant::now());
+            Err(err)
+        }
     }
+}
 
+/// Merges the batch into a single update, which also replaces its contents so that a retry does
+/// not merge them again.
+fn merge_batch(batch: &mut FlushBatch) -> Result<Bytes, ChannelError> {
+    if let [only] = batch.updates.as_slice() {
+        return Ok(only.clone());
+    }
+    let slices: Vec<&[u8]> = batch.updates.iter().map(Bytes::as_ref).collect();
+    let merged = Bytes::from(merge_updates_v1(&slices).map_err(|e| {
+        ChannelError::Internal(format!("failed to merge Yjs update batch: {e}"))
+    })?);
+    batch.updates = vec![merged.clone()];
+    Ok(merged)
+}
+
+async fn compact_if_needed(
+    inner: &YjsModuleInner,
+    room: &YjsRoom,
+    force_compact: bool,
+) -> Result<(), ChannelError> {
     let compact_plan = {
         let guard = room
             .inner
@@ -748,13 +944,13 @@ async fn flush_and_maybe_compact(
 
 fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
     tokio::spawn(async move {
-        let flush_interval = Duration::from_millis(inner.config.flush_interval_ms.max(20));
         let mirror_debounce = Duration::from_millis(inner.config.mirror_debounce_ms.max(100));
         let mirror_max_wait = Duration::from_millis(inner.config.mirror_max_wait_ms.max(100));
         let idle_unload = Duration::from_secs(inner.config.idle_unload_secs);
 
         loop {
-            // Compute next deadline among flush, mirror debounce, and idle unload; exit if unloaded.
+            // Mirroring and unloading wait until every edit is stored, so while some are unsaved
+            // only the flush sets the deadline.
             let next_sleep = {
                 let guard = room
                     .inner
@@ -764,48 +960,46 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                     break;
                 }
                 let now = Instant::now();
+                let until = |due: Instant| due.saturating_duration_since(now);
                 let mut wait = Duration::from_secs(60);
 
-                if !guard.pending_updates.is_empty() {
-                    if guard.pending_bytes >= inner.config.flush_batch_bytes {
-                        wait = Duration::ZERO;
-                    } else {
-                        wait = wait.min(flush_interval);
+                if let Some(due) = guard.unsaved.flush_at() {
+                    wait = until(due);
+                } else {
+                    if inner.config.mirror_webhook_url.is_some() {
+                        if let Some(due) = guard
+                            .mirror
+                            .next_deadline(mirror_debounce, mirror_max_wait)
+                        {
+                            wait = wait.min(until(due));
+                        }
                     }
-                }
-                if inner.config.mirror_webhook_url.is_some() {
-                    if let Some(due) = guard
-                        .mirror
-                        .next_deadline(mirror_debounce, mirror_max_wait)
-                    {
-                        wait = wait.min(due.saturating_duration_since(now));
+                    if let RoomLifecycle::Idle { since } = guard.lifecycle {
+                        wait = wait.min(until(since + idle_unload));
                     }
-                }
-                if let RoomLifecycle::Idle { since } = guard.lifecycle {
-                    let due = since + idle_unload;
-                    wait = wait.min(due.saturating_duration_since(now));
                 }
                 wait
             };
 
             if !next_sleep.is_zero() {
                 tokio::select! {
-                    _ = room.flush_notify.notified() => {}
+                    // Something changed: work out the next deadline again.
+                    _ = room.flush_notify.notified() => continue,
                     _ = tokio::time::sleep(next_sleep) => {}
                 }
             }
 
-            if room
+            let flush_due = room
                 .inner
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_unloaded()
-            {
-                break;
-            }
-
-            if let Err(err) = flush_and_maybe_compact(&inner, &room, false).await {
-                tracing::warn!(doc = %room.doc_name, error = %err, "yjs delta flush failed");
+                .unsaved
+                .flush_at()
+                .is_some_and(|due| due <= Instant::now());
+            if flush_due {
+                if let Err(err) = flush_and_maybe_compact(&inner, &room, false).await {
+                    tracing::warn!(doc = %room.doc_name, error = %err, "yjs delta flush failed");
+                }
             }
 
             // Check if mirror webhook is due.
@@ -815,7 +1009,7 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let now = Instant::now();
-                if guard.pending_updates.is_empty()
+                if guard.unsaved.is_none()
                     && guard.mirror.is_due(now, mirror_debounce, mirror_max_wait)
                 {
                     guard.mirror = MirrorState::Clean;
@@ -836,7 +1030,8 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                     .inner
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                matches!(guard.lifecycle, RoomLifecycle::Idle { since } if since.elapsed() >= idle_unload)
+                guard.unsaved.is_none()
+                    && matches!(guard.lifecycle, RoomLifecycle::Idle { since } if since.elapsed() >= idle_unload)
             };
 
             if should_unload {
@@ -860,7 +1055,7 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if matches!(r.lifecycle, RoomLifecycle::Idle { .. })
                         && r.peers.is_empty()
-                        && r.pending_updates.is_empty()
+                        && r.unsaved.is_none()
                     {
                         r.lifecycle = RoomLifecycle::Unloaded;
                         rooms_guard.remove(&room.doc_name);
@@ -887,6 +1082,7 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
 struct YjsSession {
     module: Arc<YjsModuleInner>,
     room: Arc<YjsRoom>,
+    channel_id: ChannelId,
     connection_id: u64,
     peer_sink: Arc<dyn PeerSink>,
     active: Arc<AtomicBool>,
@@ -906,62 +1102,50 @@ impl ChannelSession for YjsSession {
                 let client_sv = StateVector::decode_v1(&payload).map_err(|e| {
                     ChannelError::InvalidFrame(format!("invalid Yjs SyncStep1 state vector: {e}"))
                 })?;
-                let (channel_id, diff) = {
+                let diff = {
                     let guard = self
                         .room
                         .inner
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let txn = guard.doc.transact();
-                    (guard.channel_id, txn.encode_state_as_update_v1(&client_sv))
+                    txn.encode_state_as_update_v1(&client_sv)
                 };
-                let reply = encode_channel_frame(channel_id, channel_frame_kind::YJS_SYNC_STEP2, &diff);
+                let reply = encode_channel_frame(
+                    self.channel_id,
+                    channel_frame_kind::YJS_SYNC_STEP2,
+                    &diff,
+                );
                 if !self.peer_sink.try_send_binary(reply) {
                     self.peer_sink.disconnect();
                 }
                 Ok(())
             }
             channel_frame_kind::YJS_SYNC_STEP2 | channel_frame_kind::YJS_UPDATE => {
-                let update = Update::decode_v1(&payload).map_err(|e| {
-                    ChannelError::InvalidFrame(format!("invalid Yjs update: {e}"))
-                })?;
-                let (should_notify, slow_peers) = {
+                let update = decode_update(&payload)?;
+                let (reschedule, slow_peers) = {
                     let mut guard = self
                         .room
                         .inner
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    {
-                        let mut txn = guard.doc.transact_mut();
-                        txn.apply_update(update).map_err(|e| {
-                            ChannelError::InvalidFrame(format!("failed to apply Yjs update: {e}"))
-                        })?;
-                    }
+                    apply_update(&guard.doc, update)?;
                     // For `YJS_UPDATE`, reuse the incoming `raw` frame directly (zero alloc, zero
                     // memcpy). Only `YJS_SYNC_STEP2` re-tags the 5-byte header as `YJS_UPDATE`.
-                    let broadcast = if kind == channel_frame_kind::YJS_UPDATE {
+                    let frame = if kind == channel_frame_kind::YJS_UPDATE {
                         raw
                     } else {
                         encode_channel_frame(
-                            guard.channel_id,
+                            self.channel_id,
                             channel_frame_kind::YJS_UPDATE,
                             &payload,
                         )
                     };
-                    let mut slow_peers: Vec<Arc<dyn PeerSink>> = Vec::new();
-                    for peer in &guard.peers {
-                        if peer.connection_id != self.connection_id
-                            && !peer.sink.try_send_binary(broadcast.clone())
-                        {
-                            slow_peers.push(Arc::clone(&peer.sink));
-                        }
-                    }
-                    guard.pending_bytes += payload.len();
-                    guard.pending_updates.push(payload);
-                    guard.mirror.mark_dirty(Instant::now());
-                    let notify = guard.pending_updates.len() == 1
-                        || guard.pending_bytes >= self.module.config.flush_batch_bytes;
-                    (notify, slow_peers)
+                    let slow_peers = guard.broadcast(&frame, Some(self.connection_id));
+                    let now = Instant::now();
+                    guard.mirror.mark_dirty(now);
+                    let reschedule = guard.unsaved.push(payload, now, &self.module.config);
+                    (reschedule, slow_peers)
                 };
                 for sink in slow_peers {
                     sink.disconnect();
@@ -970,7 +1154,7 @@ impl ChannelSession for YjsSession {
                     .counters
                     .updates_applied_total
                     .fetch_add(1, Ordering::Relaxed);
-                if should_notify {
+                if reschedule {
                     self.room.flush_notify.notify_one();
                 }
                 Ok(())
@@ -1162,7 +1346,7 @@ impl ChannelModule for YjsModule {
 
             let active = Arc::new(AtomicBool::new(true));
             let (room, generation, server_sv) = loop {
-                let room = self.load_or_get_room(&ctx.channel, ctx.channel_id).await?;
+                let room = self.load_or_get_room(&ctx.channel).await?;
                 let mut guard = room
                     .inner
                     .write()
@@ -1185,7 +1369,7 @@ impl ChannelModule for YjsModule {
                         });
                     }
                 }
-                guard.channel_id = ctx.channel_id;
+                guard.channel_id = Some(ctx.channel_id);
                 guard.lifecycle = RoomLifecycle::Active;
                 guard.peers.retain(|p| p.connection_id != ctx.connection_id);
                 guard.peers.push(RoomPeer {
@@ -1203,6 +1387,7 @@ impl ChannelModule for YjsModule {
             let session: Arc<dyn ChannelSession> = Arc::new(YjsSession {
                 module: Arc::clone(&self.inner),
                 room,
+                channel_id: ctx.channel_id,
                 connection_id: ctx.connection_id,
                 peer_sink: ctx.peer,
                 active,
@@ -1313,7 +1498,8 @@ impl ChannelModule for YjsModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::InMemoryYjsStore;
+    use crate::store::{InMemoryYjsStore, UncompactedSize, YjsStoreError};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use warpsync_channels::{ChannelHub, ChannelHubConfig};
     use warpsync_protocol::BinaryChannelFrame;
@@ -1530,5 +1716,240 @@ mod tests {
             ))
             .unwrap();
         assert!(sink_slow.disconnected.load(Ordering::Acquire));
+    }
+
+    /// An in-memory store whose next `failing_appends` appends fail.
+    #[derive(Default)]
+    struct FlakyStore {
+        inner: InMemoryYjsStore,
+        failing_appends: AtomicUsize,
+        appends: AtomicUsize,
+    }
+
+    impl YjsStore for FlakyStore {
+        fn migrate(&self) -> BoxFuture<'_, Result<(), YjsStoreError>> {
+            self.inner.migrate()
+        }
+
+        fn load<'a>(
+            &'a self,
+            doc_name: &'a str,
+        ) -> BoxFuture<'a, Result<Option<StoredYjsDoc>, YjsStoreError>> {
+            self.inner.load(doc_name)
+        }
+
+        fn create_if_absent<'a>(
+            &'a self,
+            doc_name: &'a str,
+            initial_state: &'a [u8],
+        ) -> BoxFuture<'a, Result<StoredYjsDoc, YjsStoreError>> {
+            self.inner.create_if_absent(doc_name, initial_state)
+        }
+
+        fn append_update<'a>(
+            &'a self,
+            doc_name: &'a str,
+            update: &'a [u8],
+        ) -> BoxFuture<'a, Result<(i64, String), YjsStoreError>> {
+            Box::pin(async move {
+                self.appends.fetch_add(1, Ordering::SeqCst);
+                let should_fail = self
+                    .failing_appends
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                if should_fail {
+                    return Err(YjsStoreError::Other("database is down".into()));
+                }
+                self.inner.append_update(doc_name, update).await
+            })
+        }
+
+        fn uncompacted_size<'a>(
+            &'a self,
+            doc_name: &'a str,
+        ) -> BoxFuture<'a, Result<UncompactedSize, YjsStoreError>> {
+            self.inner.uncompacted_size(doc_name)
+        }
+
+        fn compact<'a>(
+            &'a self,
+            doc_name: &'a str,
+            snapshot: &'a [u8],
+            through_seq: i64,
+        ) -> BoxFuture<'a, Result<String, YjsStoreError>> {
+            self.inner.compact(doc_name, snapshot, through_seq)
+        }
+
+        fn delete<'a>(&'a self, doc_name: &'a str) -> BoxFuture<'a, Result<(), YjsStoreError>> {
+            self.inner.delete(doc_name)
+        }
+    }
+
+    /// Types into a document, one update per call.
+    struct Typist {
+        doc: Doc,
+    }
+
+    impl Typist {
+        fn new() -> Self {
+            Self {
+                doc: Doc::with_client_id(7),
+            }
+        }
+
+        fn type_text(&self, text: &str) -> Vec<u8> {
+            let body = self.doc.get_or_insert_text("body");
+            let mut txn = self.doc.transact_mut();
+            let end = body.len(&txn);
+            body.insert(&mut txn, end, text);
+            txn.encode_update_v1()
+        }
+    }
+
+    async fn stored_text(store: &FlakyStore, doc_name: &str) -> String {
+        let stored = store.load(doc_name).await.unwrap().unwrap();
+        let doc = decode_stored_doc(&stored).unwrap();
+        let body = doc.get_or_insert_text("body");
+        let txn = doc.transact();
+        body.get_string(&txn)
+    }
+
+    fn yjs_over(store: &Arc<FlakyStore>, config: YjsConfig) -> (Arc<YjsModule>, Arc<ChannelHub>) {
+        let yjs = Arc::new(YjsModule::new(
+            YjsConfig {
+                prefixes: vec!["doc".into()],
+                ..config
+            },
+            Arc::clone(store) as Arc<dyn YjsStore>,
+        ));
+        let mut hub = ChannelHub::new(ChannelHubConfig::default());
+        hub.register_module(yjs.clone()).unwrap();
+        (yjs, Arc::new(hub))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edits_survive_failed_writes_and_keep_the_room_loaded() {
+        let store = Arc::new(FlakyStore::default());
+        let (yjs, hub) = yjs_over(
+            &store,
+            YjsConfig {
+                flush_interval_ms: 50,
+                idle_unload_secs: 1,
+                ..Default::default()
+            },
+        );
+        let mut conn = hub.new_connection("c".into(), 1, "u".into(), Arc::new(MockSink::default()));
+        conn.join("doc:d".into(), None).await.unwrap();
+        let channel = hub.lookup_channel_id("doc:d").unwrap();
+        let typist = Typist::new();
+        let mut send = |text: &str| {
+            let frame = encode_channel_frame(
+                channel,
+                channel_frame_kind::YJS_UPDATE,
+                &typist.type_text(text),
+            );
+            conn.handle_binary(frame).unwrap();
+        };
+
+        store.failing_appends.store(4, Ordering::SeqCst);
+        send("one ");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send("two");
+        conn.leave(channel);
+
+        // The writes fail well past the idle limit. The room must neither unload nor retry in a
+        // tight loop: the waits between attempts grow from half a second.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(yjs.metrics().active_rooms, 1);
+        assert_eq!(store.appends.load(Ordering::SeqCst), 3);
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(yjs.metrics().active_rooms, 0, "unloads once everything is stored");
+        assert_eq!(stored_text(&store, "doc:d").await, "one two");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn updates_within_the_flush_interval_share_one_write() {
+        let store = Arc::new(FlakyStore::default());
+        let (_yjs, hub) = yjs_over(
+            &store,
+            YjsConfig {
+                flush_interval_ms: 500,
+                ..Default::default()
+            },
+        );
+        let mut conn = hub.new_connection("c".into(), 1, "u".into(), Arc::new(MockSink::default()));
+        conn.join("doc:d".into(), None).await.unwrap();
+        let channel = hub.lookup_channel_id("doc:d").unwrap();
+        let typist = Typist::new();
+        for _ in 0..40 {
+            let frame = encode_channel_frame(
+                channel,
+                channel_frame_kind::YJS_UPDATE,
+                &typist.type_text("x"),
+            );
+            conn.handle_binary(frame).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Two seconds of typing: one write every half second or so, not forty.
+        let appends = store.appends.load(Ordering::SeqCst);
+        assert!((3..=5).contains(&appends), "{appends} writes");
+        assert_eq!(stored_text(&store, "doc:d").await, "x".repeat(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_batch_is_written_without_waiting_for_the_interval() {
+        let store = Arc::new(FlakyStore::default());
+        let (yjs, hub) = yjs_over(
+            &store,
+            YjsConfig {
+                flush_interval_ms: 60_000,
+                flush_batch_bytes: 1_000,
+                ..Default::default()
+            },
+        );
+        let mut conn = hub.new_connection("c".into(), 1, "u".into(), Arc::new(MockSink::default()));
+        conn.join("doc:d".into(), None).await.unwrap();
+        let typist = Typist::new();
+        yjs.apply_external_update("doc:d", &typist.type_text("small"), true)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.appends.load(Ordering::SeqCst), 0);
+        yjs.apply_external_update("doc:d", &typist.type_text(&"y".repeat(2_000)), true)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.appends.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn documents_only_the_server_edits_are_compacted() {
+        let store = Arc::new(FlakyStore::default());
+        let (yjs, _hub) = yjs_over(
+            &store,
+            YjsConfig {
+                compact_after_updates: 5,
+                idle_unload_secs: 1,
+                ..Default::default()
+            },
+        );
+        let typist = Typist::new();
+        for _ in 0..4 {
+            yjs.apply_external_update("doc:d", &typist.type_text("a"), true)
+                .await
+                .unwrap();
+        }
+        assert_eq!(yjs.metrics().active_rooms, 0, "below the limit nothing is loaded");
+        yjs.apply_external_update("doc:d", &typist.type_text("a"), true)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let (_, deltas, _) = store.inner.inspect("doc:d").unwrap();
+        assert_eq!(deltas, 0);
+        assert_eq!(yjs.metrics().active_rooms, 0);
+        assert_eq!(stored_text(&store, "doc:d").await, "aaaaa");
     }
 }

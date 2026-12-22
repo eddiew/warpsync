@@ -1,6 +1,6 @@
 use crate::auth::{AuthError, SliceAuthorizer, TokenVerifier};
 use crate::hub::{AsyncSyncHub, OutboundFrame};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 #[cfg(feature = "channels")]
 use axum::extract::Request;
 use axum::extract::State;
@@ -12,7 +12,6 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-#[cfg(feature = "channels")]
 use bytes::Bytes;
 use futures_util::future::join_all;
 use futures_util::{SinkExt, StreamExt};
@@ -24,10 +23,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 #[cfg(feature = "channels")]
 use warpsync_channels::{ChannelHub, PeerSink};
-use warpsync_protocol::{ClientFrame, ServerFrame, SliceId, PROTOCOL_VERSION};
+use warpsync_protocol::{ClientFrame, ServerFrame, SliceId, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Frames read ahead of the one being handled before the socket applies backpressure.
+const INBOUND_QUEUE_FRAMES: usize = 64;
 const MAX_EXPIRY_SLEEP_CHUNK_MS: u64 = 86_400_000; // 24h
 
 /// Asynchronous readiness probe callback invoked by `GET /readyz`.
@@ -538,6 +539,12 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+/// A frame that needs handling, as opposed to a ping, pong or close.
+enum InboundFrame {
+    Text(Utf8Bytes),
+    Binary(Bytes),
+}
+
 struct DisconnectGuard {
     hub: Arc<AsyncSyncHub>,
     client_id: String,
@@ -562,13 +569,14 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     let (token, client_id, protocol_version) = hello;
 
-    if protocol_version != PROTOCOL_VERSION {
+    if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
         let _ = send_ws_frame(
             &mut ws_tx,
             &ServerFrame::Error {
                 code: "unsupported_protocol".into(),
                 message: format!(
-                    "unsupported protocol version {protocol_version}; expected {PROTOCOL_VERSION}"
+                    "unsupported protocol version {protocol_version}; expected \
+                     {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}"
                 ),
             },
         )
@@ -632,9 +640,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     }
 
     // 2. Register client with hub (queues ServerFrame::Ready) and guard cleanup on exit/drop.
-    let conn = state
-        .hub
-        .connect_client_raw(client_id.clone(), claims.slices, claims.expires_at_ms);
+    let conn = state.hub.connect_client_raw(
+        client_id.clone(),
+        claims.slices,
+        claims.expires_at_ms,
+        protocol_version,
+    );
     let _disconnect_guard = DisconnectGuard {
         hub: Arc::clone(&state.hub),
         client_id: client_id.clone(),
@@ -742,10 +753,31 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     };
 
-    let reader_fut = async {
-        while let Some(msg_res) = ws_rx.next().await {
-            match msg_res {
-                Ok(Message::Text(text)) => {
+    // Read the socket apart from handling its frames, so a ping is answered while a long
+    // subscribe is still running. Otherwise the client would time out and start the subscribe
+    // again.
+    let (inbound_tx, mut inbound_rx) = tokio::sync::mpsc::channel(INBOUND_QUEUE_FRAMES);
+    let pong_tx = ctrl_tx.clone();
+    let socket_reader_fut = async move {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            let forwarded = match msg {
+                Message::Ping(payload) => pong_tx.send(Message::Pong(payload)).await.is_ok(),
+                Message::Pong(_) => true,
+                Message::Close(_) => false,
+                Message::Text(text) => inbound_tx.send(InboundFrame::Text(text)).await.is_ok(),
+                Message::Binary(raw) => inbound_tx.send(InboundFrame::Binary(raw)).await.is_ok(),
+            };
+            if !forwarded {
+                break;
+            }
+        }
+        // Dropping `inbound_tx` lets the handler finish the frames already received, then stop.
+    };
+
+    let handler_fut = async {
+        while let Some(frame) = inbound_rx.recv().await {
+            match frame {
+                InboundFrame::Text(text) => {
                     match serde_json::from_str::<ClientFrame>(text.as_str()) {
                         Ok(ClientFrame::Subscribe { slices }) => {
                             if slices.is_empty() {
@@ -975,13 +1007,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                     }
                 }
-                Ok(Message::Ping(payload)) => {
-                    if ctrl_tx.send(Message::Pong(payload)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Pong(_)) => {}
-                Ok(Message::Binary(payload)) => {
+                InboundFrame::Binary(payload) => {
                     #[cfg(feature = "channels")]
                     if let Some(ref mut cc) = conn_channels {
                         if let Err((channel_id, err)) = cc.handle_binary(payload) {
@@ -1013,14 +1039,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         break;
                     }
                 }
-                Ok(Message::Close(_)) | Err(_) => break,
             }
         }
     };
 
     tokio::select! {
         _ = writer_fut => {}
-        _ = reader_fut => {}
+        _ = async { tokio::join!(socket_reader_fut, handler_fut) } => {}
     }
 }
 
