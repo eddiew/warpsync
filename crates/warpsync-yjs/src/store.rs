@@ -26,6 +26,13 @@ pub struct StoredYjsDoc {
     pub updates: Vec<(i64, Vec<u8>)>,
 }
 
+/// Deltas of a document that are not yet part of its snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UncompactedSize {
+    pub updates: usize,
+    pub bytes: usize,
+}
+
 /// Pluggable persistence backend for [`crate::YjsModule`].
 pub trait YjsStore: Send + Sync {
     /// Creates required schema/tables if they do not exist.
@@ -50,6 +57,12 @@ pub trait YjsStore: Send + Sync {
         doc_name: &'a str,
         update: &'a [u8],
     ) -> BoxFuture<'a, Result<(i64, String), YjsStoreError>>;
+
+    /// Returns how much of `doc_name` is stored as uncompacted deltas.
+    fn uncompacted_size<'a>(
+        &'a self,
+        doc_name: &'a str,
+    ) -> BoxFuture<'a, Result<UncompactedSize, YjsStoreError>>;
 
     /// Atomically writes a compacted snapshot and deletes uncompacted deltas `<= through_seq`.
     /// Returns the document's `generation`.
@@ -88,6 +101,9 @@ const SQL_SELECT_UPDATES: &str =
     "SELECT seq, update_data FROM warpsync.yjs_updates WHERE document_name = $1 ORDER BY seq ASC";
 const SQL_SELECT_GENERATION: &str =
     "SELECT generation::text FROM warpsync.yjs_documents WHERE document_name = $1 LIMIT 1";
+const SQL_SELECT_UNCOMPACTED_SIZE: &str =
+    "SELECT count(*), coalesce(sum(octet_length(update_data)), 0)::bigint \
+     FROM warpsync.yjs_updates WHERE document_name = $1";
 const SQL_INSERT_IF_ABSENT: &str =
     "INSERT INTO warpsync.yjs_documents (document_name, state, updated_at) \
      VALUES ($1, $2, now()) \
@@ -256,6 +272,25 @@ impl YjsStore for PostgresYjsStore {
         })
     }
 
+    fn uncompacted_size<'a>(
+        &'a self,
+        doc_name: &'a str,
+    ) -> BoxFuture<'a, Result<UncompactedSize, YjsStoreError>> {
+        Box::pin(async move {
+            let client = self
+                .pool
+                .get()
+                .await
+                .map_err(|e| YjsStoreError::Pool(e.to_string()))?;
+            let stmt = client.prepare_cached(SQL_SELECT_UNCOMPACTED_SIZE).await?;
+            let row = client.query_one(&stmt, &[&doc_name]).await?;
+            Ok(UncompactedSize {
+                updates: row.get::<_, i64>(0) as usize,
+                bytes: row.get::<_, i64>(1) as usize,
+            })
+        })
+    }
+
     fn compact<'a>(
         &'a self,
         doc_name: &'a str,
@@ -382,6 +417,25 @@ impl YjsStore for InMemoryYjsStore {
                 });
             entry.updates.push((seq, update.to_vec()));
             Ok((seq, entry.generation.clone()))
+        })
+    }
+
+    fn uncompacted_size<'a>(
+        &'a self,
+        doc_name: &'a str,
+    ) -> BoxFuture<'a, Result<UncompactedSize, YjsStoreError>> {
+        Box::pin(async move {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(doc) = guard.docs.get(doc_name) else {
+                return Ok(UncompactedSize::default());
+            };
+            Ok(UncompactedSize {
+                updates: doc.updates.len(),
+                bytes: doc.updates.iter().map(|(_, update)| update.len()).sum(),
+            })
         })
     }
 

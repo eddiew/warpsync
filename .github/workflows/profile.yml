@@ -1,0 +1,92 @@
+name: Profile
+
+# Pushing a commit to a `profile/**` branch profiles it next to the version named in BASELINE.
+on:
+  push:
+    branches: ['profile/**']
+  workflow_dispatch:
+
+env:
+  BASELINE: af2d92c
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+  RUSTFLAGS: -C force-frame-pointers=yes
+
+jobs:
+  soak:
+    name: ${{ matrix.tool }} (${{ matrix.version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: baseline, tool: perf, cycles: 4 }
+          # Long enough to tell a slow leak from an allocator that is still warming up.
+          - { version: head, tool: perf, cycles: 12 }
+          - { version: head, tool: heaptrack, cycles: 4 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out the version to build
+        run: |
+          ref=HEAD
+          if [[ "${{ matrix.version }}" == baseline ]]; then ref="$BASELINE"; fi
+          git worktree add --detach "$RUNNER_TEMP/build" "$ref"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: profile
+          workspaces: ${{ runner.temp }}/build
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install the profiler
+        run: |
+          sudo apt-get update -q
+          if [[ "${{ matrix.tool }}" == perf ]]; then
+            sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)"
+          else
+            sudo apt-get install -yq heaptrack
+          fi
+
+      - name: Build
+        run: cargo build --release --locked -p warpsync-server --bin warpsync-server
+        working-directory: ${{ runner.temp }}/build
+
+      - name: Soak
+        env:
+          CYCLES: ${{ matrix.cycles }}
+        run: |
+          npm install --prefix benchmarks/soak --no-audit --no-fund --silent
+          benchmarks/soak/run.sh ${{ matrix.tool }} "$RUNNER_TEMP/build/target/release/warpsync-server"
+
+      - name: Report CPU
+        if: ${{ !cancelled() && matrix.tool == 'perf' }}
+        working-directory: benchmarks/soak/out
+        run: |
+          echo "=== self"; sudo perf report -f -i perf.data --no-children -g none --percent-limit 0.6 --stdio 2>/dev/null | grep -v '^#' | head -60
+          echo "=== inclusive"; sudo perf report -f -i perf.data --children -g none --percent-limit 2 --stdio 2>/dev/null | grep -E 'warpsync|tokio_postgres|serde|yrs' | head -60
+          echo "=== callers of memcpy"; sudo perf report -f -i perf.data --no-children -g caller,0.5,callee --symbol-filter=memmove --stdio 2>/dev/null | grep -v '^#' | head -80
+
+      - name: Report heap
+        if: ${{ !cancelled() && matrix.tool == 'heaptrack' }}
+        working-directory: benchmarks/soak/out
+        run: |
+          heaptrack_print -f heap* --print-leaks 1 --print-peaks 1 --print-allocators 1 --print-temporary 1 --peak-limit 12 --sub-peak-limit 3 > heap.txt
+          tail -8 heap.txt
+          for section in 'MOST CALLS' 'PEAK MEMORY' 'MEMORY LEAKS' 'MOST TEMPORARY'; do
+            echo "=== $section"; grep -A130 "^$section" heap.txt | cut -c1-220 || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.version }}-${{ matrix.tool }}
+          path: benchmarks/soak/out

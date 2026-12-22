@@ -1030,6 +1030,15 @@ enum ClientChannelState {
     Joined(ChannelId),
 }
 
+/// What the client does with a `ChannelJoined` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinReply {
+    Accepted,
+    /// Every handle was released before the reply arrived. No leave was sent then, because the
+    /// channel had no id yet, so the caller has to send one now.
+    Abandoned,
+}
+
 struct ChannelEntry {
     meta: Option<JsonValue>,
     state: ClientChannelState,
@@ -1109,22 +1118,29 @@ impl ChannelManager {
             .collect()
     }
 
-    fn on_joined(&mut self, channel: String, channel_id: ChannelId, meta: Option<JsonValue>) {
-        if let Some(entry) = self.by_name.get_mut(&channel) {
-            if let ClientChannelState::Joined(old_id) = entry.state {
-                if old_id != channel_id {
-                    self.by_id.remove(&old_id);
-                }
+    fn on_joined(
+        &mut self,
+        channel: String,
+        channel_id: ChannelId,
+        meta: Option<JsonValue>,
+    ) -> JoinReply {
+        let Some(entry) = self.by_name.get_mut(&channel) else {
+            return JoinReply::Abandoned;
+        };
+        if let ClientChannelState::Joined(old_id) = entry.state {
+            if old_id != channel_id {
+                self.by_id.remove(&old_id);
             }
-            entry.state = ClientChannelState::Joined(channel_id);
-            self.by_id.insert(channel_id, channel.clone());
-            let ev = ChannelEvent::Joined {
-                channel,
-                channel_id,
-                meta,
-            };
-            entry.subscribers.retain(|_, tx| tx.send(ev.clone()).is_ok());
         }
+        entry.state = ClientChannelState::Joined(channel_id);
+        self.by_id.insert(channel_id, channel.clone());
+        let ev = ChannelEvent::Joined {
+            channel,
+            channel_id,
+            meta,
+        };
+        entry.subscribers.retain(|_, tx| tx.send(ev.clone()).is_ok());
+        JoinReply::Accepted
     }
 
     fn on_binary(&mut self, frame: BinaryChannelFrame) {
@@ -1897,12 +1913,14 @@ impl SessionState {
         }
     }
 
-    /// The server finished sending the backlog for `slice`. A slice still waiting for
-    /// authorization or a snapshot stays where it is.
-    fn on_caught_up(&mut self, slice: &SliceId) {
-        if let Some(phase @ SlicePhase::CatchingUp) = self.slices.get_mut(slice) {
-            *phase = SlicePhase::Synced;
-        }
+    /// The server finished sending the backlog for `slice`. Returns whether that made it synced:
+    /// a slice still waiting for authorization or a snapshot stays where it is.
+    fn on_caught_up(&mut self, slice: &SliceId) -> bool {
+        let Some(phase @ SlicePhase::CatchingUp) = self.slices.get_mut(slice) else {
+            return false;
+        };
+        *phase = SlicePhase::Synced;
+        true
     }
 
     fn on_resync_required(&mut self, slice: &SliceId) {
@@ -3825,7 +3843,9 @@ async fn run_session(
     // 2. Establish WebSocket connection with timeout.
     ensure_rustls_provider();
     let ws_url = normalize_ws_url(&ctx.config.ws_url);
-    let connect_fut = tokio_tungstenite::connect_async(&ws_url);
+    // Edits are small and frequent, so send each at once rather than wait to fill a packet.
+    let disable_nagle = true;
+    let connect_fut = tokio_tungstenite::connect_async_with_config(&ws_url, None, disable_nagle);
     let ws_stream = tokio::select! {
         biased;
         _ = ctx.stop.wait() => return SessionOutcome::Shutdown,
@@ -4277,10 +4297,24 @@ async fn run_session(
                                 channel_id,
                                 meta,
                             } => {
-                                ctx.channel_manager
+                                let reply = ctx
+                                    .channel_manager
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
                                     .on_joined(channel, channel_id, meta);
+                                if reply == JoinReply::Abandoned {
+                                    let leave = ClientFrame::ChannelLeave { channel_id };
+                                    if let Err(err) = send_client_frame(
+                                        &mut ws_tx,
+                                        &leave,
+                                        ctx.config.connect_timeout,
+                                    )
+                                    .await
+                                    {
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Reconnect(err);
+                                    }
+                                }
                                 continue;
                             }
                             ServerFrame::ChannelRevoked {
@@ -4453,10 +4487,18 @@ async fn handle_server_frame(
             );
             None
         }
-        ServerFrame::CaughtUp { slice, .. } => {
+        ServerFrame::CaughtUp { slice, cursor } => {
+            if !state.on_caught_up(&slice) {
+                return None;
+            }
             // Earlier frames were applied in order before this one was read, so local SQLite
-            // already holds the whole backlog. Nothing to store; only the phase changes.
-            state.on_caught_up(&slice);
+            // already holds the whole backlog. Storing the cursor lets a slice that rarely
+            // changes resume next time instead of downloading a snapshot.
+            match actor_apply_frame(actor_tx, ServerFrame::CaughtUp { slice, cursor }).await {
+                Ok(_) => {}
+                Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                Err(err) => return Some(SessionOutcome::Reconnect(err)),
+            }
             publish_connected_status(status_tx, state, None, None, false);
             None
         }
@@ -5133,14 +5175,13 @@ mod tests {
         drop(actor_tx);
         let (batch_sizes, single_frames) = mock_actor.await.unwrap();
         assert_eq!(batch_sizes, vec![5]);
-        assert_eq!(single_frames.len(), 2);
         assert!(matches!(
-            single_frames[0],
-            ServerFrame::ResyncRequired { .. }
-        ));
-        assert!(matches!(
-            single_frames[1],
-            ServerFrame::SliceRevoked { .. }
+            single_frames.as_slice(),
+            [
+                ServerFrame::CaughtUp { cursor: 10, .. },
+                ServerFrame::ResyncRequired { .. },
+                ServerFrame::SliceRevoked { .. },
+            ]
         ));
     }
 
@@ -5250,5 +5291,30 @@ mod tests {
         assert_eq!(state.active_granted_for_store(), vec![s_resumed.clone()]);
         assert!(state.clear_evicted_for(std::slice::from_ref(&s_cold)));
         assert!(!state.clear_evicted_for(std::slice::from_ref(&s_cold)));
+    }
+
+    #[test]
+    fn a_join_reply_nobody_waits_for_is_reported_as_abandoned() {
+        let mut channels = ChannelManager::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (handle, is_first, _) = channels.register("doc:d1", None, tx.clone());
+        assert!(is_first);
+
+        // Left before the server replied: there is no id to send a leave for yet.
+        assert_eq!(channels.unregister("doc:d1", handle), None);
+        assert_eq!(
+            channels.on_joined("doc:d1".into(), 7, None),
+            JoinReply::Abandoned
+        );
+        assert!(channels.by_id.is_empty());
+
+        // Opened again: the next reply belongs to the new handle.
+        let (handle, _, _) = channels.register("doc:d1", None, tx);
+        assert_eq!(
+            channels.on_joined("doc:d1".into(), 7, None),
+            JoinReply::Accepted
+        );
+        assert!(matches!(rx.try_recv(), Ok(ChannelEvent::Joined { .. })));
+        assert_eq!(channels.unregister("doc:d1", handle), Some(7));
     }
 }

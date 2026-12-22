@@ -161,11 +161,19 @@ impl ClientEngine {
                 self.cursors.remove(&slice);
                 self.staging.remove(&slice);
             }
-            ServerFrame::CaughtUp { .. }
-            | ServerFrame::ChannelJoined { .. }
+            ServerFrame::CaughtUp { slice, cursor } => self.advance_cursor(&slice, cursor),
+            ServerFrame::ChannelJoined { .. }
             | ServerFrame::ChannelRevoked { .. }
             | ServerFrame::ChannelError { .. }
             | ServerFrame::Error { .. } => {}
+        }
+    }
+
+    /// Nothing in `slice` changed up to `cursor`, so a later resume can start from there.
+    /// A slice still waiting on its snapshot has no cursor to advance.
+    fn advance_cursor(&mut self, slice: &SliceId, cursor: Cursor) {
+        if let Some(current) = self.cursors.get_mut(slice) {
+            *current = cursor.max(*current);
         }
     }
 

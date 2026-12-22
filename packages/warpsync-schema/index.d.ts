@@ -357,6 +357,8 @@ export interface ServerConfigOptions {
   notify_on_write?: boolean;
   ringCapacity?: number;
   ring_capacity?: number;
+  ringMaxBytes?: number;
+  ring_max_bytes?: number;
   snapshotChunkSize?: number;
   snapshot_chunk_size?: number;
   clientQueueCapacity?: number;
@@ -391,6 +393,7 @@ export interface WarpSyncServerConfig {
   listen_notify: boolean;
   notify_on_write: boolean;
   ring_capacity?: number;
+  ring_max_bytes?: number;
   snapshot_chunk_size?: number;
   client_queue_capacity?: number;
   fallback_poll_ms?: number;

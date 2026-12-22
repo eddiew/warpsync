@@ -15,4 +15,6 @@ pub mod store;
 
 pub use config::YjsConfig;
 pub use module::{YjsMetricsSnapshot, YjsModule};
-pub use store::{InMemoryYjsStore, PostgresYjsStore, StoredYjsDoc, YjsStore, YjsStoreError};
+pub use store::{
+    InMemoryYjsStore, PostgresYjsStore, StoredYjsDoc, UncompactedSize, YjsStore, YjsStoreError,
+};

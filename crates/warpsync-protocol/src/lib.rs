@@ -1,14 +1,18 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use thiserror::Error;
 
 /// Current WarpSync wire protocol version.
 ///
-/// Version 2 added [`ServerFrame::CaughtUp`]. Client and server must match exactly.
+/// Version 2 added [`ServerFrame::CaughtUp`].
 pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Oldest client version servers still accept, so a server can be upgraded before its clients.
+/// Clients need a server at least as new as they are.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;
 
 /// Boxed `Send` future alias used by `AsyncChangeSource` without requiring runtime crates.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -628,6 +632,19 @@ pub trait AsyncChangeSource: Send + Sync {
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<CommittedTx>, SourceError>> {
         self.read_changes(slice, after_cursor, limit)
+    }
+
+    /// Returns the slices in `positions` that have no published changes after their cursor and
+    /// whose cursor is still retained.
+    ///
+    /// Lets a client resume many quiet slices with one query. A slice left out is only unknown,
+    /// so the default returns none and callers check each slice with
+    /// [`Self::read_changes_published`].
+    fn unchanged_slices<'a>(
+        &'a self,
+        _positions: &'a [(SliceId, Cursor)],
+    ) -> BoxFuture<'a, Result<BTreeSet<SliceId>, SourceError>> {
+        Box::pin(async { Ok(BTreeSet::new()) })
     }
 
     /// Read a consistent point-in-time snapshot of `slice` along with its exact cursor.

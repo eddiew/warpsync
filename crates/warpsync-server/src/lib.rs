@@ -7,6 +7,8 @@ pub mod http;
 pub mod hub;
 pub mod runner;
 
+mod history;
+
 pub use adapter::{InMemorySourceAdapter, SyncSourceAdapter};
 pub use auth::{
     AuthError, CachedSliceAuthorizer, Hs256JwtAuth, Rs256JwtAuth, SliceAuthorizer, TokenVerifier,

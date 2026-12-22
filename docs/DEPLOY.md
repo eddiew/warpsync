@@ -7,10 +7,10 @@
 Pull the published image ([`eddiew/warpsync`](https://hub.docker.com/r/eddiew/warpsync), `linux/amd64` and `linux/arm64`):
 
 ```bash
-docker pull eddiew/warpsync:0.4.0
+docker pull eddiew/warpsync:0.5.0
 ```
 
-Or build it from the repository root with `docker build -t eddiew/warpsync:0.4.0 .`.
+Or build it from the repository root with `docker build -t eddiew/warpsync:0.5.0 .`.
 
 Run it with a mounted JSON config file and secrets passed via environment variables:
 
@@ -21,7 +21,7 @@ docker run --rm -p 4040:4040 \
   -e DATABASE_URL="postgres://app:secret@host.docker.internal:5432/app" \
   -e WARPSYNC_JWT_SECRET="replace-with-strong-secret" \
   -e WARPSYNC_INTERNAL_SECRET="replace-with-internal-secret" \
-  eddiew/warpsync:0.4.0
+  eddiew/warpsync:0.5.0
 ```
 
 The container listens on `0.0.0.0:4040` by default, runs as the non-root `warpsync` user, and checks `GET /healthz` every 15 seconds.
@@ -41,6 +41,7 @@ Pass the config path with `--config /path/to/warpsync.json` or `WARPSYNC_CONFIG`
   "auth_cache_ttl_secs": 30,
   "auth_cache_max_entries": 10000,
   "ring_capacity": 1024,
+  "ring_max_bytes": 33554432,
   "snapshot_chunk_size": 500,
   "client_queue_capacity": 256,
   "fallback_poll_ms": 2000,
@@ -100,6 +101,7 @@ Pass the config path with `--config /path/to/warpsync.json` or `WARPSYNC_CONFIG`
 - `target_table` (optional per `TableConfig`): logical table name emitted in snapshots and outbox ops (defaults to physical `table`). Use it to rename a Postgres table on the wire or vertically split one physical table into multiple client tables; client `TableDef.name` matches `target_table` 1:1.
 - `column_expressions` (optional per `TableConfig`): maps a column in `columns` to a Postgres SQL projection expression evaluated before bytes hit the wire (for example `substring("body", 1, 500)`).
 - `slice_auth_sql`: per-prefix, exact-slice, or fallback (`"*"`) SQL queries wrapped in `SELECT EXISTS (...)`. `$1` is the JWT `sub`; `$2`, `$3`, ... are the colon-delimited segments after the slice prefix. Missing rules fail closed.
+- `ring_capacity` / `ring_max_bytes`: how many recent transactions to keep in memory per slice, and how many bytes across all slices. Reconnecting clients catch up from these without a query. Over the byte limit, the slices written longest ago are dropped first and their clients catch up from Postgres.
 - `auth_cache_ttl_secs` / `auth_cache_max_entries`: bounded TTL cache for `slice_auth_sql` decisions. Entries are invalidated immediately when `/internal/revoke` is called.
 - `auto_manage_triggers` / `verify_triggers`: installs or updates statement-level Postgres capture triggers on startup (`sync_trigger_meta`) and verifies they match the configured schema.
 - `listen_notify` / `notify_on_write`: controls `LISTEN warpsync_wakeup` on the server and `pg_notify('warpsync_wakeup', '')` inside capture triggers. Set `notify_on_write: false` on high-write clusters to avoid Postgres's global `NotifyQueueLock` and use `POST /internal/wakeup` or `fallback_poll_ms` instead.
@@ -147,6 +149,7 @@ Always set `WARPSYNC_INTERNAL_SECRET` in production and keep `/internal/*` off t
   "active_subscriptions": 84,
   "watermark": 182941,
   "ring_entries": 256,
+  "ring_bytes": 91136,
   "txs_pumped_total": 12040,
   "frames_sent_total": 49112,
   "slow_consumers_evicted_total": 0,

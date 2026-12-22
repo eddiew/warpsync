@@ -357,6 +357,7 @@ async fn full_stack_postgres_ws_sqlite_end_to_end() {
         pg_source.clone(),
         HubConfig {
             ring_capacity: 64,
+            ring_max_bytes: 1024 * 1024,
             snapshot_chunk_size: 2,
             client_queue_capacity: 4, // smaller than 8 snapshot chunks!
             fallback_poll_interval: Duration::from_secs(30),

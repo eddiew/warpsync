@@ -18,6 +18,7 @@ const OPTIONAL_SERVER_CONFIG_FIELDS = [
   ['jwtPublicKeyPem', 'jwt_public_key_pem'],
   ['internalSecret', 'internal_secret'],
   ['ringCapacity', 'ring_capacity'],
+  ['ringMaxBytes', 'ring_max_bytes'],
   ['snapshotChunkSize', 'snapshot_chunk_size'],
   ['clientQueueCapacity', 'client_queue_capacity'],
   ['fallbackPollMs', 'fallback_poll_ms'],
