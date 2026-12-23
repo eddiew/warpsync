@@ -1,25 +1,48 @@
-use crate::error::{i64_to_u64, validate_filter_sql, validate_identifier, PgSyncError};
+use crate::error::{
+    i64_to_u64, u64_to_i64, validate_filter_sql, validate_identifier, PgSyncError,
+};
+use futures_util::future::{try_join, try_join_all};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::RwLock;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::IsolationLevel;
-use warpsync_protocol::{RawSliceSnapshot, RequestId, RowMap, SliceId, SliceSnapshot};
+use tokio_postgres::{IsolationLevel, Portal};
+use warpsync_protocol::{
+    Cursor, NextPart, RawSnapshotPart, RequestId, RowMap, SliceId, SliceSnapshot,
+};
 
-/// Shared cache mapping `(table, slice_column)` to its detected Postgres parameter cast
-/// (e.g. `Some("::text::uuid")`), avoiding repeated `pg_attribute` catalog lookups per snapshot.
-pub(crate) type ParamCastCache = RwLock<HashMap<(String, String), Option<&'static str>>>;
+/// Shared cache mapping `(table, column)` to its detected Postgres parameter cast
+/// (e.g. `"::text::uuid"`), avoiding repeated `pg_attribute` catalog lookups per snapshot.
+pub(crate) type ParamCastCache = RwLock<HashMap<(String, String), String>>;
 
 const PUBLISH_OUTBOX_SQL: &str = "SELECT warpsync_publish_outbox()";
 const SNAPSHOT_CURSOR_SQL: &str = "\
-SELECT GREATEST( \
-    COALESCE((SELECT last_published_seq FROM sync_outbox_meta WHERE id = 1), 0), \
-    COALESCE((SELECT retention_floor FROM sync_outbox_meta WHERE id = 1), 0) \
-)";
+SELECT GREATEST(m.last_published_seq, m.retention_floor, 0), COALESCE(m.retention_floor, 0) \
+FROM (SELECT 1) one LEFT JOIN sync_outbox_meta m ON m.id = 1";
 const SNAPSHOT_SETTLED_SQL: &str = "\
 SELECT request_id \
 FROM sync_settled_requests \
 WHERE slice = $1 \
 ORDER BY request_id ASC";
+/// Requests settled at or before a cursor that is still retained: all of them, less those whose
+/// change is after it.
+const SNAPSHOT_SETTLED_AT_SQL: &str = "\
+SELECT request_id \
+FROM sync_settled_requests s \
+WHERE slice = $1 \
+  AND NOT EXISTS ( \
+      SELECT 1 FROM sync_outbox o \
+      WHERE o.xid = s.xid AND o.slice = s.slice \
+        AND (o.published_seq IS NULL OR o.published_seq > $2) \
+  ) \
+ORDER BY request_id ASC";
+
+/// Default size at which a snapshot part ends. Slices smaller than this are read in one go.
+pub const DEFAULT_SNAPSHOT_PART_BYTES: usize = 4 * 1024 * 1024;
+/// Rows in the first fetch from a table. Later fetches are sized by the rows seen so far.
+const FIRST_FETCH_ROWS: usize = 200;
+const FETCH_ROWS: std::ops::RangeInclusive<usize> = 50..=5_000;
 
 /// Declarative specification of how to read one synced Postgres table during a slice snapshot
 /// and capture mutations via Postgres outbox triggers.
@@ -266,23 +289,26 @@ impl TableSnapshotSpec {
         self.build_query_with_casts(&[])
     }
 
-    #[cfg(test)]
-    fn build_raw_query(&self) -> String {
-        self.build_raw_query_with_casts(&[])
+    fn build_query_with_casts(&self, param_casts: &[String]) -> String {
+        self.build_query_inner(param_casts, None, false)
     }
 
-    fn build_query_with_casts(&self, param_casts: &[Option<&str>]) -> String {
-        self.build_query_inner(param_casts, false)
+    /// The query for a snapshot part: row id, JSON text and, for composite keys, the id columns
+    /// one by one. With `after_casts`, only rows after the id bound to the parameters that follow
+    /// the slice's own.
+    fn build_part_query(&self, param_casts: &[String], after_casts: Option<&[String]>) -> String {
+        self.build_query_inner(param_casts, after_casts, true)
     }
 
-    fn build_raw_query_with_casts(&self, param_casts: &[Option<&str>]) -> String {
-        self.build_query_inner(param_casts, true)
-    }
-
-    fn build_query_inner(&self, param_casts: &[Option<&str>], raw_text: bool) -> String {
+    fn build_query_inner(
+        &self,
+        param_casts: &[String],
+        after_casts: Option<&[String]>,
+        part: bool,
+    ) -> String {
         let id_cols = self.effective_id_columns();
         let slice_cols = self.effective_slice_columns();
-        let json_expr = if raw_text {
+        let json_expr = if part {
             "to_jsonb(sub)::text"
         } else {
             "to_jsonb(sub)"
@@ -295,8 +321,22 @@ impl TableSnapshotSpec {
         if all_ids_in_columns {
             let id_expr = format_row_id_expr("sub", &id_cols);
             let order_by = format_order_by_expr("sub", &id_cols);
-            let where_clause =
-                format_where_clause("", &slice_cols, param_casts, self.filter_sql.as_deref());
+            let key_expr = format_key_columns_expr("sub", &id_cols, part);
+            // Rows are ordered by what is selected as their id, so compare that too.
+            let ordered_ids: Vec<String> = id_cols
+                .iter()
+                .map(|c| match self.column_expressions.get(*c) {
+                    Some(expr) => format!("({expr})"),
+                    None => format!("\"{c}\""),
+                })
+                .collect();
+            let where_clause = format_where_clause(
+                "",
+                &slice_cols,
+                param_casts,
+                after_casts.map(|casts| format_after_condition(&ordered_ids, slice_cols.len(), casts)),
+                self.filter_sql.as_deref(),
+            );
             let col_list = self
                 .columns
                 .iter()
@@ -307,21 +347,29 @@ impl TableSnapshotSpec {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "SELECT {id_expr}, {json_expr} \
-                 FROM (SELECT {cols} FROM \"{table}\"{where_clause}) AS sub \
+                "SELECT {id_expr}, {json_expr}{key_expr} \
+                 FROM (SELECT {cols} FROM {sorted_rows} AS \"{table}\") AS sub \
                  ORDER BY {order_by}",
                 id_expr = id_expr,
                 json_expr = json_expr,
                 cols = col_list,
+                sorted_rows = self.format_sorted_rows("", &where_clause, &ordered_ids),
                 table = self.table,
-                where_clause = where_clause,
                 order_by = order_by,
             )
         } else {
             let id_expr = format_row_id_expr("src", &id_cols);
             let order_by = format_order_by_expr("src", &id_cols);
-            let where_clause =
-                format_where_clause("src.", &slice_cols, param_casts, self.filter_sql.as_deref());
+            let key_expr = format_key_columns_expr("src", &id_cols, part);
+            let ordered_ids: Vec<String> =
+                id_cols.iter().map(|c| format!("src.\"{c}\"")).collect();
+            let where_clause = format_where_clause(
+                "src.",
+                &slice_cols,
+                param_casts,
+                after_casts.map(|casts| format_after_condition(&ordered_ids, slice_cols.len(), casts)),
+                self.filter_sql.as_deref(),
+            );
             let col_list = self
                 .columns
                 .iter()
@@ -333,17 +381,26 @@ impl TableSnapshotSpec {
                 .join(", ");
             format!(
                 "SELECT {id_expr}, \
-                        (SELECT {json_expr} FROM (SELECT {cols}) AS sub) \
-                 FROM \"{table}\" AS src{where_clause} \
+                        (SELECT {json_expr} FROM (SELECT {cols}) AS sub){key_expr} \
+                 FROM {sorted_rows} AS src \
                  ORDER BY {order_by}",
                 id_expr = id_expr,
                 json_expr = json_expr,
                 cols = col_list,
-                table = self.table,
-                where_clause = where_clause,
+                sorted_rows = self.format_sorted_rows(" AS src", &where_clause, &ordered_ids),
                 order_by = order_by,
             )
         }
+    }
+
+    /// The slice's rows as they are stored, in id order. Sorting them before they become JSON
+    /// keeps the sort small, and lets a part stop without building the rows after it.
+    fn format_sorted_rows(&self, alias: &str, where_clause: &str, ordered_ids: &[String]) -> String {
+        format!(
+            "(SELECT * FROM \"{table}\"{alias}{where_clause} ORDER BY {order})",
+            table = self.table,
+            order = ordered_ids.join(", "),
+        )
     }
 }
 
@@ -368,18 +425,44 @@ fn format_order_by_expr(alias: &str, id_cols: &[&str]) -> String {
         .join(", ")
 }
 
+/// The id columns as a text array, which a composite row id can't be split back into.
+fn format_key_columns_expr(alias: &str, id_cols: &[&str], part: bool) -> String {
+    if !part || id_cols.len() == 1 {
+        return String::new();
+    }
+    let columns = id_cols
+        .iter()
+        .map(|c| format!("({alias}.\"{c}\")::text"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(", ARRAY[{columns}]")
+}
+
+/// `(id, ...) > ($n, ...)`, with parameters numbered after the slice's `slice_params`.
+fn format_after_condition(ordered_ids: &[String], slice_params: usize, casts: &[String]) -> String {
+    let params = casts
+        .iter()
+        .enumerate()
+        .map(|(idx, cast)| format!("${}{cast}", slice_params + idx + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("({}) > ({params})", ordered_ids.join(", "))
+}
+
 fn format_where_clause(
     qual: &str,
     slice_cols: &[&str],
-    param_casts: &[Option<&str>],
+    param_casts: &[String],
+    after: Option<String>,
     filter_sql: Option<&str>,
 ) -> String {
-    let mut conditions = Vec::with_capacity(slice_cols.len() + usize::from(filter_sql.is_some()));
+    let mut conditions = Vec::with_capacity(slice_cols.len() + 2);
     for (idx, col) in slice_cols.iter().enumerate() {
         let param_idx = idx + 1;
-        let cast = param_casts.get(idx).copied().flatten().unwrap_or("");
+        let cast = param_casts.get(idx).map_or("", String::as_str);
         conditions.push(format!("{qual}\"{col}\" = ${param_idx}{cast}"));
     }
+    conditions.extend(after);
     if let Some(filter) = filter_sql {
         conditions.push(format!("({filter})"));
     }
@@ -562,11 +645,7 @@ pub(crate) async fn read_snapshot_client_with_cache(
         for spec in specs {
             let slice_cols = spec.effective_slice_columns();
             let param_values = resolve_slice_params(slice, entity_value, spec)?;
-            let mut param_casts = Vec::with_capacity(slice_cols.len());
-            for col in &slice_cols {
-                param_casts
-                    .push(resolve_slice_param_cast(&tx, &spec.table, col, cast_cache).await?);
-            }
+            let param_casts = resolve_param_casts(&tx, &spec.table, &slice_cols, cast_cache).await?;
             let sql = spec.build_query_with_casts(&param_casts);
             let sql_params: Vec<&(dyn ToSql + Sync)> = param_values
                 .iter()
@@ -605,25 +684,67 @@ pub(crate) async fn read_snapshot_client_with_cache(
     })
 }
 
-/// Reads a consistent `REPEATABLE READ READ ONLY` raw JSON snapshot of `slice` from Postgres,
-/// returning Postgres's already-serialized `to_jsonb(sub)::text` UTF-8 row strings without
-/// parsing into `serde_json::Value` or allocating `RowMap`s.
-pub async fn read_snapshot_raw_client(
-    client: &mut tokio_postgres::Client,
-    schema: &SnapshotSchema,
-    slice: &SliceId,
-) -> Result<RawSliceSnapshot, PgSyncError> {
-    read_snapshot_raw_client_with_cache(client, schema, slice, None, true).await
+/// Where a snapshot part ended, handed to the client as an opaque
+/// [`SnapshotPosition`](warpsync_protocol::SnapshotPosition).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SnapshotPlace {
+    /// Fingerprint of the slice's tables. A snapshot begun under another configuration can't be
+    /// continued: its stored rows may lack columns.
+    tables: u64,
+    /// The cursor of the first part.
+    cursor: Cursor,
+    /// Index of the table to read next.
+    table: usize,
+    /// Id columns of the last row read from it.
+    after: Option<Vec<String>>,
 }
 
-pub(crate) async fn read_snapshot_raw_client_with_cache(
+impl SnapshotPlace {
+    fn encode(&self) -> Result<String, PgSyncError> {
+        serde_json::to_string(self)
+            .map_err(|err| PgSyncError::InvalidData(format!("snapshot position: {err}")))
+    }
+
+    /// Returns `None` if `position` doesn't fit `specs`.
+    fn decode(position: &str, specs: &[TableSnapshotSpec]) -> Option<Self> {
+        let place: Self = serde_json::from_str(position).ok()?;
+        let spec = specs.get(place.table)?;
+        let fits = place.tables == fingerprint(specs)
+            && place
+                .after
+                .as_ref()
+                .is_none_or(|after| after.len() == spec.effective_id_columns().len());
+        fits.then_some(place)
+    }
+}
+
+/// May differ between builds, which only makes an interrupted snapshot start over.
+fn fingerprint(specs: &[TableSnapshotSpec]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    format!("{specs:?}").hash(&mut hasher);
+    hasher.finish()
+}
+
+/// How [`read_snapshot_part`] reads.
+pub(crate) struct PartOptions<'a> {
+    pub part_bytes: usize,
+    pub cast_cache: &'a ParamCastCache,
+    pub publish_outbox: bool,
+}
+
+/// Reads one part of `slice`'s snapshot in a `REPEATABLE READ READ ONLY` transaction, as the JSON
+/// text Postgres produced.
+///
+/// A part ends once it holds `part_bytes`, so memory and the time the connection is held don't
+/// grow with the slice. The next one continues after the last row's id.
+pub(crate) async fn read_snapshot_part(
     client: &mut tokio_postgres::Client,
     schema: &SnapshotSchema,
     slice: &SliceId,
-    cast_cache: Option<&ParamCastCache>,
-    publish_outbox: bool,
-) -> Result<RawSliceSnapshot, PgSyncError> {
-    if publish_outbox {
+    position: Option<&str>,
+    options: PartOptions<'_>,
+) -> Result<RawSnapshotPart, PgSyncError> {
+    if options.publish_outbox {
         client.query_one(PUBLISH_OUTBOX_SQL, &[]).await?;
     }
 
@@ -634,56 +755,156 @@ pub(crate) async fn read_snapshot_raw_client_with_cache(
         .start()
         .await?;
 
-    // Step 1: Take the REPEATABLE READ snapshot and read its published cursor.
     let meta_row = tx.query_one(SNAPSHOT_CURSOR_SQL, &[]).await?;
     let cursor = i64_to_u64(meta_row.get(0), "cursor")?;
+    let retention_floor = i64_to_u64(meta_row.get(1), "retention_floor")?;
 
-    // Step 2: Query every table registered for this slice as raw JSON object text.
-    let mut tables: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    if let Some((entity_value, specs)) = schema.resolve(slice) {
-        for spec in specs {
-            let slice_cols = spec.effective_slice_columns();
-            let param_values = resolve_slice_params(slice, entity_value, spec)?;
-            let mut param_casts = Vec::with_capacity(slice_cols.len());
-            for col in &slice_cols {
-                param_casts
-                    .push(resolve_slice_param_cast(&tx, &spec.table, col, cast_cache).await?);
-            }
-            let sql = spec.build_raw_query_with_casts(&param_casts);
-            let sql_params: Vec<&(dyn ToSql + Sync)> = param_values
-                .iter()
-                .map(|v| v as &(dyn ToSql + Sync))
-                .collect();
-            let rows = tx.query(&sql, &sql_params).await?;
-            let mut table_rows = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: String = row.get(0);
-                let json_text: String = row.get(1);
-                table_rows.push((id, json_text));
-            }
-            tables
-                .entry(spec.effective_target_table().to_string())
-                .or_default()
-                .extend(table_rows);
+    let (entity_value, specs) = schema.resolve(slice).unwrap_or(("", &[]));
+    let resume_at = position
+        .and_then(|position| SnapshotPlace::decode(position, specs))
+        // The changes since then have to be replayed over the snapshot.
+        .filter(|place| (retention_floor..=cursor).contains(&place.cursor));
+    let resumed = resume_at.is_some();
+    let start = resume_at.unwrap_or_else(|| SnapshotPlace {
+        tables: fingerprint(specs),
+        cursor,
+        table: 0,
+        after: None,
+    });
+
+    // Bound together, so a slice of many tables doesn't wait on a round trip for each.
+    let binding = try_join_all(specs.iter().enumerate().skip(start.table).map(|(idx, spec)| {
+        let after = start.after.as_deref().filter(|_| idx == start.table);
+        bind_part_query(&tx, slice, entity_value, spec, after, options.cast_cache)
+    }));
+    // Most snapshots are a single part, which needs the settled requests too. Asking for them now
+    // saves it a round trip.
+    let settling = async {
+        if resumed {
+            return Ok(None);
         }
+        let settled = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0]).await?;
+        Ok::<_, PgSyncError>(Some(settled))
+    };
+    let (portals, settled_now) = try_join(binding, settling).await?;
+
+    let mut tables = Vec::with_capacity(portals.len());
+    let mut bytes = 0usize;
+    let mut next = None;
+    for (idx, portal) in portals.iter().enumerate() {
+        let table = start.table + idx;
+        let spec = &specs[table];
+        let (rows, stopped_after) = read_table(&tx, portal, &mut bytes, options.part_bytes).await?;
+        if !rows.is_empty() {
+            tables.push((spec.effective_target_table().to_string(), rows));
+        }
+        let more_tables = table + 1 < specs.len();
+        next = match stopped_after {
+            Some(after) => Some((table, Some(after))),
+            None if bytes >= options.part_bytes && more_tables => Some((table + 1, None)),
+            None => continue,
+        };
+        break;
     }
 
-    // Step 3: Collect settled request IDs visible in this exact REPEATABLE READ snapshot
-    // (a row in `sync_settled_requests` is visible iff its transaction's data mutations are).
-    let settled_rows = tx.query(SNAPSHOT_SETTLED_SQL, &[&slice.0]).await?;
-    let settled_request_ids: Vec<RequestId> = settled_rows
-        .into_iter()
-        .map(|row| RequestId::new(row.get::<_, String>(0)))
-        .collect();
-
+    let next = match next {
+        Some((table, after)) => NextPart::At(
+            SnapshotPlace {
+                table,
+                after,
+                ..start
+            }
+            .encode()?,
+        ),
+        None => {
+            let settled = match settled_now {
+                Some(settled) => settled,
+                None => {
+                    let cursor = u64_to_i64(start.cursor, "cursor")?;
+                    tx.query(SNAPSHOT_SETTLED_AT_SQL, &[&slice.0, &cursor]).await?
+                }
+            };
+            NextPart::Done {
+                settled_request_ids: settled
+                    .iter()
+                    .map(|row| RequestId::new(row.get::<_, String>(0)))
+                    .collect(),
+            }
+        }
+    };
+    drop(portals);
     tx.commit().await?;
 
-    Ok(RawSliceSnapshot {
-        slice: slice.clone(),
-        cursor,
+    Ok(RawSnapshotPart {
+        cursor: start.cursor,
+        resumed,
         tables,
-        settled_request_ids,
+        next,
     })
+}
+
+async fn bind_part_query(
+    tx: &tokio_postgres::Transaction<'_>,
+    slice: &SliceId,
+    entity_value: &str,
+    spec: &TableSnapshotSpec,
+    after: Option<&[String]>,
+    cast_cache: &ParamCastCache,
+) -> Result<Portal, PgSyncError> {
+    let cache = Some(cast_cache);
+    let slice_values = resolve_slice_params(slice, entity_value, spec)?;
+    let slice_casts =
+        resolve_param_casts(tx, &spec.table, &spec.effective_slice_columns(), cache).await?;
+    let after_casts = match after {
+        Some(_) => {
+            Some(resolve_param_casts(tx, &spec.table, &spec.effective_id_columns(), cache).await?)
+        }
+        None => None,
+    };
+    let sql = spec.build_part_query(&slice_casts, after_casts.as_deref());
+    let after_values: Vec<&str> = after.into_iter().flatten().map(String::as_str).collect();
+    let params: Vec<&(dyn ToSql + Sync)> = slice_values
+        .iter()
+        .chain(&after_values)
+        .map(|value| value as &(dyn ToSql + Sync))
+        .collect();
+    let statement = tx.prepare(&sql).await?;
+    Ok(tx.bind(&statement, &params).await?)
+}
+
+/// Reads rows until the table ends or `bytes`, the size of the part so far, reaches `part_bytes`.
+/// In the second case it also returns the id columns of the last row.
+async fn read_table(
+    tx: &tokio_postgres::Transaction<'_>,
+    portal: &Portal,
+    bytes: &mut usize,
+    part_bytes: usize,
+) -> Result<(Vec<(String, String)>, Option<Vec<String>>), PgSyncError> {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let bytes_before = *bytes;
+    let mut fetch = FIRST_FETCH_ROWS;
+    loop {
+        let fetched = tx.query_portal(portal, fetch as i32).await?;
+        rows.reserve(fetched.len());
+        for row in &fetched {
+            let json: String = row.get(1);
+            *bytes += json.len();
+            rows.push((row.get(0), json));
+        }
+        let Some(last) = fetched.last().filter(|_| fetched.len() == fetch) else {
+            return Ok((rows, None));
+        };
+        if *bytes >= part_bytes {
+            let after = if last.len() > 2 {
+                last.get(2)
+            } else {
+                vec![last.get(0)]
+            };
+            return Ok((rows, Some(after)));
+        }
+        let row_bytes = ((*bytes - bytes_before) / rows.len()).max(1);
+        fetch = ((part_bytes - *bytes) / row_bytes).clamp(*FETCH_ROWS.start(), *FETCH_ROWS.end());
+    }
 }
 
 fn json_object_to_row_map(value: serde_json::Value, table: &str) -> Result<RowMap, PgSyncError> {
@@ -695,31 +916,47 @@ fn json_object_to_row_map(value: serde_json::Value, table: &str) -> Result<RowMa
     }
 }
 
-async fn resolve_slice_param_cast(
+/// The casts that turn text parameters into the types of `columns`, so Postgres can use its
+/// indexes on them.
+async fn resolve_param_casts(
     tx: &tokio_postgres::Transaction<'_>,
     table: &str,
-    slice_column: &str,
+    columns: &[&str],
     cache: Option<&ParamCastCache>,
-) -> Result<Option<&'static str>, PgSyncError> {
+) -> Result<Vec<String>, PgSyncError> {
+    let mut casts = Vec::with_capacity(columns.len());
+    for column in columns {
+        casts.push(resolve_param_cast(tx, table, column, cache).await?);
+    }
+    Ok(casts)
+}
+
+async fn resolve_param_cast(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+    column: &str,
+    cache: Option<&ParamCastCache>,
+) -> Result<String, PgSyncError> {
+    let key = (table.to_string(), column.to_string());
     if let Some(cache) = cache {
         let guard = cache.read().unwrap_or_else(|p| p.into_inner());
-        if let Some(&cast) = guard.get(&(table.to_string(), slice_column.to_string())) {
-            return Ok(cast);
+        if let Some(cast) = guard.get(&key) {
+            return Ok(cast.clone());
         }
     }
-    let cast = detect_slice_param_cast(tx, table, slice_column).await?;
+    let cast = detect_param_cast(tx, table, column).await?;
     if let Some(cache) = cache {
         let mut guard = cache.write().unwrap_or_else(|p| p.into_inner());
-        guard.insert((table.to_string(), slice_column.to_string()), cast);
+        guard.insert(key, cast.clone());
     }
     Ok(cast)
 }
 
-async fn detect_slice_param_cast(
+async fn detect_param_cast(
     tx: &tokio_postgres::Transaction<'_>,
     table: &str,
-    slice_column: &str,
-) -> Result<Option<&'static str>, PgSyncError> {
+    column: &str,
+) -> Result<String, PgSyncError> {
     let row = tx
         .query_opt(
             "SELECT a.atttypid::regtype::text \
@@ -731,17 +968,14 @@ async fn detect_slice_param_cast(
                AND NOT a.attisdropped \
                AND pg_table_is_visible(c.oid) \
              LIMIT 1",
-            &[&table, &slice_column],
+            &[&table, &column],
         )
         .await?;
-    let cast = match row.as_ref().map(|r| r.get::<_, String>(0)).as_deref() {
-        Some("uuid") => Some("::text::uuid"),
-        Some("bigint") => Some("::text::bigint"),
-        Some("integer") => Some("::text::integer"),
-        Some("smallint") => Some("::text::smallint"),
-        _ => None,
-    };
-    Ok(cast)
+    Ok(match row.map(|row| row.get::<_, String>(0)).as_deref() {
+        // Text parameters compare with these as they are.
+        None | Some("text" | "character varying") => String::new(),
+        Some(column_type) => format!("::text::{column_type}"),
+    })
 }
 
 #[cfg(test)]
@@ -808,19 +1042,13 @@ mod tests {
         .unwrap();
         let sql1 = with_id.build_query();
         assert!(sql1.contains("SELECT (sub.\"id\")::text, to_jsonb(sub)"));
-        assert_eq!(
-            sql1.matches("ORDER BY").count(),
-            1,
-            "query must not duplicate ORDER BY: {sql1}"
-        );
+        let sorted = "(SELECT * FROM \"tasks\" WHERE \"workspace_id\" = $1 ORDER BY \"id\") AS \"tasks\"";
+        assert!(sql1.contains(sorted), "{sql1}");
+        assert!(sql1.ends_with("ORDER BY sub.\"id\""), "{sql1}");
 
-        let raw_sql1 = with_id.build_raw_query();
+        let raw_sql1 = with_id.build_part_query(&[], None);
         assert!(raw_sql1.contains("SELECT (sub.\"id\")::text, to_jsonb(sub)::text"));
-        assert_eq!(
-            raw_sql1.matches("ORDER BY").count(),
-            1,
-            "raw query must not duplicate ORDER BY: {raw_sql1}"
-        );
+        assert!(raw_sql1.contains(sorted), "{raw_sql1}");
 
         let without_id = TableSnapshotSpec::new(
             "tasks",
@@ -831,12 +1059,11 @@ mod tests {
         .unwrap();
         let sql2 = without_id.build_query();
         assert!(sql2.contains("SELECT (src.\"id\")::text"));
-        assert_eq!(sql2.matches("ORDER BY").count(), 1);
+        assert!(sql2.ends_with("ORDER BY src.\"id\""), "{sql2}");
 
-        let raw_sql2 = without_id.build_raw_query();
+        let raw_sql2 = without_id.build_part_query(&[], None);
         assert!(raw_sql2.contains("SELECT (src.\"id\")::text"));
         assert!(raw_sql2.contains("to_jsonb(sub)::text"));
-        assert_eq!(raw_sql2.matches("ORDER BY").count(), 1);
     }
 
     #[test]
@@ -857,7 +1084,7 @@ mod tests {
         .with_filter_sql("deleted_at IS NULL")
         .unwrap();
 
-        let sql = spec.build_query_with_casts(&[Some("::text::uuid"), None]);
+        let sql = spec.build_query_with_casts(&["::text::uuid".to_string(), String::new()]);
         assert!(sql.contains("((sub.\"thread_id\")::text || ':' || (sub.\"user_id\")::text)"));
         assert!(sql.contains(
             "WHERE \"thread_id\" = $1::text::uuid AND \"month\" = $2 AND (deleted_at IS NULL)"

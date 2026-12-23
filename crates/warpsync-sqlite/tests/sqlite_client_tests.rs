@@ -38,6 +38,7 @@ fn snapshot_frames(
         ServerFrame::SnapshotBegin {
             slice: SliceId::new(slice),
             cursor,
+            resumed: false,
         },
         ServerFrame::SnapshotChunk {
             slice: SliceId::new(slice),
@@ -312,6 +313,7 @@ fn typed_queries_all_column_types_joins_indexes_and_unknown_columns() {
         .apply_frame(ServerFrame::SnapshotBegin {
             slice: SliceId::new("ws:1"),
             cursor: 1,
+            resumed: false,
         })
         .unwrap();
     store
@@ -1150,6 +1152,7 @@ fn randomized_equivalence_with_client_engine_25_seeds() {
                     let begin = ServerFrame::SnapshotBegin {
                         slice: slice.clone(),
                         cursor: c,
+                        resumed: false,
                     };
                     core.apply_frame(begin.clone());
                     sqlite.apply_frame(begin).unwrap();
@@ -1428,6 +1431,7 @@ fn cached_upsert_preserves_column_defaults_and_rolled_back_optimistic_flags() {
         .apply_frame(ServerFrame::SnapshotBegin {
             slice: slice.clone(),
             cursor: 1,
+            resumed: false,
         })
         .unwrap();
     let mut row_omitted_default = RowMap::new();
@@ -1563,6 +1567,7 @@ fn cold_bulk_snapshot_rebuilds_indexes_handles_duplicates_and_revokes_cleanly() 
         .apply_frame(ServerFrame::SnapshotBegin {
             slice: slice.clone(),
             cursor: 1,
+            resumed: false,
         })
         .unwrap();
 
@@ -2575,6 +2580,7 @@ fn table_level_change_notifications_filtered_unfiltered_and_noops() {
         .apply_frame(ServerFrame::SnapshotBegin {
             slice: SliceId::new("slice:a"),
             cursor: 1,
+            resumed: false,
         })
         .unwrap();
     client
@@ -2835,6 +2841,7 @@ fn evict_slice_cleans_exclusive_rows_pending_and_metadata_while_preserving_share
             ServerFrame::SnapshotBegin {
                 slice: slice_a.clone(),
                 cursor: 5,
+                resumed: false,
             },
             ServerFrame::SnapshotChunk {
                 slice: slice_a.clone(),
@@ -3527,4 +3534,243 @@ fn caught_up_moves_the_stored_cursor_forward_only() {
     let store = SqliteClientStore::open(&path, basic_schema()).unwrap();
     let subs = store.build_subscriptions(std::slice::from_ref(&slice)).unwrap();
     assert_eq!(subs[0].cursor, Some(900));
+}
+
+fn begin(slice: &SliceId, cursor: u64, resumed: bool) -> ServerFrame {
+    ServerFrame::SnapshotBegin {
+        slice: slice.clone(),
+        cursor,
+        resumed,
+    }
+}
+
+/// A chunk of one task per id, then the end of a part at `position`.
+fn part(slice: &SliceId, ids: std::ops::Range<usize>, position: &str) -> [ServerFrame; 2] {
+    [
+        task_chunk(slice, ids),
+        ServerFrame::SnapshotPart {
+            slice: slice.clone(),
+            position: position.into(),
+        },
+    ]
+}
+
+fn task_chunk(slice: &SliceId, ids: std::ops::Range<usize>) -> ServerFrame {
+    ServerFrame::SnapshotChunk {
+        slice: slice.clone(),
+        table: "tasks".into(),
+        rows: ids
+            .map(|i| (format!("t{i}"), row(&[("title", json!("T")), ("counter", json!(i))])))
+            .collect(),
+    }
+}
+
+fn end(slice: &SliceId, cursor: u64) -> ServerFrame {
+    ServerFrame::SnapshotEnd {
+        slice: slice.clone(),
+        cursor,
+        settled_request_ids: vec![],
+    }
+}
+
+fn count(store: &SqliteClientStore, table: &str) -> i64 {
+    let sql = format!("SELECT COUNT(*) FROM {table}");
+    let conn = store.connection();
+    conn.query_row(&sql, [], |row| row.get(0)).unwrap()
+}
+
+#[test]
+fn an_interrupted_snapshot_continues_after_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("parts.sqlite");
+    let slice = SliceId::new("workspace:ws1");
+    let slices = std::slice::from_ref(&slice);
+    {
+        let mut store = SqliteClientStore::open(&path, basic_schema()).unwrap();
+        store.apply_frame(ready(&["workspace:ws1"])).unwrap();
+        store.apply_frame(begin(&slice, 7, false)).unwrap();
+        for frame in part(&slice, 0..3000, "p1") {
+            store.apply_frame(frame).unwrap();
+        }
+        // The connection drops in the middle of the second part.
+        store.apply_frame(task_chunk(&slice, 3000..3010)).unwrap();
+        assert_eq!(count(&store, "tasks"), 0, "nothing shows before the snapshot ends");
+    }
+
+    let mut store = SqliteClientStore::open(&path, basic_schema()).unwrap();
+    let subs = store.build_subscriptions(slices).unwrap();
+    assert_eq!(subs[0].cursor, None);
+    assert_eq!(subs[0].snapshot_position.as_deref(), Some("p1"));
+
+    store.apply_frame(begin(&slice, 7, true)).unwrap();
+    for frame in part(&slice, 3000..6000, "p2") {
+        store.apply_frame(frame).unwrap();
+    }
+    store.apply_frame(task_chunk(&slice, 6000..6100)).unwrap();
+    let outcome = store.apply_frame(end(&slice, 7)).unwrap();
+    assert!(outcome.dirty_tables.contains("tasks"));
+    assert_eq!(count(&store, "tasks"), 6100);
+    assert_eq!(count(&store, "_sync_slice_rows"), 6100);
+    assert_eq!(count(&store, "_sync_partial_snapshots"), 0);
+    assert_eq!(count(&store, "_sync_partial_snapshot_rows"), 0);
+
+    let subs = store.build_subscriptions(slices).unwrap();
+    assert_eq!(subs[0].cursor, Some(7));
+    assert_eq!(subs[0].snapshot_position, None);
+}
+
+#[test]
+fn a_snapshot_in_parts_replaces_the_rows_a_slice_had() {
+    let slice = SliceId::new("workspace:ws1");
+    let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+    store.apply_frame(ready(&["workspace:ws1"])).unwrap();
+    store.apply_frame(begin(&slice, 1, false)).unwrap();
+    store.apply_frame(task_chunk(&slice, 0..20)).unwrap();
+    store.apply_frame(end(&slice, 1)).unwrap();
+
+    let resync = ServerFrame::ResyncRequired { slice: slice.clone() };
+    store.apply_frame(resync).unwrap();
+    store.apply_frame(begin(&slice, 9, false)).unwrap();
+    for frame in part(&slice, 10..15, "p1") {
+        store.apply_frame(frame).unwrap();
+    }
+    store.apply_frame(task_chunk(&slice, 15..30)).unwrap();
+    assert_eq!(count(&store, "tasks"), 20, "the old rows stay until the new ones are complete");
+    store.apply_frame(end(&slice, 9)).unwrap();
+    assert_eq!(count(&store, "tasks"), 20);
+    let conn = store.connection();
+    let first: i64 = conn
+        .query_row("SELECT MIN(counter) FROM tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(first, 10);
+}
+
+#[test]
+fn saved_snapshot_parts_go_when_the_slice_starts_over_or_is_dropped() {
+    let slice = SliceId::new("workspace:ws1");
+    let resync = ServerFrame::ResyncRequired { slice: slice.clone() };
+    let revoked = ServerFrame::SliceRevoked { slice: slice.clone() };
+    for cleared_by in [begin(&slice, 8, false), resync, revoked, ready(&[])] {
+        let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+        store.apply_frame(ready(&["workspace:ws1"])).unwrap();
+        store.apply_frame(begin(&slice, 7, false)).unwrap();
+        for frame in part(&slice, 0..10, "p1") {
+            store.apply_frame(frame).unwrap();
+        }
+        assert_eq!(count(&store, "_sync_partial_snapshot_rows"), 1);
+        store.apply_frame(cleared_by.clone()).unwrap();
+        assert_eq!(count(&store, "_sync_partial_snapshots"), 0, "{cleared_by:?}");
+        assert_eq!(count(&store, "_sync_partial_snapshot_rows"), 0, "{cleared_by:?}");
+    }
+}
+
+#[test]
+fn a_continued_snapshot_that_is_not_stored_fails_and_leads_to_a_whole_one() {
+    let slice = SliceId::new("workspace:ws1");
+    let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+    store.apply_frame(ready(&["workspace:ws1"])).unwrap();
+    store.apply_frame(begin(&slice, 7, false)).unwrap();
+    for frame in part(&slice, 0..10, "p1") {
+        store.apply_frame(frame).unwrap();
+    }
+    let err = store.apply_frame(begin(&slice, 8, true)).unwrap_err();
+    assert!(matches!(err, SqliteError::SnapshotNotSaved(_)), "{err}");
+    let subs = store.build_subscriptions(std::slice::from_ref(&slice)).unwrap();
+    assert_eq!(subs[0].snapshot_position, None);
+}
+
+#[test]
+fn a_patch_of_a_row_deleted_while_the_snapshot_was_read_is_skipped() {
+    let slice = SliceId::new("workspace:ws1");
+    let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+    store.apply_frame(ready(&["workspace:ws1"])).unwrap();
+    store.apply_frame(begin(&slice, 1, false)).unwrap();
+    store.apply_frame(end(&slice, 1)).unwrap();
+    let mut tx = |cursor: u64, op: RowOp| {
+        let tx = CommittedTx {
+            slice: slice.clone(),
+            cursor,
+            tx_id: cursor,
+            request_id: None,
+            ops: vec![op],
+        };
+        store.apply_frame(ServerFrame::Tx(tx)).unwrap();
+    };
+    tx(
+        2,
+        RowOp::Patch {
+            table: "tasks".into(),
+            id: "gone".into(),
+            fields: row(&[("done", json!(true))]),
+        },
+    );
+    tx(
+        3,
+        RowOp::Delete {
+            table: "tasks".into(),
+            id: "gone".into(),
+        },
+    );
+    assert_eq!(count(&store, "tasks"), 0);
+    assert_eq!(count(&store, "_sync_slice_rows"), 0);
+    assert_eq!(store.cursor(&slice).unwrap(), Some(3));
+}
+
+#[test]
+fn a_slice_catching_up_does_not_replace_rows_another_slice_has_newer() {
+    let old = SliceId::new("space:old");
+    let new = SliceId::new("space:new");
+    let title = |store: &SqliteClientStore| -> String {
+        let conn = store.connection();
+        conn.query_row("SELECT title FROM tasks WHERE id = 't1'", [], |row| row.get(0))
+            .unwrap()
+    };
+    let task = |title: &str| row(&[("title", json!(title)), ("counter", json!(1))]);
+    let tx = |slice: &SliceId, cursor: u64, op: RowOp| {
+        ServerFrame::Tx(CommittedTx {
+            slice: slice.clone(),
+            cursor,
+            tx_id: cursor,
+            request_id: None,
+            ops: vec![op],
+        })
+    };
+    let upsert = |title: &str| RowOp::Upsert {
+        table: "tasks".into(),
+        id: "t1".into(),
+        row: task(title),
+    };
+    let delete = || RowOp::Delete {
+        table: "tasks".into(),
+        id: "t1".into(),
+    };
+    let chunk = ServerFrame::SnapshotChunk {
+        slice: old.clone(),
+        table: "tasks".into(),
+        rows: vec![("t1".into(), task("before the move"))],
+    };
+
+    // The task moves from `old` to `new` at 10. `new` is up to date first, and `old` gets there
+    // from a snapshot at 5 or from its changes.
+    let snapshot = vec![begin(&old, 5, false), chunk, end(&old, 5)];
+    let changes = vec![
+        begin(&old, 1, false),
+        end(&old, 1),
+        tx(&old, 5, upsert("before the move")),
+    ];
+    for catching_up in [snapshot, changes] {
+        let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+        store.apply_frame(ready(&["space:old", "space:new"])).unwrap();
+        store.apply_frame(begin(&new, 9, false)).unwrap();
+        store.apply_frame(end(&new, 9)).unwrap();
+        store.apply_frame(tx(&new, 10, upsert("after the move"))).unwrap();
+        for frame in catching_up {
+            store.apply_frame(frame).unwrap();
+            assert_eq!(title(&store), "after the move");
+        }
+        store.apply_frame(tx(&old, 11, delete())).unwrap();
+        assert_eq!(title(&store), "after the move");
+        store.apply_frame(tx(&new, 12, delete())).unwrap();
+        assert_eq!(count(&store, "tasks"), 0);
+    }
 }

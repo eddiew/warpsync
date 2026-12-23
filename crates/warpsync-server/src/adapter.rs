@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use warpsync_core::InMemoryOutbox;
 use warpsync_protocol::{
-    AsyncChangeSource, BoxFuture, ChangeSource, CommittedTx, Cursor, SliceId, SliceSnapshot,
+    AsyncChangeSource, BoxFuture, ChangeSource, CommittedTx, Cursor, RawSnapshotPart, SliceId, SliceSnapshot,
     SourceError,
 };
 
@@ -86,6 +86,19 @@ where
             .read()
             .map_err(|_| SourceError::Storage("sync source lock poisoned".into()))
             .and_then(|guard| guard.read_snapshot(slice));
+        Box::pin(async move { res })
+    }
+
+    fn read_snapshot_part<'a>(
+        &'a self,
+        slice: &'a SliceId,
+        position: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RawSnapshotPart, SourceError>> {
+        let res = self
+            .inner
+            .read()
+            .map_err(|_| SourceError::Storage("sync source lock poisoned".into()))
+            .and_then(|guard| guard.read_snapshot_part(slice, position));
         Box::pin(async move { res })
     }
 

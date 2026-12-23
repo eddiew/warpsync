@@ -263,6 +263,10 @@ pub struct AppConfig {
     pub ring_max_bytes: usize,
     #[serde(default = "default_snapshot_chunk_size")]
     pub snapshot_chunk_size: usize,
+    /// Size in bytes of the parts a large slice's snapshot is read in. A client that loses its
+    /// connection continues after the last part it stored.
+    #[serde(default = "default_snapshot_part_bytes")]
+    pub snapshot_part_bytes: usize,
     #[serde(default = "default_client_queue_capacity")]
     pub client_queue_capacity: usize,
     #[serde(default = "default_fallback_poll_ms")]
@@ -325,6 +329,10 @@ fn default_snapshot_chunk_size() -> usize {
     500
 }
 
+fn default_snapshot_part_bytes() -> usize {
+    warpsync_postgres::DEFAULT_SNAPSHOT_PART_BYTES
+}
+
 fn default_client_queue_capacity() -> usize {
     256
 }
@@ -368,6 +376,7 @@ impl Default for AppConfig {
             ring_capacity: default_ring_capacity(),
             ring_max_bytes: default_ring_max_bytes(),
             snapshot_chunk_size: default_snapshot_chunk_size(),
+            snapshot_part_bytes: default_snapshot_part_bytes(),
             client_queue_capacity: default_client_queue_capacity(),
             fallback_poll_ms: default_fallback_poll_ms(),
             tail_batch_limit: default_tail_batch_limit(),

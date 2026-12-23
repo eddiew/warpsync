@@ -50,6 +50,7 @@ fn sync(store: &mut SqliteClientStore, slices: &[(&str, Vec<(&str, RowMap)>)]) {
             ServerFrame::SnapshotBegin {
                 slice: SliceId::new(*slice),
                 cursor: 1,
+                resumed: false,
             },
             ServerFrame::SnapshotChunk {
                 slice: SliceId::new(*slice),

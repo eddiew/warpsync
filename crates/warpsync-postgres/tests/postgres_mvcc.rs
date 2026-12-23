@@ -10,7 +10,7 @@ use warpsync_postgres::{
     migrate_pool, write_tx, PostgresChangeSource, SnapshotSchema, TableSnapshotSpec, TxOutboxBuffer,
 };
 use warpsync_protocol::{
-    AsyncChangeSource, RequestId, RowMap, RowOp, SliceId, SourceError,
+    AsyncChangeSource, NextPart, RawSnapshotPart, RequestId, RowMap, RowOp, SliceId, SourceError,
 };
 
 struct TempPostgres {
@@ -983,7 +983,7 @@ async fn single_rtt_outbox_handles_limit_zero_multislice_paging_and_writable_cte
 }
 
 #[tokio::test]
-async fn postgres_read_snapshot_raw_matches_read_snapshot_identically() {
+async fn a_small_slice_is_one_snapshot_part_matching_read_snapshot() {
     let pg = TempPostgres::start().await;
     let _ = setup_tasks_table(&pg.pool).await;
 
@@ -1074,15 +1074,21 @@ async fn postgres_read_snapshot_raw_matches_read_snapshot_identically() {
     let source = PostgresChangeSource::new(pg.pool.clone(), schema);
 
     let typed = source.read_snapshot(&slice).await.unwrap();
-    let raw = source.read_snapshot_raw(&slice).await.unwrap();
+    let raw = source.read_snapshot_part(&slice, None).await.unwrap();
 
-    assert_eq!(raw.slice, typed.slice);
-    assert_eq!(raw.settled_request_ids, typed.settled_request_ids);
+    assert_eq!(raw.cursor, typed.cursor);
+    assert!(!raw.resumed);
+    assert_eq!(
+        raw.next,
+        NextPart::Done {
+            settled_request_ids: typed.settled_request_ids,
+        }
+    );
     assert_eq!(raw.tables.len(), typed.tables.len());
+    let raw_tables: BTreeMap<_, _> = raw.tables.into_iter().collect();
 
     for (table, typed_rows) in &typed.tables {
-        let raw_rows = raw
-            .tables
+        let raw_rows = raw_tables
             .get(table)
             .unwrap_or_else(|| panic!("missing table {table} in raw snapshot"));
         assert_eq!(raw_rows.len(), typed_rows.len());
@@ -1093,6 +1099,210 @@ async fn postgres_read_snapshot_raw_matches_read_snapshot_identically() {
             assert_eq!(&parsed_map, typed_map);
         }
     }
+}
+
+/// A slice of `rows` tasks (`t0000`, ...) in a source whose snapshot parts end after about ten.
+async fn source_with_many_tasks(pg: &TempPostgres, rows: usize) -> PostgresChangeSource {
+    let schema = setup_tasks_table(&pg.pool).await;
+    let client = pg.pool.get().await.unwrap();
+    warpsync_postgres::apply_capture_triggers(&client, &schema)
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO tasks (id, workspace_id, title)
+             SELECT 't' || lpad(n::text, 4, '0'), 'ws1', repeat('x', 1000)
+             FROM generate_series(0, $1::int - 1) n",
+            &[&(rows as i32)],
+        )
+        .await
+        .unwrap();
+    PostgresChangeSource::new(pg.pool.clone(), schema).with_snapshot_part_bytes(200_000)
+}
+
+fn next_position(part: &RawSnapshotPart) -> &str {
+    match &part.next {
+        NextPart::At(position) => position,
+        NextPart::Done { .. } => panic!("expected more parts"),
+    }
+}
+
+/// The slice's rows as a client would have them after storing `parts` and replaying the changes
+/// since.
+async fn replay_over_parts(
+    source: &PostgresChangeSource,
+    slice: &SliceId,
+    parts: Vec<RawSnapshotPart>,
+) -> BTreeMap<String, RowMap> {
+    let cursor = parts[0].cursor;
+    let mut rows: BTreeMap<String, RowMap> = parts
+        .into_iter()
+        .flat_map(|part| part.tables)
+        .flat_map(|(_, rows)| rows)
+        .map(|(id, json)| (id, serde_json::from_str(&json).unwrap()))
+        .collect();
+    for tx in source.read_changes(slice, cursor, 1000).await.unwrap() {
+        for op in tx.ops {
+            match op {
+                RowOp::Upsert { id, row, .. } => {
+                    rows.insert(id, row);
+                }
+                RowOp::Delete { id, .. } => {
+                    rows.remove(&id);
+                }
+                RowOp::Patch { .. } => panic!("capture triggers send whole rows"),
+            }
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn snapshot_parts_read_between_changes_converge() {
+    let pg = TempPostgres::start().await;
+    let source = source_with_many_tasks(&pg, 1000).await;
+    let slice = SliceId::new("workspace:ws1");
+    let client = pg.pool.get().await.unwrap();
+
+    let first = source.read_snapshot_part(&slice, None).await.unwrap();
+    let cursor = first.cursor;
+    let mut position = next_position(&first).to_string();
+    let mut parts = vec![first];
+    let mut changes = [
+        // Rows in the part already read, and rows still to come.
+        "UPDATE tasks SET title = 'changed' WHERE id IN ('t0001', 't0900')",
+        "DELETE FROM tasks WHERE id IN ('t0002', 't0901')",
+        "INSERT INTO tasks (id, workspace_id, title) VALUES ('t0001b', 'ws1', 'new'), ('t0902b', 'ws1', 'new')",
+    ]
+    .into_iter();
+    loop {
+        if let Some(sql) = changes.next() {
+            client.batch_execute(sql).await.unwrap();
+        }
+        let part = source
+            .read_snapshot_part(&slice, Some(&position))
+            .await
+            .unwrap();
+        assert!(part.resumed);
+        assert_eq!(part.cursor, cursor);
+        let next = part.next.clone();
+        parts.push(part);
+        match next {
+            NextPart::At(next) => position = next,
+            NextPart::Done { .. } => break,
+        }
+    }
+    assert!(parts.len() > 4, "only {} parts", parts.len());
+
+    let rows = replay_over_parts(&source, &slice, parts).await;
+    let expected: BTreeMap<String, RowMap> = source
+        .read_snapshot(&slice)
+        .await
+        .unwrap()
+        .tables
+        .remove("tasks")
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(rows.len(), 1000);
+    assert_eq!(rows, expected);
+}
+
+#[tokio::test]
+async fn a_later_snapshot_part_settles_only_requests_up_to_its_cursor() {
+    let pg = TempPostgres::start().await;
+    let source = source_with_many_tasks(&pg, 300).await;
+    let slice = SliceId::new("workspace:ws1");
+    let mut conn = pg.connect_raw().await;
+    let mut settle = async |request: &str| {
+        let tx = conn.transaction().await.unwrap();
+        let op = RowOp::Delete {
+            table: "tasks".into(),
+            id: "none".into(),
+        };
+        write_tx(&tx, &slice, Some(&RequestId::new(request)), &[op])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+
+    settle("before").await;
+    let first = source.read_snapshot_part(&slice, None).await.unwrap();
+    settle("after").await;
+    let mut position = next_position(&first).to_string();
+    let settled = loop {
+        let part = source
+            .read_snapshot_part(&slice, Some(&position))
+            .await
+            .unwrap();
+        match part.next {
+            NextPart::At(next) => position = next,
+            NextPart::Done {
+                settled_request_ids,
+            } => break settled_request_ids,
+        }
+    };
+    assert_eq!(settled, vec![RequestId::new("before")]);
+}
+
+#[tokio::test]
+async fn a_snapshot_starts_over_when_its_position_no_longer_fits() {
+    let pg = TempPostgres::start().await;
+    let source = source_with_many_tasks(&pg, 300).await;
+    let slice = SliceId::new("workspace:ws1");
+    let first = source.read_snapshot_part(&slice, None).await.unwrap();
+    let position = next_position(&first).to_string();
+    let first_rows = |part: &RawSnapshotPart| part.tables[0].1[0].0.clone();
+
+    let resumed = source
+        .read_snapshot_part(&slice, Some(&position))
+        .await
+        .unwrap();
+    assert!(resumed.resumed);
+    assert_ne!(first_rows(&resumed), "t0000");
+
+    // Not a position.
+    let restarted = source
+        .read_snapshot_part(&slice, Some("elsewhere"))
+        .await
+        .unwrap();
+    assert!(!restarted.resumed);
+    assert_eq!(first_rows(&restarted), "t0000");
+
+    // The rows are projected differently now.
+    let mut changed = SnapshotSchema::new();
+    let columns = vec!["id".into(), "title".into()];
+    changed
+        .register_prefix(
+            "workspace",
+            vec![TableSnapshotSpec::new("tasks", "id", columns, "workspace_id").unwrap()],
+        )
+        .unwrap();
+    let reconfigured = PostgresChangeSource::new(pg.pool.clone(), changed);
+    let restarted = reconfigured
+        .read_snapshot_part(&slice, Some(&position))
+        .await
+        .unwrap();
+    assert!(!restarted.resumed);
+    assert_eq!(first_rows(&restarted), "t0000");
+
+    // The changes since the first part were pruned.
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute("INSERT INTO tasks (id, workspace_id, title) VALUES ('u', 'ws1', 'x')")
+        .await
+        .unwrap();
+    source.tail_committed(0, 100).await.unwrap();
+    client
+        .batch_execute("UPDATE sync_outbox_meta SET retention_floor = last_published_seq")
+        .await
+        .unwrap();
+    let restarted = source
+        .read_snapshot_part(&slice, Some(&position))
+        .await
+        .unwrap();
+    assert!(!restarted.resumed);
+    assert!(restarted.cursor > first.cursor);
 }
 
 #[tokio::test]

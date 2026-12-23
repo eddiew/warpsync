@@ -1,8 +1,8 @@
 use crate::error::{i64_to_u64, u64_to_i64, PgSyncError};
 use crate::schema::{ADVISORY_LOCK_PRUNE, CONTROL_CHANNEL};
 use crate::snapshot::{
-    read_snapshot_client_with_cache, read_snapshot_raw_client_with_cache, ParamCastCache,
-    SnapshotSchema,
+    read_snapshot_client_with_cache, read_snapshot_part, ParamCastCache, PartOptions,
+    SnapshotSchema, DEFAULT_SNAPSHOT_PART_BYTES,
 };
 use crate::triggers::WAKEUP_CHANNEL;
 use std::collections::{BTreeSet, HashMap};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio_postgres::types::Json;
 use warpsync_protocol::{
-    AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RawSliceSnapshot, RequestId, RowOp, SliceId,
+    AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RawSnapshotPart, RequestId, RowOp, SliceId,
     SliceSnapshot, SourceError,
 };
 
@@ -87,18 +87,14 @@ pub struct PostgresChangeSource {
     schema: Arc<SnapshotSchema>,
     param_cast_cache: Arc<ParamCastCache>,
     tail_mode: Arc<AtomicU8>,
+    snapshot_part_bytes: usize,
 }
 
 impl PostgresChangeSource {
     /// Creates a new `PostgresChangeSource` over a `deadpool_postgres::Pool` and declarative
     /// [`SnapshotSchema`].
     pub fn new(pool: deadpool_postgres::Pool, schema: SnapshotSchema) -> Self {
-        Self {
-            pool,
-            schema: Arc::new(schema),
-            param_cast_cache: Arc::new(RwLock::new(HashMap::new())),
-            tail_mode: Arc::new(AtomicU8::new(TailMode::Standalone as u8)),
-        }
+        Self::with_shared_schema(pool, Arc::new(schema))
     }
 
     /// Creates a new `PostgresChangeSource` sharing an `Arc<SnapshotSchema>`.
@@ -108,7 +104,14 @@ impl PostgresChangeSource {
             schema,
             param_cast_cache: Arc::new(RwLock::new(HashMap::new())),
             tail_mode: Arc::new(AtomicU8::new(TailMode::Standalone as u8)),
+            snapshot_part_bytes: DEFAULT_SNAPSHOT_PART_BYTES,
         }
+    }
+
+    /// Sets the size at which a snapshot part ends.
+    pub fn with_snapshot_part_bytes(mut self, bytes: usize) -> Self {
+        self.snapshot_part_bytes = bytes.max(1);
+        self
     }
 
     /// Returns the active [`TailMode`] (`Standalone`, `Leader`, or `Follower`).
@@ -458,21 +461,20 @@ impl PostgresChangeSource {
         .map_err(SourceError::from)
     }
 
-    async fn read_snapshot_raw_impl(
+    async fn read_snapshot_part_impl(
         &self,
         slice: &SliceId,
-    ) -> Result<RawSliceSnapshot, SourceError> {
+        position: Option<&str>,
+    ) -> Result<RawSnapshotPart, SourceError> {
         let mut client = self.pool.get().await.map_err(PgSyncError::from)?;
-        let publish_outbox = self.tail_mode() != TailMode::Follower;
-        read_snapshot_raw_client_with_cache(
-            &mut client,
-            &self.schema,
-            slice,
-            Some(&self.param_cast_cache),
-            publish_outbox,
-        )
-        .await
-        .map_err(SourceError::from)
+        let options = PartOptions {
+            part_bytes: self.snapshot_part_bytes,
+            cast_cache: &self.param_cast_cache,
+            publish_outbox: self.tail_mode() != TailMode::Follower,
+        };
+        read_snapshot_part(&mut client, &self.schema, slice, position, options)
+            .await
+            .map_err(SourceError::from)
     }
 
     async fn tail_committed_impl(
@@ -559,11 +561,12 @@ impl AsyncChangeSource for PostgresChangeSource {
         Box::pin(self.read_snapshot_impl(slice))
     }
 
-    fn read_snapshot_raw<'a>(
+    fn read_snapshot_part<'a>(
         &'a self,
         slice: &'a SliceId,
-    ) -> BoxFuture<'a, Result<RawSliceSnapshot, SourceError>> {
-        Box::pin(self.read_snapshot_raw_impl(slice))
+        position: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RawSnapshotPart, SourceError>> {
+        Box::pin(self.read_snapshot_part_impl(slice, position))
     }
 
     fn tail_committed<'a>(

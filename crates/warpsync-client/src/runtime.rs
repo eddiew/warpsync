@@ -1791,7 +1791,7 @@ enum SlicePhase {
     PendingAuth { resumed_from_cursor: bool },
     /// Authorized and awaiting `SnapshotBegin`.
     AwaitingSnapshot,
-    /// Actively buffering `SnapshotBegin` + `SnapshotChunk` frames until `SnapshotEnd`.
+    /// Buffering snapshot frames until `SnapshotPart` or `SnapshotEnd` hands them to SQLite.
     StreamingSnapshot(Vec<ServerFrame>),
     /// Authorized with local rows, still applying the backlog the server sends after a
     /// resume or a snapshot. Ends when `CaughtUp` arrives.
@@ -1907,41 +1907,18 @@ impl SessionState {
             .collect()
     }
 
-    fn begin_snapshot(&mut self, frame: ServerFrame) -> Result<(), ServerFrame> {
-        let slice = match &frame {
-            ServerFrame::SnapshotBegin { slice, .. } => slice,
-            _ => return Err(frame),
-        };
+    fn begin_snapshot(&mut self, slice: &SliceId, begin: ServerFrame) {
         if let Some(phase) = self.slices.get_mut(slice) {
-            *phase = SlicePhase::StreamingSnapshot(vec![frame]);
-            Ok(())
-        } else {
-            Err(frame)
+            *phase = SlicePhase::StreamingSnapshot(vec![begin]);
         }
     }
 
-    fn push_snapshot_chunk(&mut self, frame: ServerFrame) -> Result<(), ServerFrame> {
-        let slice = match &frame {
-            ServerFrame::SnapshotChunk { slice, .. } => slice,
-            _ => return Err(frame),
-        };
-        if let Some(SlicePhase::StreamingSnapshot(buf)) = self.slices.get_mut(slice) {
-            buf.push(frame);
-            Ok(())
-        } else {
-            Err(frame)
-        }
-    }
-
-    fn take_snapshot(&mut self, slice: &SliceId) -> Option<Vec<ServerFrame>> {
+    /// The frames buffered for `slice`, or `None` if it isn't receiving a snapshot. It may have
+    /// been unsubscribed while the server was still sending one, whose remaining frames then have
+    /// to be ignored: SQLite would take them for a complete part.
+    fn snapshot_buffer(&mut self, slice: &SliceId) -> Option<&mut Vec<ServerFrame>> {
         match self.slices.get_mut(slice) {
-            Some(phase @ SlicePhase::StreamingSnapshot(_)) => {
-                let prev = std::mem::replace(phase, SlicePhase::AwaitingSnapshot);
-                match prev {
-                    SlicePhase::StreamingSnapshot(buf) => Some(buf),
-                    _ => unreachable!(),
-                }
-            }
+            Some(SlicePhase::StreamingSnapshot(buffer)) => Some(buffer),
             _ => None,
         }
     }
@@ -4185,14 +4162,6 @@ async fn run_session(
                     .as_mut()
                     .reset(Instant::now() + next_sleep_until(refresh_at_ms));
             }
-            _ = wait_pong_deadline(pong_deadline) => {
-                tracing::warn!(
-                    client_id = %ctx.config.client_id,
-                    "websocket pong timeout elapsed; reconnecting"
-                );
-                close_ws_cleanly(&mut ws_tx).await;
-                return SessionOutcome::Reconnect(ClientError::Timeout);
-            }
             _ = ping_ticker.tick() => {
                 if pong_deadline.is_none() {
                     if let Err(err) = send_ws_message(
@@ -4445,6 +4414,9 @@ async fn run_session(
                 }
             }
             maybe_msg = ws_rx.next() => {
+                // Anything the server sends proves the connection works. Its pong may be waiting
+                // behind a large snapshot.
+                pong_deadline = None;
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => {
                         let frame: ServerFrame = match deserialize_server_frame(text.as_str()) {
@@ -4533,9 +4505,7 @@ async fn run_session(
                             return SessionOutcome::Reconnect(err);
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {
-                        pong_deadline = None;
-                    }
+                    Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(raw))) => {
                         match BinaryChannelFrame::decode(raw) {
                             Ok(decoded) => {
@@ -4563,6 +4533,15 @@ async fn run_session(
                     }
                 }
             }
+            // After the read, so frames already received count.
+            _ = wait_pong_deadline(pong_deadline) => {
+                tracing::warn!(
+                    client_id = %ctx.config.client_id,
+                    "websocket pong timeout elapsed; reconnecting"
+                );
+                close_ws_cleanly(&mut ws_tx).await;
+                return SessionOutcome::Reconnect(ClientError::Timeout);
+            }
         }
     }
 }
@@ -4574,74 +4553,40 @@ async fn handle_server_frame(
     state: &mut SessionState,
 ) -> Option<SessionOutcome> {
     // Buffer `SnapshotBegin` and `SnapshotChunk` locally per slice so the WebSocket reader
-    // drains chunks back-to-back without stalling on the SQLite actor thread, then flush the
-    // entire snapshot in one `ApplyFramesBatch` round-trip when `SnapshotEnd` arrives.
+    // drains chunks back-to-back without stalling on the SQLite actor thread, then flush them in
+    // one `ApplyFramesBatch` round-trip when `SnapshotPart` or `SnapshotEnd` arrives.
     match frame {
-        ServerFrame::SnapshotBegin { slice, cursor } => {
-            match state.begin_snapshot(ServerFrame::SnapshotBegin { slice, cursor }) {
-                Ok(()) => None,
-                Err(stray) => {
-                    let summary = match actor_apply_frame(actor_tx, stray).await {
-                        Ok(summary) => summary,
-                        Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
-                        Err(err) => return Some(SessionOutcome::Reconnect(err)),
-                    };
-                    publish_connected_status(
-                        status_tx,
-                        state,
-                        Some(summary.pending_mutations),
-                        None,
-                        false,
-                    );
-                    None
-                }
+        ServerFrame::SnapshotBegin { ref slice, .. } => {
+            let slice = slice.clone();
+            state.begin_snapshot(&slice, frame);
+            None
+        }
+        ServerFrame::SnapshotChunk { ref slice, .. } => {
+            if let Some(buffer) = state.snapshot_buffer(slice) {
+                buffer.push(frame);
+            }
+            None
+        }
+        ServerFrame::SnapshotPart { ref slice, .. } => {
+            let mut frames = std::mem::take(state.snapshot_buffer(slice)?);
+            frames.push(frame);
+            // Once SQLite has the part, a reconnect continues after it.
+            match actor_apply_frames_batch(actor_tx, frames).await {
+                Ok(_) => None,
+                Err(ClientError::Closed) => Some(SessionOutcome::Shutdown),
+                Err(err) => Some(SessionOutcome::Reconnect(err)),
             }
         }
-        ServerFrame::SnapshotChunk { slice, table, rows } => {
-            match state.push_snapshot_chunk(ServerFrame::SnapshotChunk { slice, table, rows }) {
-                Ok(()) => None,
-                Err(stray) => {
-                    // Stray chunk without a buffered SnapshotBegin: fall through to actor.
-                    let summary = match actor_apply_frame(actor_tx, stray).await {
-                        Ok(summary) => summary,
-                        Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
-                        Err(err) => return Some(SessionOutcome::Reconnect(err)),
-                    };
-                    publish_connected_status(
-                        status_tx,
-                        state,
-                        Some(summary.pending_mutations),
-                        None,
-                        false,
-                    );
-                    None
-                }
-            }
-        }
-        ServerFrame::SnapshotEnd {
-            slice,
-            cursor,
-            settled_request_ids,
-        } => {
-            let slice_for_status = slice.clone();
-            let end_frame = ServerFrame::SnapshotEnd {
-                slice,
-                cursor,
-                settled_request_ids,
-            };
-            let summary_res = match state.take_snapshot(&slice_for_status) {
-                Some(mut frames) => {
-                    frames.push(end_frame);
-                    actor_apply_frames_batch(actor_tx, frames).await
-                }
-                None => actor_apply_frame(actor_tx, end_frame).await,
-            };
-            let summary = match summary_res {
+        ServerFrame::SnapshotEnd { ref slice, .. } => {
+            let slice = slice.clone();
+            let mut frames = std::mem::take(state.snapshot_buffer(&slice)?);
+            frames.push(frame);
+            let summary = match actor_apply_frames_batch(actor_tx, frames).await {
                 Ok(summary) => summary,
                 Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
                 Err(err) => return Some(SessionOutcome::Reconnect(err)),
             };
-            state.on_snapshot_end(&slice_for_status);
+            state.on_snapshot_end(&slice);
             publish_connected_status(
                 status_tx,
                 state,
@@ -5150,6 +5095,7 @@ mod tests {
             ServerFrame::SnapshotBegin {
                 slice: slice_a.clone(),
                 cursor: 10,
+                resumed: false,
             },
             &actor_tx,
             &status_tx,
@@ -5244,6 +5190,7 @@ mod tests {
             ServerFrame::SnapshotBegin {
                 slice: slice_b.clone(),
                 cursor: 20,
+                resumed: false,
             },
             &actor_tx,
             &status_tx,
@@ -5288,6 +5235,7 @@ mod tests {
             ServerFrame::SnapshotBegin {
                 slice: slice_b.clone(),
                 cursor: 21,
+                resumed: false,
             },
             &actor_tx,
             &status_tx,
@@ -5323,6 +5271,56 @@ mod tests {
                 ServerFrame::SliceRevoked { .. },
             ]
         ));
+    }
+
+    #[tokio::test]
+    async fn frames_of_a_snapshot_whose_slice_was_unsubscribed_never_reach_sqlite() {
+        let (actor_tx, mut actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
+        let (status_tx, _status_rx) = watch::channel(SyncStatus::default());
+        let slice = SliceId::new("workspace:a");
+        let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
+        let mut state = SessionState::new(slice_manager, std::slice::from_ref(&slice));
+        let chunk = || ServerFrame::SnapshotChunk {
+            slice: slice.clone(),
+            table: "tasks".into(),
+            rows: vec![("t".into(), RowMap::new())],
+        };
+        let rest = || {
+            vec![
+                chunk(),
+                ServerFrame::SnapshotPart {
+                    slice: slice.clone(),
+                    position: "p".into(),
+                },
+                chunk(),
+                ServerFrame::SnapshotEnd {
+                    slice: slice.clone(),
+                    cursor: 1,
+                    settled_request_ids: vec![],
+                },
+            ]
+        };
+
+        state.mark_subscribed(&SliceSubscription::new(slice.clone(), None));
+        let begin = ServerFrame::SnapshotBegin {
+            slice: slice.clone(),
+            cursor: 1,
+            resumed: false,
+        };
+        for frame in [begin, chunk()] {
+            assert!(handle_server_frame(frame, &actor_tx, &status_tx, &mut state).await.is_none());
+        }
+        state.mark_unsubscribed(&slice);
+        for frame in rest() {
+            assert!(handle_server_frame(frame, &actor_tx, &status_tx, &mut state).await.is_none());
+        }
+        // Nor after subscribing again, until the new snapshot begins.
+        state.mark_subscribed(&SliceSubscription::new(slice.clone(), None));
+        for frame in rest() {
+            assert!(handle_server_frame(frame, &actor_tx, &status_tx, &mut state).await.is_none());
+        }
+        assert!(actor_rx.try_recv().is_err());
+        assert!(matches!(state.slices.get(&slice), Some(SlicePhase::AwaitingSnapshot)));
     }
 
     #[test]

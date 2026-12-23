@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  BASELINE: af2d92c
+  BASELINE: 0ce70c7 # v0.5.2
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
   RUSTFLAGS: -C force-frame-pointers=yes
@@ -90,3 +90,39 @@ jobs:
         with:
           name: ${{ matrix.version }}-${{ matrix.tool }}
           path: benchmarks/soak/out
+
+  # Runners differ in speed, so only versions that took turns on one runner can be compared.
+  cpu:
+    name: CPU, baseline and head in turn
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build both versions
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/baseline" "$BASELINE"
+          git worktree add --detach "$RUNNER_TEMP/head" HEAD
+          for version in baseline head; do
+            (cd "$RUNNER_TEMP/$version" && cargo build --release --locked -p warpsync-server --bin warpsync-server)
+          done
+
+      - name: Soak in turn
+        env:
+          CYCLES: 2
+        run: |
+          npm install --prefix benchmarks/soak --no-audit --no-fund --silent
+          for round in 1 2 3; do
+            for version in baseline head; do
+              echo "=== $version, round $round"
+              benchmarks/soak/run.sh plain "$RUNNER_TEMP/$version/target/release/warpsync-server"
+            done
+          done

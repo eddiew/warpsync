@@ -220,7 +220,9 @@ pub async fn run_server_on_listener(
         }
     };
 
-    let pg_source = Arc::new(PostgresChangeSource::new(pool, schema));
+    let pg_source = Arc::new(
+        PostgresChangeSource::new(pool, schema).with_snapshot_part_bytes(config.snapshot_part_bytes),
+    );
     if config.ha_mode {
         // Start in lock-free Follower mode until the HA coordinator wins the Postgres publisher
         // advisory lock, guaranteeing zero multi-node `FOR UPDATE` contention on startup.

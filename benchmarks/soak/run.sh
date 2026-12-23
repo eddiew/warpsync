@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Profiles a built warpsync-server under the soak load. Linux, Docker and Node 22 or later.
 #
-# usage: run.sh <perf|heaptrack> <path to warpsync-server>
+# usage: run.sh <plain|perf|heaptrack> <path to warpsync-server>
 set -euo pipefail
 
 tool="$1"
@@ -19,7 +19,7 @@ for _ in $(seq 60); do PGPASSWORD=soak psql_in_container -c 'SELECT 1' >/dev/nul
 psql_in_container < schema.sql
 
 case "$tool" in
-  perf) "$server" --config warpsync.json > "$out/server.log" 2>&1 & ;;
+  plain | perf) "$server" --config warpsync.json > "$out/server.log" 2>&1 & ;;
   heaptrack) heaptrack -o "$out/heap" "$server" --config warpsync.json > "$out/server.log" 2>&1 & ;;
   *) echo "unknown tool: $tool" >&2; exit 1 ;;
 esac

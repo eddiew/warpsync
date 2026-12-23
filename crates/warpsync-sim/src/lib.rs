@@ -29,6 +29,9 @@ impl Rng {
     }
 }
 
+/// Pumps that deliver every part of the largest snapshot, with room to spare.
+const MAX_DRAIN_PUMPS: usize = 50;
+
 struct SimClient {
     id: String,
     engine: ClientEngine,
@@ -55,6 +58,7 @@ fn make_row(title: &str, counter: u64) -> RowMap {
 /// - Concurrent overlapping transactions committing out of `seq` order and aborting
 /// - Random WebSocket drops, reconnects, and duplicate frames
 /// - Outbox retention truncation forcing `ResyncRequired` + snapshot recovery
+/// - Snapshots read in parts, with commits, drops and pruning in between
 /// - Slice grants and revocations
 /// - Zero-style optimistic mutations (both accepted and permanently rejected)
 ///
@@ -66,7 +70,7 @@ pub fn run_chaos_simulation(seed: u64, steps: usize) {
     let row_ids: Vec<String> = (0..8).map(|i| format!("row-{i}")).collect();
     let tables = ["tasks", "threads"];
 
-    let mut hub = SyncHub::new(InMemoryOutbox::new(), 6);
+    let mut hub = SyncHub::new(InMemoryOutbox::new().with_snapshot_part_rows(3), 6);
     let mut clients: Vec<SimClient> = (0..3)
         .map(|i| {
             let mut granted = BTreeSet::new();
@@ -324,7 +328,7 @@ fn reconnect_client(hub: &mut SyncHub<InMemoryOutbox>, client: &mut SimClient) {
 }
 
 fn drain_all(hub: &mut SyncHub<InMemoryOutbox>, client: &mut SimClient) {
-    for _ in 0..10 {
+    for _ in 0..MAX_DRAIN_PUMPS {
         let _ = hub.pump(100_000);
         let frames = hub.drain_outbound(&client.id);
         if frames.is_empty() {
@@ -426,7 +430,7 @@ pub fn run_sqlite_chaos_simulation(seed: u64, steps: usize) {
         in_flight_requests: Vec<(RequestId, SliceId, Vec<RowOp>)>,
     }
 
-    let mut hub = SyncHub::new(InMemoryOutbox::new(), 5);
+    let mut hub = SyncHub::new(InMemoryOutbox::new().with_snapshot_part_rows(2), 5);
     let mut clients: Vec<SqliteSimClient> = (0..2)
         .map(|i| {
             let db_path = tmp_dir.path().join(format!("client-{i}.sqlite"));
@@ -691,7 +695,7 @@ pub fn run_sqlite_chaos_simulation(seed: u64, steps: usize) {
         if !client.connected {
             reconnect(&mut hub, client);
         }
-        for _ in 0..10 {
+        for _ in 0..MAX_DRAIN_PUMPS {
             let _ = hub.pump(100_000);
             let frames = hub.drain_outbound(&client.id);
             if frames.is_empty() {
@@ -739,7 +743,7 @@ pub fn run_sqlite_shared_row_move_and_evict_chaos(seed: u64, steps: usize) {
 
     let slices: Vec<SliceId> = (0..3).map(|i| SliceId::new(format!("slice:{i}"))).collect();
     let shared_ids: Vec<String> = (0..6).map(|i| format!("shared-{i}")).collect();
-    let mut hub = SyncHub::new(InMemoryOutbox::new(), 4);
+    let mut hub = SyncHub::new(InMemoryOutbox::new().with_snapshot_part_rows(2), 4);
     let mut granted: BTreeSet<SliceId> = slices.iter().cloned().collect();
 
     // Track the canonical slice owning each shared row so every move emits Delete(old) + Upsert(new).
@@ -885,7 +889,7 @@ pub fn run_sqlite_shared_row_move_and_evict_chaos(seed: u64, steps: usize) {
 
     // Quiesce and verify exact parity across SQLite, ClientEngine, and authoritative DB.
     reconnect(&mut hub, &mut store, &mut engine, &granted);
-    for _ in 0..10 {
+    for _ in 0..MAX_DRAIN_PUMPS {
         let _ = hub.pump(100_000);
         let frames = hub.drain_outbound("c-shared");
         if frames.is_empty() {
@@ -1106,8 +1110,8 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_sqlite_shared_row_move_and_evict_chaos_25_seeds() {
-        for seed in 1..=25u64 {
+    fn deterministic_sqlite_shared_row_move_and_evict_chaos_300_seeds() {
+        for seed in 1..=300u64 {
             run_sqlite_shared_row_move_and_evict_chaos(seed, 200);
         }
     }

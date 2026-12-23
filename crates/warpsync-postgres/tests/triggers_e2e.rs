@@ -17,10 +17,33 @@ use tempfile::TempDir;
 use tokio_postgres::NoTls;
 use warpsync_postgres::{
     apply_capture_triggers, drop_capture_triggers, migrate_pool, read_snapshot_client,
-    read_snapshot_raw_client, verify_capture_triggers, PgSyncError, PostgresChangeSource,
+    verify_capture_triggers, PgSyncError, PostgresChangeSource,
     SnapshotSchema, TableSnapshotSpec,
 };
-use warpsync_protocol::{AsyncChangeSource, RequestId, RowOp, SliceId};
+use warpsync_protocol::{AsyncChangeSource, NextPart, RequestId, RowOp, SliceId};
+
+/// The JSON text of every row in `slice`'s snapshot, read a few bytes at a time.
+async fn raw_tables(
+    source: &PostgresChangeSource,
+    slice: &SliceId,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let source = source.clone().with_snapshot_part_bytes(1);
+    let mut tables: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut position = None;
+    loop {
+        let part = source
+            .read_snapshot_part(slice, position.as_deref())
+            .await
+            .unwrap();
+        for (table, rows) in part.tables {
+            tables.entry(table).or_default().extend(rows);
+        }
+        match part.next {
+            NextPart::At(next) => position = Some(next),
+            NextPart::Done { .. } => return tables,
+        }
+    }
+}
 
 struct TempPostgres {
     _dir: TempDir,
@@ -547,14 +570,12 @@ async fn composite_pk_composite_slice_and_global_slice_snapshots_and_triggers() 
         .await
         .unwrap();
 
-    // Verify composite slice + composite PK via BOTH read_snapshot and read_snapshot_raw!
+    // Verify composite slice + composite PK via both read_snapshot and read_snapshot_part.
     let tm_slice = SliceId::new(format!("thread_month:{t1}:2026-01"));
     let snap = read_snapshot_client(&mut client, &schema, &tm_slice)
         .await
         .unwrap();
-    let raw_snap = read_snapshot_raw_client(&mut client, &schema, &tm_slice)
-        .await
-        .unwrap();
+    let raw_snap = raw_tables(&source, &tm_slice).await;
 
     let rows = &snap.tables["thread_reads"];
     assert_eq!(rows.len(), 2);
@@ -563,7 +584,7 @@ async fn composite_pk_composite_slice_and_global_slice_snapshots_and_triggers() 
     assert_eq!(rows[1].0, format!("{t1}:u2"));
     assert_eq!(rows[1].1.get("read_seq"), Some(&json!(10)));
 
-    let raw_rows = &raw_snap.tables["thread_reads"];
+    let raw_rows = &raw_snap["thread_reads"];
     assert_eq!(raw_rows.len(), 2);
     assert_eq!(raw_rows[0].0, format!("{t1}:u1"));
     let parsed_raw0: BTreeMap<String, serde_json::Value> =
@@ -592,15 +613,13 @@ async fn composite_pk_composite_slice_and_global_slice_snapshots_and_triggers() 
     let cat_snap = read_snapshot_client(&mut client, &schema, &cat_slice)
         .await
         .unwrap();
-    let cat_raw = read_snapshot_raw_client(&mut client, &schema, &cat_slice)
-        .await
-        .unwrap();
+    let cat_raw = raw_tables(&source, &cat_slice).await;
     let cat_ids: Vec<&str> = cat_snap.tables["catalog_items"]
         .iter()
         .map(|(id, _)| id.as_str())
         .collect();
     assert_eq!(cat_ids, vec!["c1", "c3"]);
-    let raw_cat_ids: Vec<&str> = cat_raw.tables["catalog_items"]
+    let raw_cat_ids: Vec<&str> = cat_raw["catalog_items"]
         .iter()
         .map(|(id, _)| id.as_str())
         .collect();
@@ -948,15 +967,13 @@ async fn target_table_column_expressions_and_timestamptz_sqlite_roundtrip() {
         Some(&json!("01234"))
     );
 
-    // Verify `read_snapshot_raw_client` emits identical wire tables & projected JSON.
-    let raw_snap = read_snapshot_raw_client(&mut client, &schema, &ws1)
-        .await
-        .unwrap();
-    assert_eq!(raw_snap.tables.len(), 3);
+    // Verify `read_snapshot_part` emits identical wire tables & projected JSON.
+    let raw_snap = raw_tables(&source, &ws1).await;
+    assert_eq!(raw_snap.len(), 3);
     for target_table in ["items", "item_contents", "item_snippets"] {
-        assert_eq!(raw_snap.tables[target_table].len(), 1);
+        assert_eq!(raw_snap[target_table].len(), 1);
         let parsed: BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(&raw_snap.tables[target_table][0].1).unwrap();
+            serde_json::from_str(&raw_snap[target_table][0].1).unwrap();
         assert_eq!(parsed, snap.tables[target_table][0].1);
     }
 
@@ -1038,6 +1055,7 @@ async fn target_table_column_expressions_and_timestamptz_sqlite_roundtrip() {
         .apply_frame(ServerFrame::SnapshotBegin {
             slice: ws1.clone(),
             cursor: snap.cursor,
+            resumed: false,
         })
         .unwrap();
     for (table, rows) in &snap.tables {

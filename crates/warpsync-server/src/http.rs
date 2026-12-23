@@ -27,6 +27,10 @@ use warpsync_protocol::{ClientFrame, ServerFrame, SliceId, MIN_PROTOCOL_VERSION,
 
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Frames written before the socket is flushed. The write timeout covers one batch and a pong waits
+/// for it to end, so a batch of large frames has to stay short on a slow connection.
+const WRITE_BATCH_FRAMES: usize = 32;
+const WRITE_BATCH_BYTES: usize = 64 * 1024;
 /// Frames read ahead of the one being handled before the socket applies backpressure.
 const INBOUND_QUEUE_FRAMES: usize = 64;
 /// Every open socket holds a read buffer this large. Clients send small frames, so the library's
@@ -724,14 +728,18 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 break;
                             };
                             let sent = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
-                                ws_tx.feed(first_msg).await?;
                                 let mut batched = 1usize;
-                                while batched < 32 {
+                                let mut batched_bytes = message_bytes(&first_msg);
+                                ws_tx.feed(first_msg).await?;
+                                while batched < WRITE_BATCH_FRAMES
+                                    && batched_bytes < WRITE_BATCH_BYTES
+                                {
                                     match outbound_rx.try_recv() {
                                         Ok(next) => {
                                             if let Some(msg) = outbound_to_ws_message(next) {
-                                                ws_tx.feed(msg).await?;
                                                 batched += 1;
+                                                batched_bytes += message_bytes(&msg);
+                                                ws_tx.feed(msg).await?;
                                             }
                                         }
                                         Err(_) => break,
@@ -829,7 +837,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                         allowed_subs.push(sub);
                                     }
                                     Some(SliceAuthOutcome::Denied) => {
-                                        if sub.cursor.is_some() {
+                                        if sub.resumes() {
                                             direct_frames.push(ServerFrame::SliceRevoked {
                                                 slice: sub.slice,
                                             });
@@ -1137,9 +1145,17 @@ async fn read_hello(
 
 fn outbound_to_ws_message(frame: OutboundFrame) -> Option<Message> {
     match frame {
-        OutboundFrame::RawJson(raw) => Some(Message::Text(raw)),
+        OutboundFrame::RawJson(raw) | OutboundFrame::Snapshot(raw, _) => Some(Message::Text(raw)),
         OutboundFrame::Frame(f) => serde_json::to_string(&f).ok().map(|s| Message::Text(s.into())),
         OutboundFrame::Binary(bin) => Some(Message::Binary(bin)),
+    }
+}
+
+fn message_bytes(message: &Message) -> usize {
+    match message {
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) | Message::Ping(bytes) | Message::Pong(bytes) => bytes.len(),
+        Message::Close(_) => 0,
     }
 }
 

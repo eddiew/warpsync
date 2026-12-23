@@ -347,6 +347,7 @@ async fn cold_snapshot_chunking_and_fast_wakeup_live_delivery() {
         ServerFrame::SnapshotBegin {
             slice: s,
             cursor: c,
+            resumed: false,
         } => {
             assert_eq!(s, slice);
             assert_eq!(c, seed_cursor);
@@ -577,7 +578,7 @@ async fn reconnect_catchup_via_ring_db_fallback_and_expired_cursor_resync() {
             }
         );
         match recv_frame(&mut ws).await {
-            ServerFrame::SnapshotBegin { slice: s, cursor } => {
+            ServerFrame::SnapshotBegin { slice: s, cursor, resumed: false } => {
                 assert_eq!(s, slice);
                 assert_eq!(cursor, c6);
             }

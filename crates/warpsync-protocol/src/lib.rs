@@ -7,8 +7,9 @@ use thiserror::Error;
 
 /// Current WarpSync wire protocol version.
 ///
-/// Version 2 added [`ServerFrame::CaughtUp`].
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Version 2 added [`ServerFrame::CaughtUp`]. Version 3 added [`ServerFrame::SnapshotPart`], which
+/// lets an interrupted snapshot continue where it stopped.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Oldest client version servers still accept, so a server can be upgraded before its clients.
 /// Clients need a server at least as new as they are.
@@ -130,23 +131,73 @@ pub struct SliceSnapshot {
     pub settled_request_ids: Vec<RequestId>,
 }
 
-/// Raw pre-serialized JSON snapshot of a slice, allowing database backends (like Postgres
-/// `to_jsonb(sub)::text`) to stream row JSON straight onto WebSockets without parsing into
-/// `RowMap` and re-serializing.
+/// Opaque place in a snapshot, issued by the source that read it. Handing it back continues the
+/// snapshot from there.
+pub type SnapshotPosition = String;
+
+/// One part of a slice's snapshot, small enough to hold in memory.
+///
+/// Rows are JSON text, so a database's own output (Postgres `to_jsonb(sub)::text`) reaches the
+/// WebSocket without being parsed.
+///
+/// Parts are read at different moments, so later ones may already hold changes made after
+/// `cursor`. Replaying every change after `cursor` once the last part is in brings all of them to
+/// the same state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawSliceSnapshot {
-    pub slice: SliceId,
+pub struct RawSnapshotPart {
+    /// Where the first part was read. Every part of one snapshot carries the same cursor.
     pub cursor: Cursor,
-    /// Table name -> list of `(row_id, raw_json_object_string)`.
-    pub tables: BTreeMap<String, Vec<(String, String)>>,
-    pub settled_request_ids: Vec<RequestId>,
+    /// Whether this continues from the requested position. `false` means the snapshot starts over
+    /// and whatever was read before must be discarded.
+    pub resumed: bool,
+    /// Table name and its `(row_id, raw_json_object_string)` rows.
+    pub tables: Vec<(String, Vec<(String, String)>)>,
+    pub next: NextPart,
+}
+
+impl RawSnapshotPart {
+    /// A snapshot in a single part.
+    pub fn whole(snapshot: SliceSnapshot) -> Result<Self, SourceError> {
+        let mut tables = Vec::with_capacity(snapshot.tables.len());
+        for (table, rows) in snapshot.tables {
+            let raw_rows = rows
+                .into_iter()
+                .map(|(id, row)| Ok((id, serde_json::to_string(&row)?)))
+                .collect::<Result<Vec<_>, serde_json::Error>>()
+                .map_err(|err| SourceError::Storage(err.to_string()))?;
+            tables.push((table, raw_rows));
+        }
+        Ok(Self {
+            cursor: snapshot.cursor,
+            resumed: false,
+            tables,
+            next: NextPart::Done {
+                settled_request_ids: snapshot.settled_request_ids,
+            },
+        })
+    }
+}
+
+/// What follows a [`RawSnapshotPart`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextPart {
+    /// More rows, from this position.
+    At(SnapshotPosition),
+    /// Nothing: the snapshot is complete. `settled_request_ids` were committed at or before its
+    /// cursor.
+    Done { settled_request_ids: Vec<RequestId> },
 }
 
 fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
-/// Subscription request for one slice, optionally resuming from a known cursor.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Subscription request for one slice, optionally resuming from a known cursor or, when its
+/// snapshot was interrupted, from the last part the client stored.
 ///
 /// Lower `priority` values are synced first (0 = highest/default priority, e.g. active workspace;
 /// higher numbers = background/history slices).
@@ -155,6 +206,8 @@ pub struct SliceSubscription {
     pub slice: SliceId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Cursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_position: Option<SnapshotPosition>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub priority: u8,
 }
@@ -164,8 +217,19 @@ impl SliceSubscription {
         Self {
             slice,
             cursor,
+            snapshot_position: None,
             priority: 0,
         }
+    }
+
+    pub fn with_snapshot_position(mut self, position: Option<SnapshotPosition>) -> Self {
+        self.snapshot_position = position;
+        self
+    }
+
+    /// Whether the client already stores something of this slice.
+    pub fn resumes(&self) -> bool {
+        self.cursor.is_some() || self.snapshot_position.is_some()
     }
 
     pub fn with_priority(mut self, priority: u8) -> Self {
@@ -294,11 +358,21 @@ pub enum ServerFrame {
     SnapshotBegin {
         slice: SliceId,
         cursor: Cursor,
+        /// Whether the rows that follow continue the parts the client stored. Otherwise the
+        /// snapshot starts over.
+        #[serde(default, skip_serializing_if = "is_false")]
+        resumed: bool,
     },
     SnapshotChunk {
         slice: SliceId,
         table: String,
         rows: Vec<(String, RowMap)>,
+    },
+    /// Everything sent so far for this snapshot is complete up to `position`. A client that stores
+    /// it can continue from there after a disconnect. Only large snapshots have parts.
+    SnapshotPart {
+        slice: SliceId,
+        position: SnapshotPosition,
     },
     SnapshotEnd {
         slice: SliceId,
@@ -357,6 +431,14 @@ struct ReadyWire {
 struct SnapshotBeginWire {
     slice: SliceId,
     cursor: Cursor,
+    #[serde(default)]
+    resumed: bool,
+}
+
+#[derive(Deserialize)]
+struct SnapshotPartWire {
+    slice: SliceId,
+    position: SnapshotPosition,
 }
 
 #[derive(Deserialize)]
@@ -502,6 +584,14 @@ pub fn deserialize_server_frame(text: &str) -> Result<ServerFrame, serde_json::E
             Ok(ServerFrame::SnapshotBegin {
                 slice: w.slice,
                 cursor: w.cursor,
+                resumed: w.resumed,
+            })
+        }
+        Some("snapshot_part") => {
+            let w: SnapshotPartWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::SnapshotPart {
+                slice: w.slice,
+                position: w.position,
             })
         }
         Some("snapshot_end") => {
@@ -600,6 +690,15 @@ pub trait ChangeSource {
     /// Read a consistent point-in-time snapshot of `slice` along with its exact cursor.
     fn read_snapshot(&self, slice: &SliceId) -> Result<SliceSnapshot, SourceError>;
 
+    /// See [`AsyncChangeSource::read_snapshot_part`].
+    fn read_snapshot_part(
+        &self,
+        slice: &SliceId,
+        _position: Option<&str>,
+    ) -> Result<RawSnapshotPart, SourceError> {
+        RawSnapshotPart::whole(self.read_snapshot(slice)?)
+    }
+
     /// Tail newly committed transactions globally strictly after `after_seq`.
     /// Returns `(new_watermark, committed_txs)`.
     fn tail_committed(
@@ -653,31 +752,17 @@ pub trait AsyncChangeSource: Send + Sync {
         slice: &'a SliceId,
     ) -> BoxFuture<'a, Result<SliceSnapshot, SourceError>>;
 
-    /// Optional zero-parse raw JSON snapshot path. Defaults to converting `read_snapshot`
-    /// so existing implementations require zero changes.
-    fn read_snapshot_raw<'a>(
+    /// Reads the part of `slice`'s snapshot that starts at `position`, or the first one.
+    ///
+    /// Sources that can't continue from a position, or no longer retain the changes since the
+    /// snapshot's cursor, start over and say so in [`RawSnapshotPart::resumed`]. The default
+    /// returns [`Self::read_snapshot`] as a single part.
+    fn read_snapshot_part<'a>(
         &'a self,
         slice: &'a SliceId,
-    ) -> BoxFuture<'a, Result<RawSliceSnapshot, SourceError>> {
-        Box::pin(async move {
-            let snap = self.read_snapshot(slice).await?;
-            let mut tables = BTreeMap::new();
-            for (table, rows) in snap.tables {
-                let mut raw_rows = Vec::with_capacity(rows.len());
-                for (id, map) in rows {
-                    let json = serde_json::to_string(&map)
-                        .map_err(|e| SourceError::Storage(e.to_string()))?;
-                    raw_rows.push((id, json));
-                }
-                tables.insert(table, raw_rows);
-            }
-            Ok(RawSliceSnapshot {
-                slice: snap.slice,
-                cursor: snap.cursor,
-                tables,
-                settled_request_ids: snap.settled_request_ids,
-            })
-        })
+        _position: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<RawSnapshotPart, SourceError>> {
+        Box::pin(async move { RawSnapshotPart::whole(self.read_snapshot(slice).await?) })
     }
 
     /// Tail newly committed transactions globally strictly after `after_watermark`.
@@ -712,6 +797,7 @@ mod tests {
             ServerFrame::SnapshotBegin {
                 slice: SliceId::new("workspace:w1"),
                 cursor: 42,
+                    resumed: false,
             },
             ServerFrame::SnapshotChunk {
                 slice: SliceId::new("workspace:w1"),
@@ -857,6 +943,7 @@ mod tests {
                 ServerFrame::SnapshotBegin {
                     slice: SliceId::new("workspace:w1"),
                     cursor: 7,
+                    resumed: false,
                 },
             ),
             (

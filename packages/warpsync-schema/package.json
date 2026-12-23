@@ -1,6 +1,6 @@
 {
   "name": "@warpsync/schema",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Zero-dependency declarative schema, slice, and typed mutation builder for WarpSync",
   "license": "MIT",
   "repository": {

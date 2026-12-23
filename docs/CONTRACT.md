@@ -30,13 +30,14 @@ A local-first, database-agnostic sync engine in Rust verified with deterministic
 All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
 
 **Client → Server:**
-- `Hello { token, client_id, protocol_version }` — the server accepts `1` and `2`, and leaves `CaughtUp` out for version `1`. For any other version it answers `Error { code: "unsupported_protocol" }`.
-- `Subscribe { slices: [{ slice, cursor?, priority? }] }` — requests live sync (and catch-up or snapshot) for one or more slices. Lower `priority` syncs first (`0` is highest). No per-slice `grant_token` is passed on the wire.
+- `Hello { token, client_id, protocol_version }` — the server accepts `1` to `3`. It leaves `CaughtUp` out for version `1`, and `SnapshotPart` out for `1` and `2`. For any other version it answers `Error { code: "unsupported_protocol" }`.
+- `Subscribe { slices: [{ slice, cursor?, snapshot_position?, priority? }] }` — requests live sync (and catch-up or snapshot) for one or more slices. `snapshot_position` continues an interrupted snapshot after the last part the client stored. Lower `priority` syncs first (`0` is highest). No per-slice `grant_token` is passed on the wire.
 - `Unsubscribe { slices }` — stops live delivery for the listed slices.
 
 **Server → Client:**
 - `Ready { slices_granted, expires_at_ms }`
-- `SnapshotBegin { slice, cursor }` / `SnapshotChunk { slice, table, rows }` / `SnapshotEnd { slice, cursor, settled_request_ids? }`
+- `SnapshotBegin { slice, cursor, resumed? }` / `SnapshotChunk { slice, table, rows }` / `SnapshotEnd { slice, cursor, settled_request_ids? }` — with `resumed`, the rows continue the parts the client stored. Otherwise the snapshot starts over, even in the middle of another.
+- `SnapshotPart { slice, position }` — everything sent so far for this snapshot is complete up to `position`. Only snapshots larger than `snapshot_part_bytes` have parts. Parts are read at different moments and all carry the first one's cursor, so the slice is consistent once the changes after that cursor have been applied. The client keeps parts apart from its tables until `SnapshotEnd`.
 - `Tx { slice, cursor, tx_id, request_id?, ops }`
 - `CaughtUp { slice, cursor }` — sent once per subscribe, after the snapshot or the backlog of missed `Tx` frames: everything the server had for `slice` when the client subscribed has now been sent. Only then does the client count the slice as synced. Later frames for `slice` are live.
 - `SliceRevoked { slice }` — access lost; the client drops local rows, cursor, and pending optimistic ops for `slice` (keeping any row still owned by another active slice).
@@ -62,6 +63,7 @@ Clients expose two subscription commands (`subscribe` and `unsubscribe`) plus ex
 All server database access sits behind the DB-agnostic `ChangeSource` / `AsyncChangeSource` trait:
 - `read_changes(slice, after_cursor, limit)` → committed transactions strictly after `after_cursor`, or `CursorExpired`
 - `read_snapshot(slice)` → `(cursor, rows)` from a consistent point-in-time read
+- `read_snapshot_part(slice, position?)` → one part of a large snapshot and the position of the next. Without its own implementation, a source sends every snapshot whole
 - `tail_committed(after_watermark, limit)` → newly committed transactions for live WebSocket fan-out
 
 ### Postgres Capture & ACID Guarantees

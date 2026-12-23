@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use warpsync_client::{
@@ -13,6 +14,7 @@ use warpsync_client::{
     MutationOutcome, QuerySubscription, SliceOptions, StaticTokenProvider, SyncSessionConfig,
     TableChangeEvent, WarpSyncClient, WarpSyncClientConfig,
 };
+use warpsync_core::InMemoryOutbox;
 use warpsync_protocol::{
     AsyncChangeSource, BoxFuture, CommittedTx, Cursor, RequestId, RowMap, RowOp, SliceId,
     SliceSnapshot, SourceError,
@@ -2660,6 +2662,84 @@ async fn wait_synced_after_reconnect_waits_for_the_backlog() {
 
     client.shutdown().await.unwrap();
     server.shutdown(&["client-catch-up"]).await;
+}
+
+/// Forwards connections to `target`, dropping each one after `limit` bytes from the server.
+/// Returns its address and how many connections it has dropped.
+async fn proxy_dropping_after(target: SocketAddr, limit: u64) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::clone(&dropped);
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let drops = Arc::clone(&drops);
+            tokio::spawn(async move {
+                let mut server = TcpStream::connect(target).await.unwrap();
+                let (mut from_client, mut to_client) = client.split();
+                let (from_server, mut to_server) = server.split();
+                let mut from_server = from_server.take(limit);
+                tokio::select! {
+                    _ = tokio::io::copy(&mut from_client, &mut to_server) => {}
+                    _ = tokio::io::copy(&mut from_server, &mut to_client) => {
+                        drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    (addr, dropped)
+}
+
+#[tokio::test]
+async fn a_snapshot_larger_than_any_connection_survives_completes_in_parts() {
+    const ROWS: usize = 600;
+    let slice = SliceId::new("workspace:large");
+    let adapter = SyncSourceAdapter::new(InMemoryOutbox::new().with_snapshot_part_rows(50));
+    for i in 0..ROWS {
+        adapter.write().commit_immediate(
+            slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: format!("t{i:04}"),
+                row: task_row(&format!("t{i:04}"), &"x".repeat(2000), false),
+            }],
+        );
+    }
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start("127.0.0.1:0".parse().unwrap(), adapter, auth.clone()).await;
+    // The slice is 1.2 MB, and no connection gets more than a third of it.
+    let (proxy, dropped) = proxy_dropping_after(server.addr, 400_000).await;
+
+    let dir = TempDir::new().unwrap();
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(dir.path().join("large.sqlite")),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 2,
+    })
+    .await
+    .unwrap();
+    let token = auth
+        .sign_for_duration("user-large", std::slice::from_ref(&slice), Duration::from_secs(300))
+        .unwrap();
+    let mut config = SyncSessionConfig::new(
+        format!("ws://{proxy}/sync/ws"),
+        "client-large",
+        Arc::new(StaticTokenProvider::new(token, vec![slice.clone()])),
+    );
+    config.initial_slices = vec![slice];
+    client.connect_sync(config).await.unwrap();
+    client.wait_synced(Duration::from_secs(30)).await.unwrap();
+
+    let count = client.query_raw("SELECT COUNT(*) FROM tasks", &[]).await.unwrap();
+    assert_eq!(count.rows[0][0], json!(ROWS));
+    let dropped = dropped.load(Ordering::Relaxed);
+    assert!((2..=5).contains(&dropped), "{dropped} connections dropped");
+
+    client.shutdown().await.unwrap();
+    server.shutdown(&["client-large"]).await;
 }
 
 /// A local client, a server holding one seeded task, and the config that connects them.

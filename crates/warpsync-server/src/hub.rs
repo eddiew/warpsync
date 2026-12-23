@@ -7,17 +7,26 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use warpsync_protocol::{
-    deserialize_server_frame, AsyncChangeSource, CommittedTx, Cursor, RawSliceSnapshot, RequestId,
-    ServerFrame, SliceId, SliceSubscription, SourceError, PROTOCOL_VERSION,
+    deserialize_server_frame, AsyncChangeSource, CommittedTx, Cursor, NextPart, RawSnapshotPart,
+    RequestId, ServerFrame, SliceId, SliceSubscription, SnapshotPosition, SourceError,
+    PROTOCOL_VERSION,
 };
 
 /// How long a snapshot or backlog waits for a client that isn't reading.
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The protocol version that added `ServerFrame::CaughtUp`.
 const CAUGHT_UP_PROTOCOL_VERSION: u32 = 2;
+/// The protocol version that added `ServerFrame::SnapshotPart`.
+const SNAPSHOT_PART_PROTOCOL_VERSION: u32 = 3;
+/// A snapshot chunk ends at this many bytes, or at `snapshot_chunk_size` rows. Small chunks let a
+/// slow connection show progress and leave room for pongs in between.
+const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
+/// Snapshot frames queued for one client. The queue has room for many more, which a slow client
+/// would fill with megabytes of rows.
+const SNAPSHOT_WINDOW_FRAMES: usize = 16;
 
 /// Tuning parameters for [`AsyncSyncHub`].
 #[derive(Debug, Clone)]
@@ -87,6 +96,8 @@ struct HubCounters {
 pub enum OutboundFrame {
     Frame(ServerFrame),
     RawJson(Utf8Bytes),
+    /// Part of a snapshot, which holds a place in [`SNAPSHOT_WINDOW_FRAMES`] until it is written.
+    Snapshot(Utf8Bytes, Arc<OwnedSemaphorePermit>),
     Binary(Bytes),
 }
 
@@ -114,6 +125,12 @@ enum BorrowedServerFrame<'a> {
     SnapshotBegin {
         slice: &'a SliceId,
         cursor: Cursor,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        resumed: bool,
+    },
+    SnapshotPart {
+        slice: &'a SliceId,
+        position: &'a str,
     },
     SnapshotEnd {
         slice: &'a SliceId,
@@ -178,6 +195,27 @@ impl ClientSender {
             ClientSender::Typed(tx) => tx.send(decode_own_frame(&json)).await.is_ok(),
         };
         sent.then_some(()).ok_or(SendFailure::Closed)
+    }
+
+    /// Sends a snapshot frame once the client has read enough of the ones before it.
+    async fn send_snapshot_json(
+        &self,
+        json: Utf8Bytes,
+        window: &Arc<Semaphore>,
+    ) -> Result<(), SendFailure> {
+        match self {
+            ClientSender::Raw(tx) => {
+                let place = Arc::clone(window).acquire_owned();
+                // The window is never closed, but the client may leave while its queue is full.
+                let place = tokio::select! {
+                    place = place => place.map_err(|_| SendFailure::Closed)?,
+                    () = tx.closed() => return Err(SendFailure::Closed),
+                };
+                let frame = OutboundFrame::Snapshot(json, Arc::new(place));
+                tx.send(frame).await.map_err(|_| SendFailure::Closed)
+            }
+            ClientSender::Typed(_) => self.send_json(json).await,
+        }
     }
 
     fn free_slots(&self) -> usize {
@@ -394,6 +432,13 @@ impl HubState {
         self.history.push(slice, encoded);
     }
 
+    /// Whether the connection being served is still open and may read `slice`.
+    fn is_granted(&self, client: &Subscriber<'_>, slice: &SliceId) -> bool {
+        self.clients.get(client.client_id).is_some_and(|handle| {
+            handle.connection_id == client.connection_id && handle.granted.contains(slice)
+        })
+    }
+
     /// Queues an already serialized snapshot. Returns whether all of it was queued.
     fn enqueue_snapshot(
         &mut self,
@@ -417,7 +462,71 @@ impl HubState {
 struct Subscriber<'a> {
     client_id: &'a str,
     connection_id: u64,
+    protocol_version: u32,
     tx: ClientSender,
+}
+
+/// Reads a slice's snapshot part by part, each continuing where the previous one ended.
+///
+/// If the source can't continue, it starts over: a part that isn't `resumed` replaces the ones
+/// before it.
+struct SnapshotReader<'a> {
+    source: &'a dyn AsyncChangeSource,
+    slice: &'a SliceId,
+    next: ReadNext,
+}
+
+enum ReadNext {
+    /// The first part, from the position the client stored, if any.
+    First(Option<SnapshotPosition>),
+    Following(SnapshotPosition),
+    Nothing,
+}
+
+impl<'a> SnapshotReader<'a> {
+    fn new(
+        source: &'a dyn AsyncChangeSource,
+        slice: &'a SliceId,
+        stored_position: Option<SnapshotPosition>,
+    ) -> Self {
+        Self {
+            source,
+            slice,
+            next: ReadNext::First(stored_position),
+        }
+    }
+
+    /// Returns `None` after the last part.
+    async fn read(&mut self) -> Result<Option<SnapshotPart>, SourceError> {
+        let (position, first) = match &self.next {
+            ReadNext::First(position) => (position.as_deref(), true),
+            ReadNext::Following(position) => (Some(position.as_str()), false),
+            ReadNext::Nothing => return Ok(None),
+        };
+        let part = self.source.read_snapshot_part(self.slice, position).await?;
+        self.next = match &part.next {
+            NextPart::At(position) => ReadNext::Following(position.clone()),
+            NextPart::Done { .. } => ReadNext::Nothing,
+        };
+        Ok(Some(SnapshotPart {
+            begins: first || !part.resumed,
+            part,
+        }))
+    }
+}
+
+struct SnapshotPart {
+    part: RawSnapshotPart,
+    /// Whether `SnapshotBegin` precedes it.
+    begins: bool,
+}
+
+/// Why a client gets a snapshot.
+enum SnapshotStart {
+    /// It has no cursor. An interrupted snapshot continues from the position it stored.
+    Requested(Option<SnapshotPosition>),
+    /// The source no longer retains its cursor, so its rows must be replaced.
+    CursorExpired,
 }
 
 /// How a catch-up ended.
@@ -994,12 +1103,14 @@ impl AsyncSyncHub {
                 Subscriber {
                     client_id,
                     connection_id: handle.connection_id,
+                    protocol_version: handle.protocol_version,
                     tx: handle.tx.clone(),
                 }
             };
 
             let Some(cursor) = sub.cursor else {
-                self.subscribe_with_snapshot(&client, &sub.slice, false).await;
+                self.subscribe_with_snapshot(&client, &sub.slice, SnapshotStart::Requested(sub.snapshot_position))
+                    .await;
                 continue;
             };
             let cursor = if unchanged.contains(&sub.slice) {
@@ -1009,7 +1120,8 @@ impl AsyncSyncHub {
             };
             let outcome = self.catchup_and_attach(&client, &sub.slice, cursor).await;
             if outcome == CatchUpOutcome::CursorExpired {
-                self.subscribe_with_snapshot(&client, &sub.slice, true).await;
+                self.subscribe_with_snapshot(&client, &sub.slice, SnapshotStart::CursorExpired)
+                    .await;
             }
         }
     }
@@ -1047,50 +1159,70 @@ impl AsyncSyncHub {
         (watermark, unchanged)
     }
 
+    /// Streams the snapshot at the pace the client reads, before `slice` is added to its
+    /// subscriptions, so no live `Tx` can land in between. Then catches the client up from the
+    /// snapshot's cursor.
     async fn subscribe_with_snapshot(
         &self,
         client: &Subscriber<'_>,
         slice: &SliceId,
-        send_resync_required: bool,
+        start: SnapshotStart,
     ) {
-        // Stream the snapshot frames asynchronously with backpressure BEFORE adding `slice`
-        // to `handle.subscribed`. Because live fan-out only targets `subscribed` slices, no
-        // live `Tx` can interleave before `SnapshotEnd`, and snapshots larger than
-        // `client_queue_capacity` stream smoothly without falsely evicting the client.
-        //
-        // `read_snapshot_raw` splices Postgres `to_jsonb(sub)::text` rows straight into
-        // `SnapshotChunk` JSON without parsing them.
-        let snapshot = match self.source.read_snapshot_raw(slice).await {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                self.send_frame(
-                    client.client_id,
-                    ServerFrame::Error {
-                        code: "snapshot_failed".into(),
-                        message: err.to_string(),
-                    },
-                );
-                return;
-            }
+        let (stored_position, resync) = match start {
+            SnapshotStart::Requested(position) => (position, false),
+            SnapshotStart::CursorExpired => (None, true),
         };
-
-        if send_resync_required {
-            let frame = ServerFrame::ResyncRequired {
-                slice: slice.clone(),
+        let mut reader = SnapshotReader::new(self.source.as_ref(), slice, stored_position);
+        let window = Arc::new(Semaphore::new(SNAPSHOT_WINDOW_FRAMES));
+        let mut snapshot_cursor = None;
+        loop {
+            let part = match reader.read().await {
+                Ok(Some(part)) => part,
+                Ok(None) => break,
+                Err(err) => {
+                    self.send_frame(
+                        client.client_id,
+                        ServerFrame::Error {
+                            code: "snapshot_failed".into(),
+                            message: err.to_string(),
+                        },
+                    );
+                    return;
+                }
             };
-            if !self.stream_frame(client, client.tx.send_frame(frame)).await {
-                return;
-            }
-            self.counters
-                .resyncs_triggered_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
 
-        for frame in snapshot_frames(&snapshot, self.config.snapshot_chunk_size) {
-            if !self.stream_frame(client, client.tx.send_json(frame)).await {
+            if resync && snapshot_cursor.is_none() {
+                let frame = ServerFrame::ResyncRequired {
+                    slice: slice.clone(),
+                };
+                if !self.stream_frame(client, client.tx.send_frame(frame)).await {
+                    return;
+                }
+                self.counters
+                    .resyncs_triggered_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            snapshot_cursor = Some(part.part.cursor);
+            // The slice may have been revoked while the last part was sent.
+            if !self
+                .state
+                .read()
+                .expect("hub state lock poisoned")
+                .is_granted(client, slice)
+            {
                 return;
             }
+            let mark_parts = client.protocol_version >= SNAPSHOT_PART_PROTOCOL_VERSION;
+            for frame in snapshot_frames(slice, &part, self.config.snapshot_chunk_size, mark_parts) {
+                let sending = client.tx.send_snapshot_json(frame, &window);
+                if !self.stream_frame(client, sending).await {
+                    return;
+                }
+            }
         }
+        let Some(snapshot_cursor) = snapshot_cursor else {
+            return;
+        };
 
         self.counters
             .snapshots_served_total
@@ -1100,7 +1232,7 @@ impl AsyncSyncHub {
         // across database I/O, then atomically attach `slice` to `subscribed` and emit `CaughtUp`.
         self.ensure_fresh_drain_coalesced().await;
         let outcome = self
-            .catchup_and_attach(client, slice, snapshot.cursor)
+            .catchup_and_attach(client, slice, snapshot_cursor)
             .await;
         if outcome == CatchUpOutcome::CursorExpired {
             // Changes were pruned while the snapshot streamed. Another snapshot could lose the
@@ -1147,10 +1279,7 @@ impl AsyncSyncHub {
             // while the client is behind it.
             let (recent, watermark) = {
                 let mut state = self.state.write().expect("hub state lock poisoned");
-                let eligible = state.clients.get(client.client_id).is_some_and(|handle| {
-                    handle.connection_id == client.connection_id && handle.granted.contains(slice)
-                });
-                if !eligible {
+                if !state.is_granted(client, slice) {
                     return CatchUpOutcome::Finished;
                 }
                 let recent = state.history.since(slice, cursor);
@@ -1351,12 +1480,11 @@ impl AsyncSyncHub {
 
     /// Replaces the data of every client subscribed to `slice` with a snapshot that is read and
     /// serialized once. The caller holds `pump_lock`, so no live `Tx` lands in between.
+    ///
+    /// A snapshot too large for a client's queue isn't read to its end. Its subscribers are
+    /// disconnected instead, and each streams it at its own pace when it reconnects.
     async fn resync_subscribers(&self, slice: &SliceId) {
-        let snapshot = self.source.read_snapshot_raw(slice).await.map(|snapshot| {
-            let frames: Vec<Utf8Bytes> =
-                snapshot_frames(&snapshot, self.config.snapshot_chunk_size).collect();
-            (snapshot.cursor, frames)
-        });
+        let snapshot = self.read_queueable_snapshot(slice).await;
 
         let mut state = self.state.write().expect("hub state lock poisoned");
         let client_ids: Vec<Arc<str>> = state
@@ -1367,6 +1495,10 @@ impl AsyncSyncHub {
             .cloned()
             .collect();
         for client_id in &client_ids {
+            if matches!(snapshot, Ok(None)) {
+                state.remove_client(client_id);
+                continue;
+            }
             let resync = ServerFrame::ResyncRequired {
                 slice: slice.clone(),
             };
@@ -1377,7 +1509,8 @@ impl AsyncSyncHub {
                 .resyncs_triggered_total
                 .fetch_add(1, Ordering::Relaxed);
             match &snapshot {
-                Ok((cursor, frames)) => {
+                Ok(None) => {}
+                Ok(Some((cursor, frames))) => {
                     // The snapshot was read after the watermark moved, so the client is caught up
                     // as soon as it has applied it.
                     if state.enqueue_snapshot(&self.counters, client_id, frames) {
@@ -1393,6 +1526,27 @@ impl AsyncSyncHub {
                 }
             }
         }
+    }
+
+    /// Reads `slice`'s snapshot into frames, or returns `None` if they don't fit in a client's
+    /// queue along with the frames around them.
+    async fn read_queueable_snapshot(
+        &self,
+        slice: &SliceId,
+    ) -> Result<Option<(Cursor, Vec<Utf8Bytes>)>, SourceError> {
+        let room = self.config.client_queue_capacity.saturating_sub(2);
+        let mut reader = SnapshotReader::new(self.source.as_ref(), slice, None);
+        let mut frames = Vec::new();
+        let mut cursor = 0;
+        while let Some(part) = reader.read().await? {
+            let chunk_rows = self.config.snapshot_chunk_size;
+            frames.extend(snapshot_frames(slice, &part, chunk_rows, false));
+            if frames.len() > room {
+                return Ok(None);
+            }
+            cursor = part.part.cursor;
+        }
+        Ok(Some((cursor, frames)))
     }
 }
 
@@ -1430,32 +1584,62 @@ fn format_raw_snapshot_chunk_json(
     buf
 }
 
-/// Serializes `snapshot` into the frames a client receives, one chunk of rows at a time.
-fn snapshot_frames(
-    snapshot: &RawSliceSnapshot,
-    chunk_size: usize,
-) -> impl Iterator<Item = Utf8Bytes> + '_ {
-    let begin = encode_frame(&BorrowedServerFrame::SnapshotBegin {
-        slice: &snapshot.slice,
-        cursor: snapshot.cursor,
+/// Serializes a snapshot part into the frames a client receives. `mark_parts` tells a client that
+/// can store parts where each ends.
+fn snapshot_frames<'a>(
+    slice: &'a SliceId,
+    snapshot: &'a SnapshotPart,
+    chunk_rows: usize,
+    mark_parts: bool,
+) -> impl Iterator<Item = Utf8Bytes> + 'a {
+    let SnapshotPart { part, begins } = snapshot;
+    let begin = begins.then(|| {
+        encode_frame(&BorrowedServerFrame::SnapshotBegin {
+            slice,
+            cursor: part.cursor,
+            resumed: part.resumed,
+        })
     });
-    let end = encode_frame(&BorrowedServerFrame::SnapshotEnd {
-        slice: &snapshot.slice,
-        cursor: snapshot.cursor,
-        settled_request_ids: &snapshot.settled_request_ids,
-    });
-    let slice_json: Arc<str> = serde_json::to_string(&snapshot.slice)
+    let end = match &part.next {
+        NextPart::At(position) => mark_parts
+            .then(|| encode_frame(&BorrowedServerFrame::SnapshotPart { slice, position })),
+        NextPart::Done {
+            settled_request_ids,
+        } => Some(encode_frame(&BorrowedServerFrame::SnapshotEnd {
+            slice,
+            cursor: part.cursor,
+            settled_request_ids,
+        })),
+    };
+    let slice_json: Arc<str> = serde_json::to_string(slice)
         .expect("slice serialization cannot fail")
         .into();
-    let chunks = snapshot.tables.iter().flat_map(move |(table, rows)| {
+    let chunks = part.tables.iter().flat_map(move |(table, rows)| {
         let slice_json = Arc::clone(&slice_json);
         let table_json = serde_json::to_string(table).expect("table serialization cannot fail");
-        rows.chunks(chunk_size)
+        split_rows(rows, chunk_rows, SNAPSHOT_CHUNK_BYTES)
             .map(move |chunk| format_raw_snapshot_chunk_json(&slice_json, &table_json, chunk).into())
     });
-    std::iter::once(begin)
-        .chain(chunks)
-        .chain(std::iter::once(end))
+    begin.into_iter().chain(chunks).chain(end)
+}
+
+/// Splits `rows` into chunks of at most `max_rows`, each ending once it holds `max_bytes`.
+fn split_rows(
+    mut rows: &[(String, String)],
+    max_rows: usize,
+    max_bytes: usize,
+) -> impl Iterator<Item = &[(String, String)]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let full_at = rows.iter().take(max_rows).position(|(id, row)| {
+            bytes += id.len() + row.len();
+            bytes >= max_bytes
+        });
+        let len = full_at.map_or(rows.len().min(max_rows), |last| last + 1);
+        let (chunk, rest) = rows.split_at(len);
+        rows = rest;
+        (!chunk.is_empty()).then_some(chunk)
+    })
 }
 
 #[cfg(test)]
@@ -1516,17 +1700,34 @@ mod tests {
         );
 
         assert_eq!(
-            serde_json::to_string(&BorrowedServerFrame::SnapshotBegin {
+            serde_json::to_string(&BorrowedServerFrame::SnapshotPart {
                 slice: &slice,
-                cursor: 77,
+                position: "p\"1",
             })
             .unwrap(),
-            serde_json::to_string(&ServerFrame::SnapshotBegin {
+            serde_json::to_string(&ServerFrame::SnapshotPart {
                 slice: slice.clone(),
-                cursor: 77,
+                position: "p\"1".into(),
             })
             .unwrap()
         );
+
+        for resumed in [false, true] {
+            assert_eq!(
+                serde_json::to_string(&BorrowedServerFrame::SnapshotBegin {
+                    slice: &slice,
+                    cursor: 77,
+                    resumed,
+                })
+                .unwrap(),
+                serde_json::to_string(&ServerFrame::SnapshotBegin {
+                    slice: slice.clone(),
+                    cursor: 77,
+                    resumed,
+                })
+                .unwrap()
+            );
+        }
 
         assert_eq!(
             serde_json::to_string(&BorrowedServerFrame::SnapshotEnd {
@@ -1637,16 +1838,17 @@ mod tests {
         .await;
 
         let begin = match conn.rx.recv().await {
-            Some(OutboundFrame::RawJson(raw)) => {
+            Some(OutboundFrame::Snapshot(raw, _)) => {
                 warpsync_protocol::deserialize_server_frame(&raw).unwrap()
             }
-            other => panic!("expected RawJson SnapshotBegin, got {other:?}"),
+            other => panic!("expected SnapshotBegin, got {other:?}"),
         };
         assert_eq!(
             begin,
             ServerFrame::SnapshotBegin {
                 slice: slice.clone(),
                 cursor: 5,
+                resumed: false,
             }
         );
 
@@ -1654,7 +1856,7 @@ mod tests {
         let mut chunk_count = 0usize;
         let end_frame = loop {
             match conn.rx.recv().await {
-                Some(OutboundFrame::RawJson(raw)) => {
+                Some(OutboundFrame::Snapshot(raw, _)) => {
                     match warpsync_protocol::deserialize_server_frame(&raw).unwrap() {
                         ServerFrame::SnapshotChunk {
                             slice: s,
@@ -1670,7 +1872,7 @@ mod tests {
                         other => panic!("unexpected snapshot frame: {other:?}"),
                     }
                 }
-                other => panic!("expected OutboundFrame::RawJson, got {other:?}"),
+                other => panic!("expected OutboundFrame::Snapshot, got {other:?}"),
             }
         };
         assert_eq!(chunk_count, 3);
@@ -2762,7 +2964,9 @@ mod tests {
         while let Ok(frame) = conn.rx.try_recv() {
             let frame = match frame {
                 OutboundFrame::Frame(frame) => frame,
-                OutboundFrame::RawJson(json) => deserialize_server_frame(&json).unwrap(),
+                OutboundFrame::RawJson(json) | OutboundFrame::Snapshot(json, _) => {
+                    deserialize_server_frame(&json).unwrap()
+                }
                 OutboundFrame::Binary(_) => panic!("unexpected binary frame"),
             };
             kinds.push(match frame {
@@ -2775,5 +2979,196 @@ mod tests {
             });
         }
         assert_eq!(kinds, ["ready", "begin", "chunk", "end", "tx"]);
+    }
+
+    /// A hub over `rows` tasks in `slice`, whose snapshot parts hold two rows each.
+    fn hub_with_parts(
+        slice: &SliceId,
+        rows: usize,
+        config: HubConfig,
+    ) -> (SyncSourceAdapter<InMemoryOutbox>, AsyncSyncHub) {
+        let adapter = SyncSourceAdapter::new(InMemoryOutbox::new().with_snapshot_part_rows(2));
+        for i in 1..=rows {
+            commit_row(&adapter, slice, &format!("t{i}"));
+        }
+        let hub = AsyncSyncHub::new(Arc::new(adapter.clone()), config);
+        (adapter, hub)
+    }
+
+    fn queued_frames(conn: &mut RawClientConnection) -> Vec<ServerFrame> {
+        std::iter::from_fn(|| conn.rx.try_recv().ok())
+            .map(|frame| match frame {
+                OutboundFrame::Frame(frame) => frame,
+                OutboundFrame::RawJson(json) | OutboundFrame::Snapshot(json, _) => {
+                    deserialize_server_frame(&json).unwrap()
+                }
+                OutboundFrame::Binary(_) => panic!("unexpected binary frame"),
+            })
+            .collect()
+    }
+
+    /// The row ids of a snapshot, with `|` where a part ended.
+    fn snapshot_outline(frames: &[ServerFrame]) -> Vec<String> {
+        let mut outline = Vec::new();
+        for frame in frames {
+            match frame {
+                ServerFrame::SnapshotBegin { resumed, .. } => {
+                    outline.push(if *resumed { "resumed" } else { "begin" }.into());
+                }
+                ServerFrame::SnapshotChunk { rows, .. } => {
+                    outline.extend(rows.iter().map(|(id, _)| id.clone()));
+                }
+                ServerFrame::SnapshotPart { .. } => outline.push("|".into()),
+                ServerFrame::SnapshotEnd { .. } => outline.push("end".into()),
+                ServerFrame::Ready { .. } | ServerFrame::CaughtUp { .. } => {}
+                other => panic!("unexpected frame during a snapshot: {other:?}"),
+            }
+        }
+        outline
+    }
+
+    #[tokio::test]
+    async fn a_large_snapshot_comes_in_parts_and_continues_from_the_last_one_stored() {
+        let slice = SliceId::new("workspace:ws1");
+        let (_, hub) = hub_with_parts(&slice, 5, HubConfig::default());
+
+        let mut conn = hub.connect_client_raw("c1", vec![slice.clone()], u64::MAX, 3);
+        hub.subscribe("c1", vec![SliceSubscription::new(slice.clone(), None)])
+            .await;
+        let frames = queued_frames(&mut conn);
+        assert_eq!(
+            snapshot_outline(&frames),
+            ["begin", "t1", "t2", "|", "t3", "t4", "|", "t5", "end"]
+        );
+        let position = frames
+            .iter()
+            .find_map(|frame| match frame {
+                ServerFrame::SnapshotPart { position, .. } => Some(position.clone()),
+                _ => None,
+            })
+            .unwrap();
+
+        let mut conn = hub.connect_client_raw("c1", vec![slice.clone()], u64::MAX, 3);
+        let resuming =
+            SliceSubscription::new(slice.clone(), None).with_snapshot_position(Some(position));
+        hub.subscribe("c1", vec![resuming]).await;
+        let frames = queued_frames(&mut conn);
+        assert_eq!(snapshot_outline(&frames), ["resumed", "t3", "t4", "|", "t5", "end"]);
+        assert!(matches!(frames.last(), Some(ServerFrame::CaughtUp { .. })));
+    }
+
+    #[tokio::test]
+    async fn protocol_2_clients_get_the_parts_as_one_snapshot() {
+        let slice = SliceId::new("workspace:ws1");
+        let (_, hub) = hub_with_parts(&slice, 5, HubConfig::default());
+        let mut conn = hub.connect_client_raw("old", vec![slice.clone()], u64::MAX, 2);
+        hub.subscribe("old", vec![SliceSubscription::new(slice.clone(), None)])
+            .await;
+        assert_eq!(
+            snapshot_outline(&queued_frames(&mut conn)),
+            ["begin", "t1", "t2", "t3", "t4", "t5", "end"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_holds_only_a_window_of_the_snapshot_in_memory() {
+        let slice = SliceId::new("workspace:ws1");
+        let (_, hub) = hub_with_parts(&slice, 200, HubConfig::default());
+        let mut conn = hub.connect_client_raw("c1", vec![slice.clone()], u64::MAX, 2);
+        let subscribing = hub.subscribe("c1", vec![SliceSubscription::new(slice.clone(), None)]);
+        let reading = async {
+            let mut frames = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert!(conn.rx.len() <= SNAPSHOT_WINDOW_FRAMES + 2, "{}", conn.rx.len());
+                frames += 1;
+                let frame = conn.rx.recv().await.unwrap();
+                if matches!(frame, OutboundFrame::Frame(ServerFrame::CaughtUp { .. })) {
+                    return frames;
+                }
+            }
+        };
+        // Ready, Begin, 100 chunks, End and CaughtUp.
+        assert_eq!(tokio::join!(subscribing, reading).1, 104);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_slice_gets_no_further_snapshot_parts() {
+        let slice = SliceId::new("workspace:ws1");
+        let config = HubConfig {
+            client_queue_capacity: 3,
+            ..HubConfig::default()
+        };
+        let (_, hub) = hub_with_parts(&slice, 100, config);
+        let mut conn = hub.connect_client_raw("c1", vec![slice.clone()], u64::MAX, 3);
+        let subscribing = hub.subscribe("c1", vec![SliceSubscription::new(slice.clone(), None)]);
+        let reading = async {
+            for _ in 0..6 {
+                conn.rx.recv().await.unwrap();
+            }
+            hub.revoke_slice("c1", &slice);
+            // At most the part under way and the queue still arrive.
+            let mut rest = 0;
+            while let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(50), conn.rx.recv()).await
+            {
+                rest += 1;
+            }
+            rest
+        };
+        let rest = tokio::join!(subscribing, reading).1;
+        assert!(rest <= 6, "{rest} frames after the revocation");
+    }
+
+    #[tokio::test]
+    async fn a_resync_too_large_to_queue_disconnects_so_the_client_can_stream_it() {
+        let slice = SliceId::new("workspace:ws1");
+        let config = HubConfig {
+            client_queue_capacity: 8,
+            ..HubConfig::default()
+        };
+        let (adapter, hub) = hub_with_parts(&slice, 100, config);
+        let mut conn = hub.connect_client("c1", vec![slice.clone()], u64::MAX);
+        hub.set_initial_watermark(0);
+        let (_, _) = tokio::join!(
+            hub.subscribe("c1", vec![SliceSubscription::new(slice.clone(), Some(100))]),
+            async {
+                while !matches!(conn.rx.recv().await, Some(ServerFrame::CaughtUp { .. })) {}
+            }
+        );
+        for i in 101..=110 {
+            commit_row(&adapter, &slice, &format!("t{i}"));
+        }
+        adapter.write().prune_before(108);
+        hub.pump_once().await.unwrap();
+        assert_eq!(hub.connected_client_count(), 0);
+
+        // Reconnecting with the old cursor streams the whole snapshot.
+        let mut conn = hub.connect_client("c1", vec![slice.clone()], u64::MAX);
+        let reading = async {
+            let mut rows = 0;
+            loop {
+                match conn.rx.recv().await.expect("the client stays connected") {
+                    ServerFrame::SnapshotChunk { rows: chunk, .. } => rows += chunk.len(),
+                    ServerFrame::CaughtUp { .. } => return rows,
+                    _ => {}
+                }
+            }
+        };
+        let resume = vec![SliceSubscription::new(slice.clone(), Some(100))];
+        assert_eq!(tokio::join!(hub.subscribe("c1", resume), reading).1, 110);
+    }
+
+    #[test]
+    fn snapshot_chunks_end_at_the_row_or_byte_limit() {
+        let rows = |sizes: &[usize]| -> Vec<(String, String)> {
+            sizes.iter().map(|&n| (String::new(), "x".repeat(n))).collect()
+        };
+        let split = |sizes: &[usize]| -> Vec<usize> {
+            split_rows(&rows(sizes), 3, 100).map(<[_]>::len).collect()
+        };
+        assert_eq!(split(&[]), Vec::<usize>::new());
+        assert_eq!(split(&[1, 1, 1, 1]), [3, 1]);
+        assert_eq!(split(&[60, 60, 1, 500, 1]), [2, 2, 1]);
     }
 }

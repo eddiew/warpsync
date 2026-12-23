@@ -22,6 +22,9 @@ pub enum SqliteError {
     #[error("protected table write denied on '{table}' ({action})")]
     ProtectedTableWrite { table: String, action: String },
 
+    #[error("the server continued a snapshot of slice '{0}' that isn't stored here")]
+    SnapshotNotSaved(String),
+
     #[error("sqlite error: {0}")]
     Rusqlite(#[from] rusqlite::Error),
 

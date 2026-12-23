@@ -2,6 +2,7 @@ use crate::apply::apply_ops;
 use std::collections::{BTreeMap, BTreeSet};
 use warpsync_protocol::{
     CommittedTx, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
+    SnapshotPosition,
 };
 
 /// A locally queued optimistic mutation waiting for server confirmation or rejection.
@@ -15,6 +16,14 @@ pub struct PendingMutation {
 #[derive(Debug, Default)]
 struct StagingSnapshot {
     cursor: Cursor,
+    rows: BTreeMap<RowKey, RowMap>,
+}
+
+/// The parts of an interrupted snapshot, which the next subscribe continues.
+#[derive(Debug)]
+struct SavedSnapshot {
+    cursor: Cursor,
+    position: SnapshotPosition,
     rows: BTreeMap<RowKey, RowMap>,
 }
 
@@ -33,6 +42,8 @@ pub struct ClientEngine {
     cursors: BTreeMap<SliceId, Cursor>,
     /// In-progress multi-chunk snapshots awaiting `SnapshotEnd`.
     staging: BTreeMap<SliceId, StagingSnapshot>,
+    /// Snapshot parts received so far, kept across reconnects.
+    saved: BTreeMap<SliceId, SavedSnapshot>,
     /// Slices that received `ResyncRequired` and need a fresh snapshot.
     needs_resync: BTreeSet<SliceId>,
     /// Tightly coupled optimistic overlay queue (Zero-style).
@@ -55,7 +66,9 @@ impl ClientEngine {
                 } else {
                     self.cursors.get(slice).copied()
                 };
+                let position = self.saved.get(slice).map(|saved| saved.position.clone());
                 SliceSubscription::new(slice.clone(), cursor)
+                    .with_snapshot_position(position.filter(|_| cursor.is_none()))
             })
             .collect()
     }
@@ -109,9 +122,16 @@ impl ClientEngine {
                 self.pending.retain(|m| granted.contains(&m.slice));
                 self.active_slices = granted;
             }
-            ServerFrame::SnapshotBegin { slice, cursor } => {
+            ServerFrame::SnapshotBegin {
+                slice,
+                cursor,
+                resumed,
+            } => {
                 if !self.active_slices.contains(&slice) {
                     return;
+                }
+                if !resumed {
+                    self.saved.remove(&slice);
                 }
                 self.staging.insert(
                     slice,
@@ -128,6 +148,17 @@ impl ClientEngine {
                     }
                 }
             }
+            ServerFrame::SnapshotPart { slice, position } => {
+                if let Some(stage) = self.staging.get_mut(&slice) {
+                    let saved = self.saved.entry(slice).or_insert_with(|| SavedSnapshot {
+                        cursor: stage.cursor,
+                        position: SnapshotPosition::new(),
+                        rows: BTreeMap::new(),
+                    });
+                    saved.position = position;
+                    saved.rows.append(&mut stage.rows);
+                }
+            }
             ServerFrame::SnapshotEnd {
                 slice,
                 cursor,
@@ -139,7 +170,12 @@ impl ClientEngine {
                 }
                 if let Some(stage) = self.staging.remove(&slice) {
                     if stage.cursor == cursor {
-                        self.slices.insert(slice.clone(), stage.rows);
+                        let mut rows = match self.saved.remove(&slice) {
+                            Some(saved) if saved.cursor == cursor => saved.rows,
+                            _ => BTreeMap::new(),
+                        };
+                        rows.extend(stage.rows);
+                        self.slices.insert(slice.clone(), rows);
                         self.cursors.insert(slice.clone(), cursor);
                         self.needs_resync.remove(&slice);
                         if !settled_request_ids.is_empty() {
@@ -160,6 +196,7 @@ impl ClientEngine {
                 self.needs_resync.insert(slice.clone());
                 self.cursors.remove(&slice);
                 self.staging.remove(&slice);
+                self.saved.remove(&slice);
             }
             ServerFrame::CaughtUp { slice, cursor } => self.advance_cursor(&slice, cursor),
             ServerFrame::ChannelJoined { .. }
@@ -203,6 +240,7 @@ impl ClientEngine {
         self.slices.remove(slice);
         self.cursors.remove(slice);
         self.staging.remove(slice);
+        self.saved.remove(slice);
         self.needs_resync.remove(slice);
         self.pending.retain(|m| &m.slice != slice);
     }

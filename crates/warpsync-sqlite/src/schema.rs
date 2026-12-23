@@ -350,6 +350,24 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
             PRIMARY KEY (table_name, row_id)
         );
 
+        -- Snapshots interrupted between parts: where to continue, and the rows received so far.
+        CREATE TABLE IF NOT EXISTS _sync_partial_snapshots (
+            slice TEXT PRIMARY KEY NOT NULL,
+            cursor INTEGER NOT NULL,
+            position TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS _sync_partial_snapshot_rows (
+            slice TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            part INTEGER PRIMARY KEY AUTOINCREMENT,
+            row_count INTEGER NOT NULL,
+            rows_json TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sync_partial_snapshot_rows_slice
+            ON _sync_partial_snapshot_rows (slice, table_name);
+
         CREATE TABLE IF NOT EXISTS _sync_meta (
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL

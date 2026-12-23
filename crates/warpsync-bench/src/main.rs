@@ -323,6 +323,7 @@ fn seed_snapshot(
     store.apply_frame(ServerFrame::SnapshotBegin {
         slice: slice.clone(),
         cursor,
+        resumed: false,
     })?;
 
     let tasks: Vec<(String, RowMap)> = (0..task_count).map(make_task_row).collect();
@@ -384,6 +385,7 @@ fn run_bench_1(cfg: &BenchConfig) -> Result<Bench1Report, Box<dyn Error>> {
     frames.push(ServerFrame::SnapshotBegin {
         slice: slice.clone(),
         cursor: 1,
+        resumed: false,
     });
     for chunk in all_rows.chunks(cfg.b1_chunk_size) {
         frames.push(ServerFrame::SnapshotChunk {
@@ -1359,7 +1361,7 @@ async fn run_phase6_profile() -> Result<(), Box<dyn Error>> {
         })?;
         let rows: Vec<(String, RowMap)> = (0..10_000).map(make_task_row).collect();
         let t_snap = Instant::now();
-        store.apply_frame(ServerFrame::SnapshotBegin { slice: slice.clone(), cursor: 1 })?;
+        store.apply_frame(ServerFrame::SnapshotBegin { slice: slice.clone(), cursor: 1, resumed: false })?;
         for chunk in rows.chunks(500) {
             store.apply_frame(ServerFrame::SnapshotChunk {
                 slice: slice.clone(),

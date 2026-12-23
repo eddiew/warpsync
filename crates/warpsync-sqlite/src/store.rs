@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use warpsync_protocol::{
     CommittedTx, Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
+    SnapshotPosition,
 };
 
 const PREPARED_STMT_CACHE_CAPACITY: usize = 256;
@@ -39,6 +40,8 @@ const SQL_DELETE_SLICE_ROW: &str = "DELETE FROM _sync_slice_rows
      WHERE slice = ?1 AND table_name = ?2 AND row_id = ?3";
 const SQL_STILL_OWNED: &str =
     "SELECT 1 FROM _sync_slice_rows WHERE table_name = ?1 AND row_id = ?2 LIMIT 1";
+const SQL_SELECT_OWNERS: &str =
+    "SELECT slice FROM _sync_slice_rows WHERE table_name = ?1 AND row_id = ?2";
 const SQL_SELECT_SLICE_ROWS: &str =
     "SELECT table_name, row_id FROM _sync_slice_rows WHERE slice = ?1";
 const SQL_DELETE_SLICE_ROWS_ALL: &str = "DELETE FROM _sync_slice_rows WHERE slice = ?1";
@@ -1172,24 +1175,19 @@ impl SqliteClientStore {
     pub fn apply_frame(&mut self, frame: ServerFrame) -> Result<ApplyOutcome, SqliteError> {
         match frame {
             ServerFrame::Ready { slices_granted, .. } => self.apply_ready(slices_granted),
-            ServerFrame::SnapshotBegin { slice, cursor } => {
-                if !self.active_slices.contains(&slice.0) {
-                    return Ok(ApplyOutcome::default());
-                }
-                self.staging.insert(
-                    slice,
-                    StagingSnapshot {
-                        cursor,
-                        tables: HashMap::new(),
-                    },
-                );
-                Ok(ApplyOutcome::default())
-            }
+            ServerFrame::SnapshotBegin {
+                slice,
+                cursor,
+                resumed,
+            } => self.apply_snapshot_begin(slice, cursor, resumed),
             ServerFrame::SnapshotChunk { slice, table, rows } => {
                 if let Some(stage) = self.staging.get_mut(&slice) {
                     stage.tables.entry(table).or_default().extend(rows);
                 }
                 Ok(ApplyOutcome::default())
+            }
+            ServerFrame::SnapshotPart { slice, position } => {
+                self.save_snapshot_part(&slice, &position)
             }
             ServerFrame::SnapshotEnd {
                 slice,
@@ -1325,6 +1323,73 @@ impl SqliteClientStore {
         Ok(ApplyOutcome::default())
     }
 
+    fn apply_snapshot_begin(
+        &mut self,
+        slice: SliceId,
+        cursor: Cursor,
+        resumed: bool,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        if !self.active_slices.contains(&slice.0) {
+            return Ok(ApplyOutcome::default());
+        }
+        let saved = saved_snapshot(&self.conn, &slice.0)?;
+        let continues = resumed && saved.as_ref().is_some_and(|saved| saved.cursor == cursor);
+        if saved.is_some() && !continues {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            delete_saved_snapshot(&tx, &slice.0)?;
+            tx.commit()?;
+        }
+        if resumed && !continues {
+            // The next subscribe has no position, so it gets a whole snapshot.
+            return Err(SqliteError::SnapshotNotSaved(slice.0));
+        }
+        self.staging.insert(
+            slice,
+            StagingSnapshot {
+                cursor,
+                tables: HashMap::new(),
+            },
+        );
+        Ok(ApplyOutcome::default())
+    }
+
+    /// Stores the rows staged since the last part, so the snapshot can continue from `position`
+    /// after a disconnect or restart. They stay out of the synced tables until the snapshot ends.
+    fn save_snapshot_part(
+        &mut self,
+        slice: &SliceId,
+        position: &str,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        let Some(stage) = self.staging.get_mut(slice) else {
+            return Ok(ApplyOutcome::default());
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (table, rows) in &stage.tables {
+            tx.prepare_cached(
+                "INSERT INTO _sync_partial_snapshot_rows (slice, table_name, row_count, rows_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                &slice.0,
+                table,
+                rows.len() as i64,
+                serde_json::to_string(rows)?
+            ])?;
+        }
+        tx.prepare_cached(
+            "INSERT INTO _sync_partial_snapshots (slice, cursor, position) VALUES (?1, ?2, ?3)
+             ON CONFLICT(slice) DO UPDATE SET cursor = excluded.cursor, position = excluded.position",
+        )?
+        .execute(params![&slice.0, stage.cursor as i64, position])?;
+        tx.commit()?;
+        stage.tables.clear();
+        Ok(ApplyOutcome::default())
+    }
+
     fn apply_snapshot_end(
         &mut self,
         slice: SliceId,
@@ -1336,7 +1401,7 @@ impl SqliteClientStore {
             return Ok(ApplyOutcome::default());
         }
 
-        let Some(stage) = self.staging.remove(&slice) else {
+        let Some(mut stage) = self.staging.remove(&slice) else {
             return Ok(ApplyOutcome::default());
         };
         if stage.cursor != cursor {
@@ -1377,19 +1442,19 @@ impl SqliteClientStore {
         // Upsert all snapshot rows and record slice ownership, reusing scratch buffers
         // and holding prepared statements hot across all rows in each table.
         {
-            let max_cols = self
-                .table_stmts
-                .values()
-                .map(|c| c.data_cols.len() + 1)
-                .max()
-                .unwrap_or(8);
-            let mut param_scratch: Vec<ToSqlOutput<'_>> = Vec::with_capacity(max_cols);
+            let ahead = SlicesAhead::of(&self.cursors, &slice.0, cursor);
+            // A table's rows may be saved, still in memory, or both.
+            let saved_counts = saved_row_counts(&tx, &slice.0)?;
+            for table_name in saved_counts.keys() {
+                stage.tables.entry(table_name.clone()).or_default();
+            }
 
-            for (table_name, table_rows) in &stage.tables {
+            for (table_name, staged_rows) in &stage.tables {
                 let Some(cache) = self.table_stmts.get(table_name) else {
                     continue;
                 };
-                if table_rows.is_empty() {
+                let saved_count = saved_counts.get(table_name).copied().unwrap_or(0);
+                if saved_count + staged_rows.len() == 0 {
                     continue;
                 }
                 let local_table = cache.name.as_str();
@@ -1399,7 +1464,7 @@ impl SqliteClientStore {
                 let is_cold_empty = old_table_ids.is_none()
                     && !table_has_rows(&tx, &cache.has_any_rows_sql)?;
                 let drop_indexes = is_cold_empty
-                    && table_rows.len() >= COLD_INDEX_DROP_THRESHOLD
+                    && saved_count + staged_rows.len() >= COLD_INDEX_DROP_THRESHOLD
                     && !cache.drop_index_sqls.is_empty();
 
                 if drop_indexes {
@@ -1415,9 +1480,12 @@ impl SqliteClientStore {
 
                 {
                     let mut full_upsert_stmt = tx.prepare_cached(&cache.upsert_sql)?;
-                    if is_cold_empty {
-                        for (id, row) in table_rows {
-                            if bind_full_upsert_params(
+                    let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
+                    let mut write_rows = |rows: &[(String, RowMap)]| -> Result<(), SqliteError> {
+                        for (id, row) in rows {
+                            if !is_cold_empty && ahead.own(&tx, local_table, id)? {
+                                // The local copy is newer.
+                            } else if bind_full_upsert_params(
                                 &mut full_upsert_stmt,
                                 cache,
                                 id,
@@ -1433,40 +1501,24 @@ impl SqliteClientStore {
                                     id,
                                     row,
                                     KeyMode::Source,
-                                    &mut param_scratch,
                                     &mut self.scratch_sql_buf,
                                 )?;
                             }
-                        }
-                    } else {
-                        let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
-                        for (id, row) in table_rows {
-                            if bind_full_upsert_params(
-                                &mut full_upsert_stmt,
-                                cache,
-                                id,
-                                row,
-                                KeyMode::Source,
-                                &mut self.scratch_json_bufs,
-                            )? {
-                                full_upsert_stmt.raw_execute()?;
-                            } else {
-                                upsert_row_subset(
-                                    &tx,
-                                    cache,
-                                    id,
-                                    row,
-                                    KeyMode::Source,
-                                    &mut param_scratch,
-                                    &mut self.scratch_sql_buf,
-                                )?;
-                            }
-                            own_stmt.execute(params![&slice.0, local_table, id])?;
-                            if let Some(ref mut ids) = old_table_ids {
-                                ids.remove(id);
+                            // An empty table's rows are all this slice's, so they are recorded
+                            // together below.
+                            if !is_cold_empty {
+                                own_stmt.execute(params![&slice.0, local_table, id])?;
+                                if let Some(ids) = &mut old_table_ids {
+                                    ids.remove(id);
+                                }
                             }
                         }
+                        Ok(())
+                    };
+                    if saved_count > 0 {
+                        for_each_saved_part(&tx, &slice.0, table_name, &mut write_rows)?;
                     }
+                    write_rows(staged_rows)?;
                 }
 
                 if drop_indexes {
@@ -1480,6 +1532,7 @@ impl SqliteClientStore {
                     bulk_own_stmt.execute(params![&slice.0, local_table])?;
                 }
             }
+            delete_saved_snapshot(&tx, &slice.0)?;
         }
 
         // Remove rows no longer present in `slice`, deleting from typed tables only if unowned.
@@ -1672,6 +1725,8 @@ impl SqliteClientStore {
             });
         }
 
+        let ahead = SlicesAhead::of(&self.cursors, &committed_tx.slice.0, committed_tx.cursor);
+
         // General path: restore backed-up rows (skipping rows immediately overwritten by Upsert
         // or single-slice Delete), apply committed ops, clear settled pending, replay remaining.
         if let Some(base_backup) = self.overlay.base_backup() {
@@ -1679,7 +1734,8 @@ impl SqliteClientStore {
                 &tx,
                 &self.table_stmts,
                 base_backup,
-                Some((&committed_tx.ops, single_active_slice)),
+                // A skipped upsert leaves its row to be restored.
+                (!ahead.any).then_some((&committed_tx.ops, single_active_slice)),
                 &mut self.scratch_json_bufs,
                 &mut self.scratch_sql_buf,
             )?;
@@ -1691,6 +1747,13 @@ impl SqliteClientStore {
             };
             let local_table = cache.name.as_str();
             match op {
+                RowOp::Upsert { id, .. } | RowOp::Patch { id, .. }
+                    if ahead.own(&tx, local_table, id)? =>
+                {
+                    // The local copy is newer.
+                    let mut own_stmt = tx.prepare_cached(SQL_INSERT_SLICE_ROW)?;
+                    own_stmt.execute(params![&committed_tx.slice.0, local_table, id])?;
+                }
                 RowOp::Upsert { id, row, .. } => {
                     upsert_row(
                         &tx,
@@ -1882,6 +1945,7 @@ impl SqliteClientStore {
             let mut stmt = tx.prepare_cached("DELETE FROM _sync_cursors WHERE slice = ?1")?;
             stmt.execute(params![&slice.0])?;
         }
+        delete_saved_snapshot(&tx, &slice.0)?;
 
         tx.commit()?;
         self.cursors.remove(&slice.0);
@@ -1895,7 +1959,8 @@ impl SqliteClientStore {
     }
 
     /// Builds subscription requests for all desired slices, resuming from stored cursors
-    /// unless a slice is cold or marked in `_sync_needs_resync`.
+    /// unless a slice is cold or marked in `_sync_needs_resync`. Those continue an interrupted
+    /// snapshot from its last stored part.
     pub fn build_subscriptions(
         &self,
         desired_slices: &[SliceId],
@@ -1914,7 +1979,13 @@ impl SqliteClientStore {
             } else {
                 self.cursors.get(&slice.0).copied()
             };
-            subs.push(SliceSubscription::new(slice.clone(), cursor));
+            let position = match cursor {
+                Some(_) => None,
+                None => saved_snapshot(&self.conn, &slice.0)?.map(|saved| saved.position),
+            };
+            subs.push(
+                SliceSubscription::new(slice.clone(), cursor).with_snapshot_position(position),
+            );
         }
         Ok(subs)
     }
@@ -2734,18 +2805,16 @@ fn bind_full_upsert_params(
     Ok(true)
 }
 
-fn upsert_row_subset<'a>(
+fn upsert_row_subset(
     tx: &Transaction<'_>,
     cache: &TableStmtCache,
-    id: &'a str,
-    row: &'a RowMap,
+    id: &str,
+    row: &RowMap,
     key_mode: KeyMode,
-    scratch: &mut Vec<ToSqlOutput<'a>>,
     sql_buf: &mut String,
 ) -> Result<(), SqliteError> {
-    scratch.clear();
+    let mut scratch: Vec<ToSqlOutput<'_>> = Vec::with_capacity(cache.data_cols.len() + 1);
     scratch.push(ToSqlOutput::Borrowed(ValueRef::Text(id.as_bytes())));
-
     sql_buf.clear();
     let _ = write!(sql_buf, "INSERT OR REPLACE INTO \"{}\" (\"id\"", cache.name);
 
@@ -2828,8 +2897,7 @@ fn upsert_row(
         Ok(())
     } else {
         drop(stmt);
-        let mut scratch = Vec::with_capacity(cache.data_cols.len() + 1);
-        upsert_row_subset(tx, cache, id, row, key_mode, &mut scratch, sql_buf)
+        upsert_row_subset(tx, cache, id, row, key_mode, sql_buf)
     }
 }
 
@@ -2944,8 +3012,17 @@ fn patch_row(
     sql_buf.push(')');
 
     let mut insert_stmt = tx.prepare_cached(sql_buf)?;
-    insert_stmt.execute(params_from_iter(all_params.iter()))?;
-    Ok(false)
+    match insert_stmt.execute(params_from_iter(all_params.iter())) {
+        Ok(_) => Ok(false),
+        // A patch replayed over a snapshot may be for a row deleted before the snapshot read it.
+        // The delete follows, so there is nothing to create.
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_NOTNULL =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn delete_row(
@@ -3224,6 +3301,106 @@ fn delete_if_unowned(
     Ok(false)
 }
 
+/// The other slices that have caught up past `cursor`.
+///
+/// Slices catch up separately, and a row that moved between two of them, or is in both, has one
+/// local copy. Changes are numbered in one order across slices, so a change at `cursor` is out of
+/// date for a row that one of these slices has.
+struct SlicesAhead<'a> {
+    cursors: &'a HashMap<String, Cursor>,
+    slice: &'a str,
+    cursor: Cursor,
+    /// Usually none, which saves looking up who owns each row.
+    any: bool,
+}
+
+impl<'a> SlicesAhead<'a> {
+    fn of(cursors: &'a HashMap<String, Cursor>, slice: &'a str, cursor: Cursor) -> Self {
+        Self {
+            cursors,
+            slice,
+            cursor,
+            any: cursors.iter().any(|(other, at)| *at > cursor && other != slice),
+        }
+    }
+
+    fn includes(&self, other: &str) -> bool {
+        other != self.slice && self.cursors.get(other).is_some_and(|c| *c > self.cursor)
+    }
+
+    fn own(&self, conn: &Connection, table: &str, id: &str) -> Result<bool, SqliteError> {
+        if !self.any {
+            return Ok(false);
+        }
+        let mut stmt = conn.prepare_cached(SQL_SELECT_OWNERS)?;
+        let mut owners = stmt.query(params![table, id])?;
+        while let Some(owner) = owners.next()? {
+            if self.includes(owner.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// An interrupted snapshot whose parts are in `_sync_partial_snapshot_rows`.
+struct SavedSnapshot {
+    cursor: Cursor,
+    position: SnapshotPosition,
+}
+
+fn saved_snapshot(conn: &Connection, slice: &str) -> Result<Option<SavedSnapshot>, SqliteError> {
+    let mut stmt =
+        conn.prepare_cached("SELECT cursor, position FROM _sync_partial_snapshots WHERE slice = ?1")?;
+    let saved = stmt.query_row(params![slice], |row| {
+        Ok(SavedSnapshot {
+            cursor: row.get::<_, i64>(0)? as u64,
+            position: row.get(1)?,
+        })
+    });
+    Ok(saved.optional()?)
+}
+
+/// Saved rows of `slice` per wire table name.
+fn saved_row_counts(conn: &Connection, slice: &str) -> Result<HashMap<String, usize>, SqliteError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT table_name, SUM(row_count) FROM _sync_partial_snapshot_rows
+         WHERE slice = ?1 GROUP BY table_name",
+    )?;
+    let counts = stmt.query_map(params![slice], |row| {
+        Ok((row.get(0)?, row.get::<_, i64>(1)? as usize))
+    })?;
+    Ok(counts.collect::<Result<_, _>>()?)
+}
+
+/// Passes on the saved rows of one table, holding one part in memory at a time.
+fn for_each_saved_part(
+    conn: &Connection,
+    slice: &str,
+    table_name: &str,
+    mut apply: impl FnMut(&[(String, RowMap)]) -> Result<(), SqliteError>,
+) -> Result<(), SqliteError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rows_json FROM _sync_partial_snapshot_rows
+         WHERE slice = ?1 AND table_name = ?2 ORDER BY part",
+    )?;
+    let mut parts = stmt.query(params![slice, table_name])?;
+    while let Some(part) = parts.next()? {
+        let rows_json = part.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+        let rows: Vec<(String, RowMap)> = serde_json::from_str(rows_json)?;
+        apply(&rows)?;
+    }
+    Ok(())
+}
+
+fn delete_saved_snapshot(tx: &Transaction<'_>, slice: &str) -> Result<(), SqliteError> {
+    tx.prepare_cached("DELETE FROM _sync_partial_snapshots WHERE slice = ?1")?
+        .execute(params![slice])?;
+    tx.prepare_cached("DELETE FROM _sync_partial_snapshot_rows WHERE slice = ?1")?
+        .execute(params![slice])?;
+    Ok(())
+}
+
 fn drop_slice_in_tx(
     tx: &Transaction<'_>,
     table_stmts: &HashMap<String, TableStmtCache>,
@@ -3260,6 +3437,7 @@ fn drop_slice_in_tx(
         let mut stmt = tx.prepare_cached("DELETE FROM _sync_needs_resync WHERE slice = ?1")?;
         stmt.execute(params![slice])?;
     }
+    delete_saved_snapshot(tx, slice)?;
 
     let mut had_pending = false;
     if let Some(pending) = pending_requests {

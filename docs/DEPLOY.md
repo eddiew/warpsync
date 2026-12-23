@@ -43,6 +43,7 @@ Pass the config path with `--config /path/to/warpsync.json` or `WARPSYNC_CONFIG`
   "ring_capacity": 1024,
   "ring_max_bytes": 33554432,
   "snapshot_chunk_size": 500,
+  "snapshot_part_bytes": 4194304,
   "client_queue_capacity": 256,
   "fallback_poll_ms": 2000,
   "tail_batch_limit": 1000,
@@ -102,6 +103,7 @@ Pass the config path with `--config /path/to/warpsync.json` or `WARPSYNC_CONFIG`
 - `column_expressions` (optional per `TableConfig`): maps a column in `columns` to a Postgres SQL projection expression evaluated before bytes hit the wire (for example `substring("body", 1, 500)`).
 - `slice_auth_sql`: per-prefix, exact-slice, or fallback (`"*"`) SQL queries wrapped in `SELECT EXISTS (...)`. `$1` is the JWT `sub`; `$2`, `$3`, ... are the colon-delimited segments after the slice prefix. Missing rules fail closed.
 - `ring_capacity` / `ring_max_bytes`: how many recent transactions to keep in memory per slice, and how many bytes across all slices. Reconnecting clients catch up from these without a query. Over the byte limit, the slices written longest ago are dropped first and their clients catch up from Postgres.
+- `snapshot_part_bytes`: a slice larger than this is read and sent in parts of about this size, so neither the server's memory nor a database connection is held for the whole slice. A client that loses its connection continues after the last part it stored.
 - `auth_cache_ttl_secs` / `auth_cache_max_entries`: bounded TTL cache for `slice_auth_sql` decisions. Entries are invalidated immediately when `/internal/revoke` is called.
 - `auto_manage_triggers` / `verify_triggers`: installs or updates statement-level Postgres capture triggers on startup (`sync_trigger_meta`) and verifies they match the configured schema.
 - `listen_notify` / `notify_on_write`: controls `LISTEN warpsync_wakeup` on the server and `pg_notify('warpsync_wakeup', '')` inside capture triggers. Set `notify_on_write: false` on high-write clusters to avoid Postgres's global `NotifyQueueLock` and use `POST /internal/wakeup` or `fallback_poll_ms` instead.

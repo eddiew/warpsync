@@ -1,12 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use warpsync_protocol::{
-    ChangeSource, CommittedTx, Cursor, ServerFrame, SliceId, SliceSubscription, SourceError,
+    ChangeSource, CommittedTx, Cursor, NextPart, RowMap, ServerFrame, SliceId, SliceSubscription,
+    SnapshotPosition, SourceError,
 };
 
 #[derive(Debug, Clone)]
 struct ClientSession {
     granted: BTreeSet<SliceId>,
     subscribed: BTreeSet<SliceId>,
+    /// Snapshots sent in part. Each [`SyncHub::pump`] sends the next one, and the last one makes
+    /// the slice subscribed.
+    streaming: BTreeMap<SliceId, SnapshotPosition>,
 }
 
 /// Server-side WarpSync fan-out hub.
@@ -59,6 +63,7 @@ impl<S: ChangeSource> SyncHub<S> {
             ClientSession {
                 granted: granted_set,
                 subscribed: BTreeSet::new(),
+                streaming: BTreeMap::new(),
             },
         );
         self.push_frame(
@@ -99,49 +104,51 @@ impl<S: ChangeSource> SyncHub<S> {
                 continue;
             }
 
-            if let Some(c) = self.clients.get_mut(client_id) {
-                c.subscribed.insert(sub.slice.clone());
-            }
-
-            match sub.cursor {
-                None => self.send_snapshot(client_id, &sub.slice),
-                Some(cursor) => {
-                    if let Some(txs) = self.try_ring_catchup(&sub.slice, cursor) {
-                        for tx in txs {
-                            self.push_frame(client_id, ServerFrame::Tx(tx));
-                        }
-                        self.push_caught_up(client_id, &sub.slice, self.watermark);
-                    } else {
-                        match self.source.read_changes(&sub.slice, cursor, 10_000) {
-                            Ok(txs) => {
-                                for tx in txs {
-                                    self.push_frame(client_id, ServerFrame::Tx(tx));
-                                }
-                                self.push_caught_up(client_id, &sub.slice, self.watermark);
-                            }
-                            Err(SourceError::CursorExpired { .. }) => {
-                                self.push_frame(
-                                    client_id,
-                                    ServerFrame::ResyncRequired {
-                                        slice: sub.slice.clone(),
-                                    },
-                                );
-                                self.send_snapshot(client_id, &sub.slice);
-                            }
-                            Err(err) => {
-                                self.push_frame(
-                                    client_id,
-                                    ServerFrame::Error {
-                                        code: "storage_error".into(),
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            let Some(cursor) = sub.cursor else {
+                self.start_snapshot(client_id, &sub.slice, sub.snapshot_position);
+                continue;
+            };
+            self.catch_up(client_id, &sub.slice, cursor);
         }
+    }
+
+    /// Sends what `slice` changed after `cursor`, then subscribes the client to it.
+    fn catch_up(&mut self, client_id: &str, slice: &SliceId, cursor: Cursor) {
+        let changes = match self.try_ring_catchup(slice, cursor) {
+            Some(txs) => Ok(txs),
+            None => self.source.read_changes(slice, cursor, 10_000),
+        };
+        match changes {
+            Ok(txs) => {
+                for tx in txs {
+                    self.push_frame(client_id, ServerFrame::Tx(tx));
+                }
+                if let Some(session) = self.clients.get_mut(client_id) {
+                    session.streaming.remove(slice);
+                    session.subscribed.insert(slice.clone());
+                }
+                self.push_caught_up(client_id, slice, self.watermark);
+            }
+            Err(SourceError::CursorExpired { .. }) => self.resync(client_id, slice),
+            Err(err) => self.push_frame(
+                client_id,
+                ServerFrame::Error {
+                    code: "storage_error".into(),
+                    message: err.to_string(),
+                },
+            ),
+        }
+    }
+
+    /// Replaces the client's rows of `slice` with a new snapshot.
+    fn resync(&mut self, client_id: &str, slice: &SliceId) {
+        self.push_frame(
+            client_id,
+            ServerFrame::ResyncRequired {
+                slice: slice.clone(),
+            },
+        );
+        self.start_snapshot(client_id, slice, None);
     }
 
     /// Revokes a client's access to `slice` immediately.
@@ -149,6 +156,7 @@ impl<S: ChangeSource> SyncHub<S> {
         if let Some(session) = self.clients.get_mut(client_id) {
             session.granted.remove(slice);
             session.subscribed.remove(slice);
+            session.streaming.remove(slice);
             self.push_frame(
                 client_id,
                 ServerFrame::SliceRevoked {
@@ -196,8 +204,7 @@ impl<S: ChangeSource> SyncHub<S> {
                     })
                     .collect();
                 for (cid, slice) in resync_targets {
-                    self.push_frame(&cid, ServerFrame::ResyncRequired { slice: slice.clone() });
-                    self.send_snapshot(&cid, &slice);
+                    self.resync(&cid, &slice);
                 }
                 return self.pump(limit);
             }
@@ -222,6 +229,7 @@ impl<S: ChangeSource> SyncHub<S> {
                 self.push_frame(&client_id, ServerFrame::Tx(tx.clone()));
             }
         }
+        self.continue_snapshots();
         Ok(count)
     }
 
@@ -238,38 +246,47 @@ impl<S: ChangeSource> SyncHub<S> {
         self.outbound.get_mut(client_id).and_then(|q| q.pop_front())
     }
 
-    fn send_snapshot(&mut self, client_id: &str, slice: &SliceId) {
-        match self.source.read_snapshot(slice) {
-            Ok(snapshot) => {
-                self.push_frame(
-                    client_id,
-                    ServerFrame::SnapshotBegin {
-                        slice: snapshot.slice.clone(),
-                        cursor: snapshot.cursor,
-                    },
-                );
-                for (table, rows) in snapshot.tables {
-                    if !rows.is_empty() {
-                        self.push_frame(
-                            client_id,
-                            ServerFrame::SnapshotChunk {
-                                slice: snapshot.slice.clone(),
-                                table,
-                                rows,
-                            },
-                        );
-                    }
-                }
-                self.push_frame(
-                    client_id,
-                    ServerFrame::SnapshotEnd {
-                        slice: snapshot.slice,
-                        cursor: snapshot.cursor,
-                        settled_request_ids: snapshot.settled_request_ids,
-                    },
-                );
-                self.push_caught_up(client_id, slice, snapshot.cursor);
-            }
+    fn start_snapshot(
+        &mut self,
+        client_id: &str,
+        slice: &SliceId,
+        position: Option<SnapshotPosition>,
+    ) {
+        if let Some(session) = self.clients.get_mut(client_id) {
+            session.subscribed.remove(slice);
+        }
+        self.send_snapshot_part(client_id, slice, position.as_deref(), true);
+    }
+
+    /// Sends the next part of every snapshot under way.
+    fn continue_snapshots(&mut self) {
+        let under_way: Vec<(String, SliceId, SnapshotPosition)> = self
+            .clients
+            .iter()
+            .flat_map(|(id, session)| {
+                let streaming = session.streaming.iter();
+                streaming.map(|(slice, position)| (id.clone(), slice.clone(), position.clone()))
+            })
+            .collect();
+        for (client_id, slice, position) in under_way {
+            self.send_snapshot_part(&client_id, &slice, Some(&position), false);
+        }
+    }
+
+    fn send_snapshot_part(
+        &mut self,
+        client_id: &str,
+        slice: &SliceId,
+        position: Option<&str>,
+        first: bool,
+    ) {
+        let read = self.source.read_snapshot_part(slice, position);
+        let decoded = read.and_then(|part| {
+            let tables = decode_tables(&part.tables)?;
+            Ok((part, tables))
+        });
+        let (part, tables) = match decoded {
+            Ok(decoded) => decoded,
             Err(err) => {
                 self.push_frame(
                     client_id,
@@ -278,6 +295,54 @@ impl<S: ChangeSource> SyncHub<S> {
                         message: err.to_string(),
                     },
                 );
+                return;
+            }
+        };
+        if first || !part.resumed {
+            self.push_frame(
+                client_id,
+                ServerFrame::SnapshotBegin {
+                    slice: slice.clone(),
+                    cursor: part.cursor,
+                    resumed: part.resumed,
+                },
+            );
+        }
+        for (table, rows) in tables {
+            self.push_frame(
+                client_id,
+                ServerFrame::SnapshotChunk {
+                    slice: slice.clone(),
+                    table,
+                    rows,
+                },
+            );
+        }
+        match part.next {
+            NextPart::At(position) => {
+                self.push_frame(
+                    client_id,
+                    ServerFrame::SnapshotPart {
+                        slice: slice.clone(),
+                        position: position.clone(),
+                    },
+                );
+                if let Some(session) = self.clients.get_mut(client_id) {
+                    session.streaming.insert(slice.clone(), position);
+                }
+            }
+            NextPart::Done {
+                settled_request_ids,
+            } => {
+                self.push_frame(
+                    client_id,
+                    ServerFrame::SnapshotEnd {
+                        slice: slice.clone(),
+                        cursor: part.cursor,
+                        settled_request_ids,
+                    },
+                );
+                self.catch_up(client_id, slice, part.cursor);
             }
         }
     }
@@ -316,4 +381,15 @@ impl<S: ChangeSource> SyncHub<S> {
             .or_default()
             .push_back(frame);
     }
+}
+
+type TypedTables = Vec<(String, Vec<(String, RowMap)>)>;
+
+fn decode_tables(tables: &[(String, Vec<(String, String)>)]) -> Result<TypedTables, SourceError> {
+    let decode_row = |(id, row): &(String, String)| Ok((id.clone(), serde_json::from_str(row)?));
+    tables
+        .iter()
+        .map(|(table, rows)| Ok((table.clone(), rows.iter().map(decode_row).collect::<Result<_, _>>()?)))
+        .collect::<Result<_, serde_json::Error>>()
+        .map_err(|err| SourceError::Storage(err.to_string()))
 }

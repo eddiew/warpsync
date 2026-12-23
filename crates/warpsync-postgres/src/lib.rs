@@ -16,7 +16,7 @@ pub use schema::{
     MIGRATION_SQL, PUBLISHED_CHANNEL,
 };
 pub use snapshot::{
-    read_snapshot_client, read_snapshot_raw_client, SnapshotSchema, TableSnapshotSpec,
+    read_snapshot_client, SnapshotSchema, TableSnapshotSpec, DEFAULT_SNAPSHOT_PART_BYTES,
 };
 pub use source::{PostgresChangeSource, RevocationEvent, TailMode};
 pub use triggers::{

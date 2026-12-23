@@ -1,8 +1,10 @@
 use crate::apply::apply_ops;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use warpsync_protocol::{
-    ChangeSource, CommittedTx, Cursor, RequestId, RowKey, RowMap, RowOp, SliceId, SliceSnapshot,
-    SourceError, TxId,
+    ChangeSource, CommittedTx, Cursor, NextPart, RawSnapshotPart, RequestId, RowKey, RowMap, RowOp,
+    SliceId, SliceSnapshot, SourceError, TxId,
 };
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,15 @@ pub struct InMemoryOutbox {
     slice_head: BTreeMap<SliceId, Cursor>,
     /// Request IDs committed at or below `xmin` per slice (for snapshot optimistic reconciliation).
     settled_requests: BTreeMap<SliceId, BTreeSet<RequestId>>,
+    /// Rows in one snapshot part, or `None` to read snapshots whole.
+    snapshot_part_rows: Option<usize>,
+}
+
+/// Where a snapshot part ended.
+#[derive(Debug, Serialize, Deserialize)]
+struct SnapshotPlace {
+    cursor: Cursor,
+    after: RowKey,
 }
 
 impl InMemoryOutbox {
@@ -59,7 +70,32 @@ impl InMemoryOutbox {
             authoritative: BTreeMap::new(),
             slice_head: BTreeMap::new(),
             settled_requests: BTreeMap::new(),
+            snapshot_part_rows: None,
         }
+    }
+
+    /// Splits snapshots into parts of `rows` rows.
+    pub fn with_snapshot_part_rows(mut self, rows: usize) -> Self {
+        self.snapshot_part_rows = Some(rows.max(1));
+        self
+    }
+
+    /// The cursor a snapshot of `slice` read now would have.
+    fn snapshot_cursor(&self, slice: &SliceId) -> Cursor {
+        let head = self.slice_head.get(slice).copied().unwrap_or(0);
+        head.max(self.retention_floor)
+    }
+
+    /// Requests of `slice` committed at or before `cursor`, which must still be retained.
+    fn settled_at(&self, slice: &SliceId, cursor: Cursor) -> Vec<RequestId> {
+        let later: BTreeSet<&RequestId> = self
+            .outbox
+            .range((cursor + 1)..)
+            .filter(|(_, row)| &row.slice == slice)
+            .filter_map(|(_, row)| row.request_id.as_ref())
+            .collect();
+        let settled = self.settled_requests.get(slice).into_iter().flatten();
+        settled.filter(|rid| !later.contains(rid)).cloned().collect()
     }
 
     /// Postgres `pg_snapshot_xmin(pg_current_snapshot())`: the oldest transaction ID still
@@ -217,17 +253,8 @@ impl ChangeSource for InMemoryOutbox {
 
     fn read_snapshot(&self, slice: &SliceId) -> Result<SliceSnapshot, SourceError> {
         let state = self.authoritative.get(slice).cloned().unwrap_or_default();
-        let cursor = self
-            .slice_head
-            .get(slice)
-            .copied()
-            .unwrap_or(0)
-            .max(self.retention_floor);
-        let settled_request_ids = self
-            .settled_requests
-            .get(slice)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
+        let cursor = self.snapshot_cursor(slice);
+        let settled_request_ids = self.settled_at(slice, cursor);
 
         let mut tables: BTreeMap<String, Vec<(String, RowMap)>> = BTreeMap::new();
         for (key, row) in state {
@@ -238,6 +265,60 @@ impl ChangeSource for InMemoryOutbox {
             cursor,
             tables,
             settled_request_ids,
+        })
+    }
+
+    fn read_snapshot_part(
+        &self,
+        slice: &SliceId,
+        position: Option<&str>,
+    ) -> Result<RawSnapshotPart, SourceError> {
+        let Some(part_rows) = self.snapshot_part_rows else {
+            return RawSnapshotPart::whole(self.read_snapshot(slice)?);
+        };
+        let storage_error = |err: serde_json::Error| SourceError::Storage(err.to_string());
+        let place = position
+            .and_then(|position| serde_json::from_str::<SnapshotPlace>(position).ok())
+            .filter(|place| place.cursor >= self.retention_floor);
+        let resumed = place.is_some();
+        let (cursor, start) = match place {
+            Some(place) => (place.cursor, Bound::Excluded(place.after)),
+            None => (self.snapshot_cursor(slice), Bound::Unbounded),
+        };
+
+        let mut rows = self
+            .authoritative
+            .get(slice)
+            .into_iter()
+            .flat_map(|rows| rows.range((start.clone(), Bound::Unbounded)))
+            .peekable();
+        let mut tables: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let mut last = None;
+        for (key, row) in rows.by_ref().take(part_rows) {
+            let row = (key.id.clone(), serde_json::to_string(row).map_err(storage_error)?);
+            match tables.last_mut() {
+                Some((table, table_rows)) if *table == key.table => table_rows.push(row),
+                _ => tables.push((key.table.clone(), vec![row])),
+            }
+            last = Some(key);
+        }
+        let next = match last.filter(|_| rows.peek().is_some()) {
+            Some(after) => NextPart::At(
+                serde_json::to_string(&SnapshotPlace {
+                    cursor,
+                    after: after.clone(),
+                })
+                .map_err(storage_error)?,
+            ),
+            None => NextPart::Done {
+                settled_request_ids: self.settled_at(slice, cursor),
+            },
+        };
+        Ok(RawSnapshotPart {
+            cursor,
+            resumed,
+            tables,
+            next,
         })
     }
 
