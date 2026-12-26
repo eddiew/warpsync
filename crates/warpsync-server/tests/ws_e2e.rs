@@ -1584,3 +1584,61 @@ async fn revoke_slice_for_subject_and_revoke_subject_e2e() {
     let _ = tailer_handle.await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn legacy_cluster_revoke_hook_fails_closed_for_subject_and_client_revocations() {
+    use warpsync_server::{ClusterRevokeHook, ServerBuilder};
+
+    let adapter = SyncSourceAdapter::new(InMemoryOutbox::new());
+    let hub = Arc::new(AsyncSyncHub::new(Arc::new(adapter), HubConfig::default()));
+    let auth = Arc::new(Hs256JwtAuth::new("legacy-hook-secret"));
+    let internal_secret = "legacy-hook-internal".to_string();
+    let hook: ClusterRevokeHook =
+        Arc::new(|_slice, _client_id| Box::pin(std::future::ready(Ok(()))));
+
+    let router = ServerBuilder::new(
+        hub,
+        auth,
+        ServerConfig {
+            internal_secret: Some(internal_secret.clone()),
+        },
+    )
+    .with_cluster_revoke(Some(hook))
+    .build();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // Slice revocations still succeed with the legacy hook.
+    let slice_resp = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth(&internal_secret)
+        .json(&json!({ "slice": "workspace:w1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slice_resp.status(), 200);
+
+    // Subject-only and client_id-only revocations fail closed with 500.
+    for payload in [json!({ "subject": "alice" }), json!({ "client_id": "c1" })] {
+        let resp = http
+            .post(format!("http://{addr}/internal/revoke"))
+            .bearer_auth(&internal_secret)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            500,
+            "legacy with_cluster_revoke must fail closed for {payload}"
+        );
+    }
+
+    server_handle.abort();
+}

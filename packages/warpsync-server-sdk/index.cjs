@@ -712,18 +712,22 @@ async function revokeSlice(serverUrl, options, internalSecret) {
   if (typeof slice !== 'string' || slice.trim().length === 0) {
     throw new TypeError('revokeSlice: slice must be a non-empty string');
   }
-  const hasClientId =
-    clientId !== undefined && clientId !== null && String(clientId).trim().length > 0;
-  const hasSubject =
-    subject !== undefined && subject !== null && String(subject).trim().length > 0;
+  const hasClientId = clientId !== undefined && clientId !== null;
+  if (hasClientId && (typeof clientId !== 'string' || clientId.trim().length === 0)) {
+    throw new TypeError('revokeSlice: clientId must be a non-empty string');
+  }
+  const hasSubject = subject !== undefined && subject !== null;
+  if (hasSubject && (typeof subject !== 'string' || subject.trim().length === 0)) {
+    throw new TypeError('revokeSlice: subject must be a non-empty string');
+  }
   if (hasClientId && hasSubject) {
     throw new TypeError('revokeSlice: clientId and subject cannot both be set');
   }
   const payload = { slice };
   if (hasClientId) {
-    payload.client_id = String(clientId);
+    payload.client_id = clientId;
   } else if (hasSubject) {
-    payload.subject = String(subject);
+    payload.subject = subject;
   }
   return postInternal(serverUrl, '/internal/revoke', payload, internalSecret);
 }

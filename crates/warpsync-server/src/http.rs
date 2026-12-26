@@ -185,7 +185,11 @@ impl ServerBuilder {
                 RevocationTarget::SliceClient { slice, client_id } => hook(slice, Some(client_id)),
                 RevocationTarget::SliceSubject { slice, .. } => hook(slice, None),
                 RevocationTarget::Subject(_) | RevocationTarget::Client(_) => {
-                    Box::pin(std::future::ready(Ok(())))
+                    Box::pin(std::future::ready(Err(
+                        "cluster_revoke hook only supports slice revocations; \
+                         use with_cluster_revocation for subject/client revocations"
+                            .to_string(),
+                    )))
                 }
             });
             adapted
