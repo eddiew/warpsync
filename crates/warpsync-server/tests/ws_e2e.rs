@@ -1194,3 +1194,393 @@ async fn pings_are_answered_while_a_subscribe_is_still_running() {
     assert!(matches!(recv_frame(&mut ws).await, ServerFrame::SnapshotBegin { .. }));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn revoke_request_validation_rejects_empty_missing_and_conflicting_fields() {
+    let server = TestServer::start(HubConfig::default()).await;
+    let http = reqwest::Client::new();
+
+    let invalid_payloads = [
+        json!({}),
+        json!({ "slice": "" }),
+        json!({ "slice": "   " }),
+        json!({ "subject": "" }),
+        json!({ "subject": "   " }),
+        json!({ "client_id": "" }),
+        json!({ "client_id": "   " }),
+        json!({ "slice": "workspace:w1", "client_id": "" }),
+        json!({ "slice": "workspace:w1", "subject": "" }),
+        json!({ "slice": "workspace:w1", "client_id": "c1", "subject": "u1" }),
+        json!({ "client_id": "c1", "subject": "u1" }),
+    ];
+
+    for payload in invalid_payloads {
+        let resp = http
+            .post(server.http_url("/internal/revoke"))
+            .bearer_auth(&server.internal_secret)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "expected 400 Bad Request for invalid revoke payload {payload}"
+        );
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn revoke_slice_for_subject_and_revoke_subject_e2e() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::RwLock;
+
+    struct CountingPairAuthorizer {
+        allowed: RwLock<HashSet<(String, SliceId)>>,
+        calls: AtomicUsize,
+    }
+
+    impl SliceAuthorizer for CountingPairAuthorizer {
+        fn authorize<'a>(
+            &'a self,
+            subject: &'a str,
+            slice: &'a SliceId,
+        ) -> BoxFuture<'a, Result<bool, AuthError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let ok = self
+                .allowed
+                .read()
+                .unwrap()
+                .contains(&(subject.to_string(), slice.clone()));
+            Box::pin(async move { Ok(ok) })
+        }
+    }
+
+    let shared = SliceId::new("workspace:shared");
+    let other = SliceId::new("workspace:other");
+
+    let inner = Arc::new(CountingPairAuthorizer {
+        allowed: RwLock::new(HashSet::from([
+            ("alice".into(), shared.clone()),
+            ("alice".into(), other.clone()),
+            ("bob".into(), shared.clone()),
+        ])),
+        calls: AtomicUsize::new(0),
+    });
+    let cached = Arc::new(CachedSliceAuthorizer::new(
+        inner.clone(),
+        Duration::from_secs(60),
+        1000,
+    ));
+
+    let adapter = SyncSourceAdapter::new(InMemoryOutbox::new());
+    let hub = Arc::new(AsyncSyncHub::new(
+        Arc::new(adapter.clone()),
+        HubConfig {
+            fallback_poll_interval: Duration::from_secs(30),
+            ..HubConfig::default()
+        },
+    ));
+    let auth = Arc::new(Hs256JwtAuth::new("subject-revoke-secret"));
+    let internal_secret = "subject-revoke-internal".to_string();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tailer_handle = Arc::clone(&hub).spawn_tailer(shutdown_rx);
+
+    let router = build_router_with_authorizer(
+        Arc::clone(&hub),
+        auth.clone(),
+        ServerConfig {
+            internal_secret: Some(internal_secret.clone()),
+        },
+        None,
+        Some(cached),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let alice_tok = auth
+        .sign_identity("alice", Duration::from_secs(300))
+        .unwrap();
+    let bob_tok = auth
+        .sign_identity("bob", Duration::from_secs(300))
+        .unwrap();
+
+    let connect_auth = |tok: String, cid: String| async move {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/sync/ws"))
+            .await
+            .unwrap();
+        send_frame(
+            &mut ws,
+            &ClientFrame::Hello {
+                token: tok,
+                client_id: cid,
+                protocol_version: PROTOCOL_VERSION,
+            },
+        )
+        .await;
+        assert!(matches!(recv_frame(&mut ws).await, ServerFrame::Ready { .. }));
+        ws
+    };
+
+    // Connect two concurrent sessions for alice and one for bob.
+    let mut alice1 = connect_auth(alice_tok.clone(), "alice-desktop".into()).await;
+    let mut alice2 = connect_auth(alice_tok.clone(), "alice-mobile".into()).await;
+    let mut bob1 = connect_auth(bob_tok.clone(), "bob-desktop".into()).await;
+
+    // Subscribe alice1 to shared + other, alice2 to shared, bob1 to shared.
+    send_frame(
+        &mut alice1,
+        &ClientFrame::Subscribe {
+            slices: vec![
+                SliceSubscription::new(shared.clone(), Some(0)),
+                SliceSubscription::new(other.clone(), Some(0)),
+            ],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut alice1).await, ServerFrame::Ready { .. }));
+    for _ in 0..2 {
+        assert!(matches!(
+            recv_frame(&mut alice1).await,
+            ServerFrame::CaughtUp { .. }
+        ));
+    }
+
+    for ws in [&mut alice2, &mut bob1] {
+        send_frame(
+            ws,
+            &ClientFrame::Subscribe {
+                slices: vec![SliceSubscription::new(shared.clone(), Some(0))],
+            },
+        )
+        .await;
+        assert!(matches!(recv_frame(ws).await, ServerFrame::Ready { .. }));
+        assert!(matches!(recv_frame(ws).await, ServerFrame::CaughtUp { .. }));
+    }
+    // 3 unique (subject, slice) pairs queried: (alice, shared), (alice, other), (bob, shared).
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 3);
+
+    let http = reqwest::Client::new();
+
+    // 1. Revoke ONLY (workspace:shared, alice) -> both alice sessions lose shared,
+    //    bob keeps receiving live updates, bob's cache entry stays warm, and alice's other slice stays warm.
+    inner
+        .allowed
+        .write()
+        .unwrap()
+        .remove(&("alice".into(), shared.clone()));
+    let resp = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth(&internal_secret)
+        .json(&json!({ "slice": "workspace:shared", "subject": "alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    assert_eq!(
+        recv_frame(&mut alice1).await,
+        ServerFrame::SliceRevoked {
+            slice: shared.clone()
+        }
+    );
+    assert_eq!(
+        recv_frame(&mut alice2).await,
+        ServerFrame::SliceRevoked {
+            slice: shared.clone()
+        }
+    );
+
+    // Commit on shared -> bob receives Tx, neither alice session does.
+    let c1 = adapter.write().commit_immediate(
+        shared.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row: make_row("t1", "bob-only"),
+        }],
+    );
+    http.post(format!("http://{addr}/internal/wakeup"))
+        .bearer_auth(&internal_secret)
+        .send()
+        .await
+        .unwrap();
+    match recv_frame(&mut bob1).await {
+        ServerFrame::Tx(tx) => assert_eq!(tx.cursor, c1),
+        other => panic!("expected bob1 to receive shared Tx, got {other:?}"),
+    }
+
+    // Bob's second device hits the warm (shared, bob) cache (0 extra DB calls!).
+    let mut bob2 = connect_auth(bob_tok.clone(), "bob-mobile".into()).await;
+    send_frame(
+        &mut bob2,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(shared.clone(), Some(c1))],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut bob2).await, ServerFrame::Ready { .. }));
+    assert!(matches!(recv_frame(&mut bob2).await, ServerFrame::CaughtUp { .. }));
+    assert_eq!(
+        inner.calls.load(Ordering::SeqCst),
+        3,
+        "teammate cache entry for (shared, bob) must stay warm"
+    );
+
+    // Alice's second device subscribing to `other` hits the warm (other, alice) cache (0 extra DB calls!).
+    send_frame(
+        &mut alice2,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(other.clone(), Some(0))],
+        },
+    )
+    .await;
+    assert!(matches!(recv_frame(&mut alice2).await, ServerFrame::Ready { .. }));
+    assert!(matches!(recv_frame(&mut alice2).await, ServerFrame::CaughtUp { .. }));
+    assert_eq!(
+        inner.calls.load(Ordering::SeqCst),
+        3,
+        "unrelated slice cache entry for (other, alice) must stay warm"
+    );
+
+    // Alice attempting to re-subscribe to `shared` bypasses busted cache, queries inner, and is denied.
+    send_frame(
+        &mut alice1,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(shared.clone(), Some(0))],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_frame(&mut alice1).await,
+        ServerFrame::SliceRevoked {
+            slice: shared.clone()
+        }
+    );
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 4);
+
+    // 2. Full subject revocation `{ "subject": "alice" }`:
+    //    disconnects BOTH alice1 and alice2 with SliceRevoked(other) + session_revoked Error + close,
+    //    busts alice's remaining auth cache, and leaves bob1 + bob2 connected.
+    inner
+        .allowed
+        .write()
+        .unwrap()
+        .remove(&("alice".into(), other.clone()));
+    let resp_sub = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth(&internal_secret)
+        .json(&json!({ "subject": "alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_sub.status(), 200);
+
+    for ws in [&mut alice1, &mut alice2] {
+        assert_eq!(
+            recv_frame(ws).await,
+            ServerFrame::SliceRevoked {
+                slice: other.clone()
+            }
+        );
+        match recv_frame(ws).await {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "session_revoked"),
+            other => panic!("expected terminal session_revoked error, got {other:?}"),
+        }
+        expect_closed(ws).await;
+    }
+
+    // Reconnecting as alice and trying `other` queries inner (cache invalidated) and gets denied.
+    let mut alice3 = connect_auth(alice_tok.clone(), "alice-retry".into()).await;
+    send_frame(
+        &mut alice3,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(other.clone(), Some(0))],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_frame(&mut alice3).await,
+        ServerFrame::SliceRevoked {
+            slice: other.clone()
+        }
+    );
+    assert_eq!(inner.calls.load(Ordering::SeqCst), 5);
+    let _ = alice3.close(None).await;
+
+    // Bob's sessions are completely untouched and keep receiving live Txs.
+    let c2 = adapter.write().commit_immediate(
+        shared.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t2".into(),
+            row: make_row("t2", "still-live"),
+        }],
+    );
+    http.post(format!("http://{addr}/internal/wakeup"))
+        .bearer_auth(&internal_secret)
+        .send()
+        .await
+        .unwrap();
+    for ws in [&mut bob1, &mut bob2] {
+        match recv_frame(ws).await {
+            ServerFrame::Tx(tx) => assert_eq!(tx.cursor, c2),
+            other => panic!("expected bob to keep receiving Tx, got {other:?}"),
+        }
+    }
+
+    // 3. Single-client disconnect `{ "client_id": "bob-mobile" }` closes only bob2, leaving bob1 live.
+    let resp_cid = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth(&internal_secret)
+        .json(&json!({ "client_id": "bob-mobile" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_cid.status(), 200);
+
+    assert_eq!(
+        recv_frame(&mut bob2).await,
+        ServerFrame::SliceRevoked {
+            slice: shared.clone()
+        }
+    );
+    match recv_frame(&mut bob2).await {
+        ServerFrame::Error { code, .. } => assert_eq!(code, "session_revoked"),
+        other => panic!("expected session_revoked for bob2, got {other:?}"),
+    }
+    expect_closed(&mut bob2).await;
+
+    let c3 = adapter.write().commit_immediate(
+        shared.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t3".into(),
+            row: make_row("t3", "bob1-still-live"),
+        }],
+    );
+    http.post(format!("http://{addr}/internal/wakeup"))
+        .bearer_auth(&internal_secret)
+        .send()
+        .await
+        .unwrap();
+    match recv_frame(&mut bob1).await {
+        ServerFrame::Tx(tx) => assert_eq!(tx.cursor, c3),
+        other => panic!("expected bob1 to remain live after bob2 disconnect, got {other:?}"),
+    }
+
+    let _ = bob1.close(None).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tailer_handle.await;
+    server_handle.abort();
+}

@@ -3,8 +3,8 @@ use crate::auth::{
 };
 use crate::config::{AppConfig, ConfigError};
 use crate::http::{
-    apply_local_revocation, ClusterRevokeHook, ClusterWakeupHook, ReadinessCheck, ServerBuilder,
-    ServerConfig,
+    apply_local_revocation_target, ClusterRevocationHook, ClusterWakeupHook, ReadinessCheck,
+    RevocationTarget, ServerBuilder, ServerConfig,
 };
 use crate::hub::AsyncSyncHub;
 use axum::serve::ListenerExt;
@@ -263,14 +263,25 @@ pub async fn run_server_on_listener(
         None
     };
 
-    let cluster_revoke: Option<ClusterRevokeHook> = if let Some(ref nid) = node_id {
+    let cluster_revoke: Option<ClusterRevocationHook> = if let Some(ref nid) = node_id {
         let src = Arc::clone(&pg_source);
         let origin = Arc::clone(nid);
-        Some(Arc::new(move |slice, client_id| {
+        Some(Arc::new(move |target: RevocationTarget| {
             let src = Arc::clone(&src);
             let origin = Arc::clone(&origin);
             Box::pin(async move {
-                src.record_revocation(&slice, client_id.as_deref(), Some(origin.as_str()))
+                let (slice, client_id, subject) = match &target {
+                    RevocationTarget::SliceAll(s) => (Some(s), None, None),
+                    RevocationTarget::SliceClient { slice, client_id } => {
+                        (Some(slice), Some(client_id.as_str()), None)
+                    }
+                    RevocationTarget::SliceSubject { slice, subject } => {
+                        (Some(slice), None, Some(subject.as_str()))
+                    }
+                    RevocationTarget::Subject(subject) => (None, None, Some(subject.as_str())),
+                    RevocationTarget::Client(client_id) => (None, Some(client_id.as_str()), None),
+                };
+                src.record_revocation_event(slice, client_id, subject, Some(origin.as_str()))
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -306,7 +317,7 @@ pub async fn run_server_on_listener(
     )
     .with_readiness(Some(readiness))
     .with_slice_authorizer(slice_authorizer.clone())
-    .with_cluster_revoke(cluster_revoke)
+    .with_cluster_revocation(cluster_revoke)
     .with_cluster_wakeup(cluster_wakeup);
 
     #[cfg(feature = "channels")]
@@ -976,13 +987,35 @@ fn spawn_ha_revocation_applier(
                             if ev.origin_node.as_deref() == Some(node_id.as_str()) {
                                 continue;
                             }
-                            apply_local_revocation(
+                            let target = match (ev.slice, ev.client_id, ev.subject) {
+                                (Some(slice), Some(client_id), None) => {
+                                    RevocationTarget::SliceClient { slice, client_id }
+                                }
+                                (Some(slice), None, Some(subject)) => {
+                                    RevocationTarget::SliceSubject { slice, subject }
+                                }
+                                (Some(slice), None, None) => RevocationTarget::SliceAll(slice),
+                                (None, None, Some(subject)) => RevocationTarget::Subject(subject),
+                                (None, Some(client_id), None) => {
+                                    RevocationTarget::Client(client_id)
+                                }
+                                (slice, client_id, subject) => {
+                                    tracing::warn!(
+                                        seq = ev.seq,
+                                        slice = ?slice,
+                                        client_id = ?client_id,
+                                        subject = ?subject,
+                                        "ignoring malformed cluster revocation row"
+                                    );
+                                    continue;
+                                }
+                            };
+                            apply_local_revocation_target(
                                 &hub,
                                 slice_authorizer.as_ref(),
                                 #[cfg(feature = "channels")]
                                 channels.as_ref(),
-                                &ev.slice,
-                                ev.client_id.as_deref(),
+                                &target,
                             );
                         }
                         if count < BATCH_LIMIT {

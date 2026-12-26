@@ -45,6 +45,14 @@ pub trait SliceAuthorizer: Send + Sync {
 
     /// Evicts any cached authorization decisions for `subject`.
     fn invalidate_subject(&self, _subject: &str) {}
+
+    /// Evicts any cached authorization decision for the exact `(slice, subject)` pair.
+    ///
+    /// Defaults to [`Self::invalidate_subject`] as a safe fail-closed fallback for custom
+    /// implementations that do not index entries per `(slice, subject)`.
+    fn invalidate_slice_for_subject(&self, _slice: &SliceId, subject: &str) {
+        self.invalidate_subject(subject);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -262,6 +270,29 @@ impl SliceAuthorizer for CachedSliceAuthorizer {
             state.total_entries = state.total_entries.saturating_sub(removed);
         }
         self.inner.invalidate_subject(subject);
+    }
+
+    fn invalidate_slice_for_subject(&self, slice: &SliceId, subject: &str) {
+        {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
+            let mut removed = false;
+            let mut empty = false;
+            if let Some(by_subject) = state.by_slice.get_mut(slice) {
+                removed = by_subject.remove(subject).is_some();
+                empty = by_subject.is_empty();
+            }
+            if removed {
+                state.total_entries = state.total_entries.saturating_sub(1);
+            }
+            if empty {
+                state.by_slice.remove(slice);
+            }
+        }
+        self.inner.invalidate_slice_for_subject(slice, subject);
     }
 }
 
@@ -818,6 +849,78 @@ mod tests {
         assert!(
             !cache.authorize("alice", &ws1).await.unwrap(),
             "stale `true` from in-flight authorize was written into cache after invalidate_slice"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_authorizer_invalidate_slice_for_subject_evicts_exact_entry_only() {
+        let inner = Arc::new(CountingAuthorizer::new(true));
+        let cache = CachedSliceAuthorizer::new(inner.clone(), Duration::from_secs(60), 100);
+        let ws1 = SliceId::new("workspace:ws1");
+        let ws2 = SliceId::new("workspace:ws2");
+
+        // Warm cache for (alice, ws1), (alice, ws2), and (bob, ws1).
+        assert!(cache.authorize("alice", &ws1).await.unwrap());
+        assert!(cache.authorize("alice", &ws2).await.unwrap());
+        assert!(cache.authorize("bob", &ws1).await.unwrap());
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 3);
+        assert_cache_len_exact(&cache, 3);
+
+        // Flip backing store to false and invalidate ONLY (ws1, alice).
+        inner.allow.store(false, Ordering::SeqCst);
+        cache.invalidate_slice_for_subject(&ws1, "alice");
+        assert_cache_len_exact(&cache, 2);
+
+        // Teammate (bob, ws1) and alice's other slice (alice, ws2) stay warm (0 extra DB calls).
+        assert!(cache.authorize("bob", &ws1).await.unwrap());
+        assert!(cache.authorize("alice", &ws2).await.unwrap());
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 3);
+
+        // (alice, ws1) re-queries inner and observes the new `false` decision.
+        assert!(!cache.authorize("alice", &ws1).await.unwrap());
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 4);
+        assert_cache_len_exact(&cache, 3);
+
+        // Removing the last entry for ws2 also prunes the empty inner subject map.
+        cache.invalidate_slice_for_subject(&ws2, "alice");
+        assert_cache_len_exact(&cache, 2);
+        assert!(!cache.state.read().unwrap().by_slice.contains_key(&ws2));
+
+        // Invalidating an absent pair is a safe no-op.
+        cache.invalidate_slice_for_subject(&ws2, "nobody");
+        assert_cache_len_exact(&cache, 2);
+    }
+
+    #[test]
+    fn default_invalidate_slice_for_subject_falls_back_to_invalidate_subject() {
+        struct SubjectTrackingAuthorizer {
+            invalidated_subjects: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl SliceAuthorizer for SubjectTrackingAuthorizer {
+            fn authorize<'a>(
+                &'a self,
+                _subject: &'a str,
+                _slice: &'a SliceId,
+            ) -> warpsync_protocol::BoxFuture<'a, Result<bool, AuthError>> {
+                Box::pin(std::future::ready(Ok(true)))
+            }
+
+            fn invalidate_subject(&self, subject: &str) {
+                self.invalidated_subjects
+                    .lock()
+                    .unwrap()
+                    .push(subject.to_string());
+            }
+        }
+
+        let auth = SubjectTrackingAuthorizer {
+            invalidated_subjects: std::sync::Mutex::new(Vec::new()),
+        };
+        auth.invalidate_slice_for_subject(&SliceId::new("workspace:w1"), "alice");
+        assert_eq!(
+            *auth.invalidated_subjects.lock().unwrap(),
+            vec!["alice".to_string()]
         );
     }
 }

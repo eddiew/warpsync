@@ -55,7 +55,7 @@ Clients expose two subscription commands (`subscribe` and `unsubscribe`) plus ex
 ## 5. Authorization
 
 - **Default (recommended):** Clients present an **identity-only JWT (`{ sub, exp }`)** in `Hello`. On `Subscribe`, `warpsync-server` runs the configured per-prefix or exact `slice_auth_sql` check (`SELECT EXISTS (...)`) against Postgres and caches the decision in a bounded TTL auth cache (`auth_cache_ttl_secs`, `auth_cache_max_entries`).
-- **Immediate revocation:** Calling `POST /internal/revoke` with `{ "slice": "<slice>", "client_id"?: "<id>" }` drops active subscriptions (sending `SliceRevoked`) and invalidates matching auth cache entries immediately.
+- **Immediate revocation:** Calling `POST /internal/revoke` supports `{ "slice" }` (all clients), `{ "slice", "client_id" }` (one client), `{ "slice", "subject" }` (one user across all their connections, invalidating only `(slice, subject)` in the auth cache), `{ "subject" }` (invalidate the user's auth cache, detach channels, revoke subscribed slices, send `Error { code: "session_revoked" }`, and close all of their sockets), and `{ "client_id" }` (disconnect one connection).
 - **Stateless capability JWTs:** Tokens carrying `{ sub, slices, exp }` are also supported when you prefer granting the allowed slice list at token-mint time without DB auth queries.
 
 ## 6. Storage Adapter & Postgres Capture

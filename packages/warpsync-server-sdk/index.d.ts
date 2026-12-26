@@ -57,6 +57,7 @@ export interface WriteSyncOutboxOptions {
 export interface RevokeSliceOptions {
   slice: string;
   clientId?: string | null;
+  subject?: string | null;
 }
 
 export interface SignSliceJwtOptions {
@@ -161,13 +162,36 @@ export declare function notifyWakeup(
 ): Promise<InternalOkResponse>;
 
 /**
- * Immediately revokes a slice on a running `warpsync-server` (`POST /internal/revoke`), either for
- * a single `clientId` or for all connected clients when `clientId` is omitted. Also invalidates
- * cached `slice_auth_sql` authorization entries for the revoked slice.
+ * Immediately revokes a slice on a running `warpsync-server` (`POST /internal/revoke`), for a
+ * single `clientId`, a single authenticated `subject` (invalidating only that `(slice, subject)`
+ * auth cache entry and leaving other users untouched), or for all connected clients when neither
+ * is set.
  */
 export declare function revokeSlice(
   serverUrl: string,
   options: RevokeSliceOptions,
+  internalSecret?: string | null,
+): Promise<InternalOkResponse>;
+
+/**
+ * Revokes all active sessions for an authenticated `subject` (`POST /internal/revoke` with
+ * `{ subject }`): invalidates the subject's auth cache entries, detaches all channels/Yjs rooms,
+ * revokes subscribed slices, sends `session_revoked`, and closes every live socket for that user.
+ */
+export declare function revokeSubject(
+  serverUrl: string,
+  subject: string,
+  internalSecret?: string | null,
+): Promise<InternalOkResponse>;
+
+/**
+ * Disconnects a single live connection (`POST /internal/revoke` with `{ client_id }`), detaching
+ * its channels/Yjs rooms, revoking subscribed slices, sending `session_revoked`, and closing its
+ * socket.
+ */
+export declare function disconnectClient(
+  serverUrl: string,
+  clientId: string,
   internalSecret?: string | null,
 ): Promise<InternalOkResponse>;
 

@@ -71,8 +71,9 @@ impl TailMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationEvent {
     pub seq: u64,
-    pub slice: SliceId,
+    pub slice: Option<SliceId>,
     pub client_id: Option<String>,
+    pub subject: Option<String>,
     pub origin_node: Option<String>,
 }
 
@@ -178,28 +179,43 @@ impl PostgresChangeSource {
         Ok(i64_to_u64(row.get(0), "latest_published_seq")?)
     }
 
-    /// Records a cluster-wide revocation in `sync_revocations` and signals `NOTIFY warpsync_control`
-    /// in a single round-trip, returning the monotonic revocation `seq`.
+    /// Records a cluster-wide revocation targeting any combination of `slice`, `client_id`, and
+    /// `subject` in `sync_revocations` and signals `NOTIFY warpsync_control` in a single
+    /// round-trip, returning the monotonic revocation `seq`.
+    pub async fn record_revocation_event(
+        &self,
+        slice: Option<&SliceId>,
+        client_id: Option<&str>,
+        subject: Option<&str>,
+        origin_node: Option<&str>,
+    ) -> Result<u64, SourceError> {
+        let client = self.pool.get().await.map_err(PgSyncError::from)?;
+        let slice_str = slice.map(|s| s.0.as_str());
+        let row = client
+            .query_one(
+                "WITH ins AS (\
+                     INSERT INTO sync_revocations (slice, client_id, subject, origin_node) \
+                     VALUES ($1, $2, $3, $4) \
+                     RETURNING seq\
+                 ) \
+                 SELECT ins.seq, pg_notify($5, ins.seq::text) FROM ins",
+                &[&slice_str, &client_id, &subject, &origin_node, &CONTROL_CHANNEL],
+            )
+            .await
+            .map_err(PgSyncError::from)?;
+        Ok(i64_to_u64(row.get(0), "revocation_seq")?)
+    }
+
+    /// Records a cluster-wide slice revocation in `sync_revocations` and signals
+    /// `NOTIFY warpsync_control` in a single round-trip, returning the monotonic revocation `seq`.
     pub async fn record_revocation(
         &self,
         slice: &SliceId,
         client_id: Option<&str>,
         origin_node: Option<&str>,
     ) -> Result<u64, SourceError> {
-        let client = self.pool.get().await.map_err(PgSyncError::from)?;
-        let row = client
-            .query_one(
-                "WITH ins AS (\
-                     INSERT INTO sync_revocations (slice, client_id, origin_node) \
-                     VALUES ($1, $2, $3) \
-                     RETURNING seq\
-                 ) \
-                 SELECT ins.seq, pg_notify($4, ins.seq::text) FROM ins",
-                &[&slice.0, &client_id, &origin_node, &CONTROL_CHANNEL],
-            )
+        self.record_revocation_event(Some(slice), client_id, None, origin_node)
             .await
-            .map_err(PgSyncError::from)?;
-        Ok(i64_to_u64(row.get(0), "revocation_seq")?)
     }
 
     /// Returns the highest recorded `seq` in `sync_revocations` (or `0` when empty).
@@ -226,7 +242,7 @@ impl PostgresChangeSource {
         let client = self.pool.get().await.map_err(PgSyncError::from)?;
         let rows = client
             .query(
-                "SELECT seq, slice, client_id, origin_node \
+                "SELECT seq, slice, client_id, subject, origin_node \
                  FROM sync_revocations \
                  WHERE seq > $1 \
                  ORDER BY seq ASC \
@@ -239,9 +255,10 @@ impl PostgresChangeSource {
         for row in rows {
             events.push(RevocationEvent {
                 seq: i64_to_u64(row.get(0), "revocation_seq")?,
-                slice: SliceId::new(row.get::<_, String>(1)),
+                slice: row.get::<_, Option<String>>(1).map(SliceId::new),
                 client_id: row.get::<_, Option<String>>(2),
-                origin_node: row.get::<_, Option<String>>(3),
+                subject: row.get::<_, Option<String>>(3),
+                origin_node: row.get::<_, Option<String>>(4),
             });
         }
         Ok(events)

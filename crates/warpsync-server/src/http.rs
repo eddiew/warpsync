@@ -42,10 +42,37 @@ const MAX_EXPIRY_SLEEP_CHUNK_MS: u64 = 86_400_000; // 24h
 pub type ReadinessCheck =
     Arc<dyn Fn() -> warpsync_protocol::BoxFuture<'static, Result<(), String>> + Send + Sync>;
 
+/// Target of a local or cluster-wide revocation triggered by `POST /internal/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevocationTarget {
+    /// Revoke `slice` for every connected client and invalidate all auth cache entries for `slice`.
+    SliceAll(SliceId),
+    /// Revoke `slice` for a single `client_id` and invalidate auth cache entries for `slice`.
+    SliceClient { slice: SliceId, client_id: String },
+    /// Revoke `slice` only for connections authenticated as `subject` and invalidate only the
+    /// `(slice, subject)` auth cache entry.
+    SliceSubject { slice: SliceId, subject: String },
+    /// Invalidate all auth cache entries for `subject`, detach all channels, revoke all subscribed
+    /// slices, send a terminal `session_revoked` error, and close every live socket for `subject`.
+    Subject(String),
+    /// Detach all channels, revoke all subscribed slices, send a terminal `session_revoked` error,
+    /// and close the live socket for `client_id`.
+    Client(String),
+}
+
 /// Optional async hook invoked by `POST /internal/revoke` in HA mode to propagate a slice
 /// revocation to all other nodes in the cluster.
 pub type ClusterRevokeHook = Arc<
     dyn Fn(SliceId, Option<String>) -> warpsync_protocol::BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
+/// Optional async hook invoked by `POST /internal/revoke` in HA mode to propagate any
+/// [`RevocationTarget`] (slice, per-subject slice, full subject, or client disconnect) across the
+/// cluster.
+pub type ClusterRevocationHook = Arc<
+    dyn Fn(RevocationTarget) -> warpsync_protocol::BoxFuture<'static, Result<(), String>>
         + Send
         + Sync,
 >;
@@ -69,7 +96,7 @@ struct AppState {
     config: Arc<ServerConfig>,
     readiness: Option<ReadinessCheck>,
     slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
-    cluster_revoke: Option<ClusterRevokeHook>,
+    cluster_revoke: Option<ClusterRevocationHook>,
     cluster_wakeup: Option<ClusterWakeupHook>,
     #[cfg(feature = "channels")]
     channels: Option<Arc<ChannelHub>>,
@@ -113,7 +140,7 @@ pub struct ServerBuilder {
     config: ServerConfig,
     readiness: Option<ReadinessCheck>,
     slice_authorizer: Option<Arc<dyn SliceAuthorizer>>,
-    cluster_revoke: Option<ClusterRevokeHook>,
+    cluster_revoke: Option<ClusterRevocationHook>,
     cluster_wakeup: Option<ClusterWakeupHook>,
     #[cfg(feature = "channels")]
     channels: Option<Arc<ChannelHub>>,
@@ -152,6 +179,24 @@ impl ServerBuilder {
     }
 
     pub fn with_cluster_revoke(mut self, cluster_revoke: Option<ClusterRevokeHook>) -> Self {
+        self.cluster_revoke = cluster_revoke.map(|hook| {
+            let adapted: ClusterRevocationHook = Arc::new(move |target| match target {
+                RevocationTarget::SliceAll(slice) => hook(slice, None),
+                RevocationTarget::SliceClient { slice, client_id } => hook(slice, Some(client_id)),
+                RevocationTarget::SliceSubject { slice, .. } => hook(slice, None),
+                RevocationTarget::Subject(_) | RevocationTarget::Client(_) => {
+                    Box::pin(std::future::ready(Ok(())))
+                }
+            });
+            adapted
+        });
+        self
+    }
+
+    pub fn with_cluster_revocation(
+        mut self,
+        cluster_revoke: Option<ClusterRevocationHook>,
+    ) -> Self {
         self.cluster_revoke = cluster_revoke;
         self
     }
@@ -248,9 +293,51 @@ async fn require_internal_secret(
 
 #[derive(Debug, Deserialize)]
 struct RevokeRequest {
-    slice: String,
+    #[serde(default)]
+    slice: Option<String>,
     #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+}
+
+impl RevokeRequest {
+    fn into_target(self) -> Result<RevocationTarget, &'static str> {
+        if self.slice.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("slice must be a non-empty string");
+        }
+        if self
+            .client_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err("client_id must be a non-empty string");
+        }
+        if self
+            .subject
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            return Err("subject must be a non-empty string");
+        }
+        match (self.slice, self.client_id, self.subject) {
+            (_, Some(_), Some(_)) => Err("client_id and subject cannot both be set"),
+            (None, None, None) => {
+                Err("at least one of slice, subject, or client_id is required")
+            }
+            (Some(slice), Some(client_id), None) => Ok(RevocationTarget::SliceClient {
+                slice: SliceId::new(slice),
+                client_id,
+            }),
+            (Some(slice), None, Some(subject)) => Ok(RevocationTarget::SliceSubject {
+                slice: SliceId::new(slice),
+                subject,
+            }),
+            (Some(slice), None, None) => Ok(RevocationTarget::SliceAll(SliceId::new(slice))),
+            (None, None, Some(subject)) => Ok(RevocationTarget::Subject(subject)),
+            (None, Some(client_id), None) => Ok(RevocationTarget::Client(client_id)),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -392,19 +479,76 @@ pub fn apply_local_revocation(
     slice: &SliceId,
     client_id: Option<&str>,
 ) {
-    if let Some(authorizer) = slice_authorizer {
-        authorizer.invalidate_slice(slice);
-    }
-    #[cfg(feature = "channels")]
-    if let Some(channels) = channels {
-        channels.revoke_slice(slice, client_id);
-    }
-    match client_id {
-        Some(cid) => {
-            hub.revoke_slice(cid, slice);
-        }
-        None => {
+    let target = match client_id {
+        Some(cid) => RevocationTarget::SliceClient {
+            slice: slice.clone(),
+            client_id: cid.to_string(),
+        },
+        None => RevocationTarget::SliceAll(slice.clone()),
+    };
+    apply_local_revocation_target(
+        hub,
+        slice_authorizer,
+        #[cfg(feature = "channels")]
+        channels,
+        &target,
+    );
+}
+
+/// Applies any [`RevocationTarget`] locally to the auth cache, optional channel hub, and sync hub.
+pub fn apply_local_revocation_target(
+    hub: &AsyncSyncHub,
+    slice_authorizer: Option<&Arc<dyn SliceAuthorizer>>,
+    #[cfg(feature = "channels")] channels: Option<&Arc<ChannelHub>>,
+    target: &RevocationTarget,
+) {
+    match target {
+        RevocationTarget::SliceAll(slice) => {
+            if let Some(authorizer) = slice_authorizer {
+                authorizer.invalidate_slice(slice);
+            }
+            #[cfg(feature = "channels")]
+            if let Some(channels) = channels {
+                channels.revoke_slice(slice, None);
+            }
             hub.revoke_slice_all(slice);
+        }
+        RevocationTarget::SliceClient { slice, client_id } => {
+            if let Some(authorizer) = slice_authorizer {
+                authorizer.invalidate_slice(slice);
+            }
+            #[cfg(feature = "channels")]
+            if let Some(channels) = channels {
+                channels.revoke_slice(slice, Some(client_id));
+            }
+            hub.revoke_slice(client_id, slice);
+        }
+        RevocationTarget::SliceSubject { slice, subject } => {
+            if let Some(authorizer) = slice_authorizer {
+                authorizer.invalidate_slice_for_subject(slice, subject);
+            }
+            #[cfg(feature = "channels")]
+            if let Some(channels) = channels {
+                channels.revoke_slice_for_subject(slice, subject);
+            }
+            hub.revoke_slice_for_subject(subject, slice);
+        }
+        RevocationTarget::Subject(subject) => {
+            if let Some(authorizer) = slice_authorizer {
+                authorizer.invalidate_subject(subject);
+            }
+            #[cfg(feature = "channels")]
+            if let Some(channels) = channels {
+                channels.revoke_subject(subject);
+            }
+            hub.revoke_subject(subject);
+        }
+        RevocationTarget::Client(client_id) => {
+            #[cfg(feature = "channels")]
+            if let Some(channels) = channels {
+                channels.revoke_client(client_id);
+            }
+            hub.revoke_client(client_id);
         }
     }
 }
@@ -420,17 +564,24 @@ async fn revoke_handler(
             Json(serde_json::to_value(ErrorResponse { error: "unauthorized" }).unwrap()),
         );
     }
-    let slice = SliceId::new(body.slice);
-    apply_local_revocation(
+    let target = match body.into_target() {
+        Ok(target) => target,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::to_value(ErrorResponse { error: msg }).unwrap()),
+            );
+        }
+    };
+    apply_local_revocation_target(
         &state.hub,
         state.slice_authorizer.as_ref(),
         #[cfg(feature = "channels")]
         state.channels.as_ref(),
-        &slice,
-        body.client_id.as_deref(),
+        &target,
     );
     if let Some(ref hook) = state.cluster_revoke {
-        if let Err(err) = hook(slice, body.client_id).await {
+        if let Err(err) = hook(target).await {
             tracing::error!(error = %err, "failed to persist cluster-wide revocation");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -648,8 +799,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     }
 
     // 2. Register client with hub (queues ServerFrame::Ready) and guard cleanup on exit/drop.
-    let conn = state.hub.connect_client_raw(
+    let conn = state.hub.connect_client_raw_with_subject(
         client_id.clone(),
+        claims.subject.clone(),
         claims.slices,
         claims.expires_at_ms,
         protocol_version,

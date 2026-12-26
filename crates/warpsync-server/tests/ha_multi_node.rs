@@ -658,3 +658,260 @@ async fn ha_follower_internal_wakeup_nudges_leader_when_notify_on_write_is_false
     task1.await.unwrap().unwrap();
     task2.await.unwrap().unwrap();
 }
+
+async fn expect_ws_closed(ws: &mut WsStream) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => return,
+                Some(Ok(WsMsg::Ping(_))) | Some(Ok(WsMsg::Pong(_))) => continue,
+                Some(Ok(other)) => panic!("expected WebSocket close, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for WebSocket close");
+}
+
+#[tokio::test]
+async fn ha_subject_slice_and_full_subject_revocation_propagate_across_nodes() {
+    let pg = TempPostgres::start().await;
+    let http = reqwest::Client::new();
+    let ws1 = SliceId::new("workspace:ws1");
+    let ws2 = SliceId::new("workspace:ws2");
+
+    // Pre-create a legacy `sync_revocations` table (slice NOT NULL, no subject column) to prove
+    // MIGRATION_SQL upgrades existing databases cleanly in place.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .batch_execute(
+                r#"
+                CREATE TABLE sync_revocations (
+                    seq BIGSERIAL PRIMARY KEY,
+                    slice TEXT NOT NULL,
+                    client_id TEXT,
+                    origin_node TEXT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                );
+                INSERT INTO workspace_members (user_id, workspace_id)
+                VALUES ('alice', 'ws1'), ('alice', 'ws2'), ('bob', 'ws1');
+                "#,
+            )
+            .await
+            .unwrap();
+    }
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base1 = format!("http://{}", l1.local_addr().unwrap());
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base2 = format!("http://{}", l2.local_addr().unwrap());
+
+    let (stop1_tx, stop1_rx) = watch::channel(false);
+    let (stop2_tx, stop2_rx) = watch::channel(false);
+
+    let cfg1 = build_ha_config(pg.database_url(), true, 0, true);
+    let cfg2 = build_ha_config(pg.database_url(), true, 0, false);
+
+    let task1 = tokio::spawn(run_server_on_listener(cfg1, l1, stop1_rx));
+    wait_ready(&http, &base1).await;
+    let task2 = tokio::spawn(run_server_on_listener(cfg2, l2, stop2_rx));
+    wait_ready(&http, &base2).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let signer = Hs256JwtAuth::new("ha-test-secret");
+    let alice_tok = signer
+        .sign_identity("alice", Duration::from_secs(300))
+        .unwrap();
+    let bob_tok = signer
+        .sign_identity("bob", Duration::from_secs(300))
+        .unwrap();
+
+    // Alice connects on BOTH Node 1 and Node 2; Bob connects on Node 2.
+    let (mut ws_alice_n1, _) =
+        connect_and_subscribe(&base1, &alice_tok, "alice-n1", &ws1, None).await;
+    let (mut ws_alice_n2, _) =
+        connect_and_subscribe(&base2, &alice_tok, "alice-n2", &ws1, None).await;
+    let (mut ws_bob_n2, _) =
+        connect_and_subscribe(&base2, &bob_tok, "bob-n2", &ws1, None).await;
+
+    // Also subscribe both Alice sessions to ws2 so we can verify full subject disconnect revokes it.
+    for ws in [&mut ws_alice_n1, &mut ws_alice_n2] {
+        send_client_frame(
+            ws,
+            &ClientFrame::Subscribe {
+                slices: vec![SliceSubscription::new(ws2.clone(), Some(0))],
+            },
+        )
+        .await;
+        assert!(matches!(recv_server_frame(ws).await, ServerFrame::Ready { .. }));
+        assert!(matches!(
+            recv_server_frame(ws).await,
+            ServerFrame::CaughtUp { .. }
+        ));
+    }
+
+    // 1. Per-subject slice revocation on Node 1 ONLY -> immediately revokes ws1 on BOTH Alice
+    //    sessions (Node 1 + Node 2) and busts Node 2's (ws1, alice) auth cache, while Bob on Node 2
+    //    stays connected and receives live updates on ws1.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM workspace_members WHERE user_id = 'alice' AND workspace_id = 'ws1'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    let rev_slice_sub = http
+        .post(format!("{base1}/internal/revoke"))
+        .bearer_auth("ha-internal-secret")
+        .json(&serde_json::json!({ "slice": "workspace:ws1", "subject": "alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_slice_sub.status(), reqwest::StatusCode::OK);
+
+    let (rev_a1, rev_a2) = tokio::join!(
+        recv_server_frame(&mut ws_alice_n1),
+        recv_server_frame(&mut ws_alice_n2)
+    );
+    assert_eq!(rev_a1, ServerFrame::SliceRevoked { slice: ws1.clone() });
+    assert_eq!(rev_a2, ServerFrame::SliceRevoked { slice: ws1.clone() });
+
+    // Commit to ws1 -> Bob on Node 2 receives it uninterrupted.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO tasks (id, workspace_id, title) VALUES ('t-bob-1', 'ws1', 'Bob keeps ws1')",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    match recv_server_frame(&mut ws_bob_n2).await {
+        ServerFrame::Tx(tx) => assert_eq!(tx.slice, ws1),
+        other => panic!("expected bob on Node 2 to receive ws1 Tx, got {other:?}"),
+    }
+
+    // Alice trying to re-subscribe to ws1 on Node 2 is immediately denied (auth cache busted!).
+    send_client_frame(
+        &mut ws_alice_n2,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(ws1.clone(), Some(1))],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_server_frame(&mut ws_alice_n2).await,
+        ServerFrame::SliceRevoked { slice: ws1.clone() }
+    );
+
+    // 2. Full subject revocation on Node 1 ONLY -> disconnects BOTH Alice sessions (Node 1 + Node 2)
+    //    with SliceRevoked(ws2) + session_revoked Error + close, invalidates Alice's auth cache on
+    //    Node 2, and leaves Bob on Node 2 live.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "DELETE FROM workspace_members WHERE user_id = 'alice' AND workspace_id = 'ws2'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    let rev_sub = http
+        .post(format!("{base1}/internal/revoke"))
+        .bearer_auth("ha-internal-secret")
+        .json(&serde_json::json!({ "subject": "alice" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_sub.status(), reqwest::StatusCode::OK);
+
+    for ws in [&mut ws_alice_n1, &mut ws_alice_n2] {
+        assert_eq!(
+            recv_server_frame(ws).await,
+            ServerFrame::SliceRevoked { slice: ws2.clone() }
+        );
+        match recv_server_frame(ws).await {
+            ServerFrame::Error { code, .. } => assert_eq!(code, "session_revoked"),
+            other => panic!("expected session_revoked on HA subject revoke, got {other:?}"),
+        }
+        expect_ws_closed(ws).await;
+    }
+
+    // Reconnecting as Alice on Node 2 cannot subscribe to ws2 (subject cache cleared on Node 2!).
+    let ws_url2 = format!("{}/sync/ws", base2.replace("http://", "ws://"));
+    let (mut ws_alice_retry, _) = tokio_tungstenite::connect_async(&ws_url2).await.unwrap();
+    send_client_frame(
+        &mut ws_alice_retry,
+        &ClientFrame::Hello {
+            token: alice_tok.clone(),
+            client_id: "alice-retry".into(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_server_frame(&mut ws_alice_retry).await,
+        ServerFrame::Ready { .. }
+    ));
+    send_client_frame(
+        &mut ws_alice_retry,
+        &ClientFrame::Subscribe {
+            slices: vec![SliceSubscription::new(ws2.clone(), Some(0))],
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_server_frame(&mut ws_alice_retry).await,
+        ServerFrame::SliceRevoked { slice: ws2.clone() }
+    );
+    let _ = ws_alice_retry.close(None).await;
+
+    // Bob on Node 2 is still live and receives another commit on ws1.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO tasks (id, workspace_id, title) VALUES ('t-bob-2', 'ws1', 'Bob still live')",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    match recv_server_frame(&mut ws_bob_n2).await {
+        ServerFrame::Tx(tx) => assert_eq!(tx.slice, ws1),
+        other => panic!("expected bob on Node 2 to stay live, got {other:?}"),
+    }
+
+    // 3. Single-client disconnect `{ "client_id": "bob-n2" }` on Node 1 ONLY -> disconnects Bob on Node 2.
+    let rev_cid = http
+        .post(format!("{base1}/internal/revoke"))
+        .bearer_auth("ha-internal-secret")
+        .json(&serde_json::json!({ "client_id": "bob-n2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_cid.status(), reqwest::StatusCode::OK);
+
+    assert_eq!(
+        recv_server_frame(&mut ws_bob_n2).await,
+        ServerFrame::SliceRevoked { slice: ws1.clone() }
+    );
+    match recv_server_frame(&mut ws_bob_n2).await {
+        ServerFrame::Error { code, .. } => assert_eq!(code, "session_revoked"),
+        other => panic!("expected session_revoked for bob-n2, got {other:?}"),
+    }
+    expect_ws_closed(&mut ws_bob_n2).await;
+
+    let _ = stop1_tx.send(true);
+    let _ = stop2_tx.send(true);
+    task1.await.unwrap().unwrap();
+    task2.await.unwrap().unwrap();
+}

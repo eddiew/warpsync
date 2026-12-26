@@ -259,6 +259,7 @@ fn encode_frame(frame: &BorrowedServerFrame<'_>) -> Utf8Bytes {
 struct ClientHandle {
     id: Arc<str>,
     connection_id: u64,
+    subject: Option<Arc<str>>,
     granted: HashSet<SliceId>,
     subscribed: HashSet<SliceId>,
     tx: ClientSender,
@@ -271,6 +272,7 @@ struct HubState {
     history: TxHistory,
     clients: HashMap<Arc<str>, ClientHandle>,
     slice_subscribers: HashMap<SliceId, HashSet<Arc<str>>>,
+    subject_clients: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
 impl HubState {
@@ -281,6 +283,7 @@ impl HubState {
             history,
             clients: HashMap::new(),
             slice_subscribers: HashMap::new(),
+            subject_clients: HashMap::new(),
         }
     }
 
@@ -294,7 +297,55 @@ impl HubState {
                 }
             }
         }
+        if let Some(ref subject) = removed.subject {
+            if let Some(cids) = self.subject_clients.get_mut(subject) {
+                cids.remove(client_id);
+                if cids.is_empty() {
+                    self.subject_clients.remove(subject);
+                }
+            }
+        }
         Some(removed)
+    }
+
+    /// Removes `client_id`, sends `SliceRevoked` for each subscribed slice that fits alongside a
+    /// terminal `ServerFrame::Error`, and drops the outbound sender so the WebSocket closes.
+    fn revoke_session(
+        &mut self,
+        counters: &HubCounters,
+        client_id: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> bool {
+        let Some(handle) = self.remove_client(client_id) else {
+            return false;
+        };
+        let mut subscribed: Vec<SliceId> = handle.subscribed.into_iter().collect();
+        subscribed.sort();
+        for slice in subscribed {
+            if handle.tx.free_slots() <= 1 {
+                break;
+            }
+            if handle
+                .tx
+                .try_send_frame(ServerFrame::SliceRevoked { slice })
+                .is_ok()
+            {
+                counters.frames_sent_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if handle
+            .tx
+            .try_send_frame(ServerFrame::Error {
+                code: error_code.to_string(),
+                message: error_message.to_string(),
+            })
+            .is_ok()
+        {
+            counters.frames_sent_total.fetch_add(1, Ordering::Relaxed);
+        }
+        counters.revocations_total.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     fn add_subscription(&mut self, client_id: &str, slice: &SliceId) {
@@ -677,6 +728,7 @@ impl AsyncSyncHub {
     fn connect_client_inner(
         &self,
         client_id: &str,
+        subject: Option<Arc<str>>,
         granted: Vec<SliceId>,
         expires_at_ms: u64,
         sender: ClientSender,
@@ -687,15 +739,23 @@ impl AsyncSyncHub {
         let conn_id = state.next_connection_id;
         state.next_connection_id = state.next_connection_id.wrapping_add(1).max(1);
 
-        // Clean up any previous session's slice subscriptions before replacing `client_id`.
+        // Clean up any previous session's slice subscriptions and subject index before replacing.
         state.remove_client(client_id);
 
         let client_key: Arc<str> = Arc::from(client_id);
+        if let Some(ref sub) = subject {
+            state
+                .subject_clients
+                .entry(Arc::clone(sub))
+                .or_default()
+                .insert(Arc::clone(&client_key));
+        }
         state.clients.insert(
             Arc::clone(&client_key),
             ClientHandle {
                 id: client_key,
                 connection_id: conn_id,
+                subject,
                 granted: granted_set,
                 subscribed: HashSet::new(),
                 tx: sender,
@@ -724,6 +784,35 @@ impl AsyncSyncHub {
         let (tx, rx) = mpsc::channel(self.config.client_queue_capacity);
         let connection_id = self.connect_client_inner(
             &client_id,
+            None,
+            granted,
+            expires_at_ms,
+            ClientSender::Typed(tx),
+            PROTOCOL_VERSION,
+        );
+
+        ClientConnection {
+            client_id,
+            connection_id,
+            rx,
+        }
+    }
+
+    /// Registers (or replaces) a client session associated with an authenticated `subject` and
+    /// immediately enqueues `ServerFrame::Ready`.
+    pub fn connect_client_with_subject(
+        &self,
+        client_id: impl Into<String>,
+        subject: impl Into<String>,
+        granted: Vec<SliceId>,
+        expires_at_ms: u64,
+    ) -> ClientConnection {
+        let client_id = client_id.into();
+        let subject: Arc<str> = Arc::from(subject.into());
+        let (tx, rx) = mpsc::channel(self.config.client_queue_capacity);
+        let connection_id = self.connect_client_inner(
+            &client_id,
+            Some(subject),
             granted,
             expires_at_ms,
             ClientSender::Typed(tx),
@@ -751,6 +840,38 @@ impl AsyncSyncHub {
         let weak_tx = tx.downgrade();
         let connection_id = self.connect_client_inner(
             &client_id,
+            None,
+            granted,
+            expires_at_ms,
+            ClientSender::Raw(tx),
+            protocol_version,
+        );
+
+        RawClientConnection {
+            client_id,
+            connection_id,
+            tx: weak_tx,
+            rx,
+        }
+    }
+
+    /// Registers (or replaces) a raw WebSocket client session associated with an authenticated
+    /// `subject`, receiving zero-copy [`OutboundFrame`]s.
+    pub fn connect_client_raw_with_subject(
+        &self,
+        client_id: impl Into<String>,
+        subject: impl Into<String>,
+        granted: Vec<SliceId>,
+        expires_at_ms: u64,
+        protocol_version: u32,
+    ) -> RawClientConnection {
+        let client_id = client_id.into();
+        let subject: Arc<str> = Arc::from(subject.into());
+        let (tx, rx) = mpsc::channel(self.config.client_queue_capacity);
+        let weak_tx = tx.downgrade();
+        let connection_id = self.connect_client_inner(
+            &client_id,
+            Some(subject),
             granted,
             expires_at_ms,
             ClientSender::Raw(tx),
@@ -776,6 +897,7 @@ impl AsyncSyncHub {
         let mut state = self.state.write().expect("hub state lock poisoned");
         state.clients.clear();
         state.slice_subscribers.clear();
+        state.subject_clients.clear();
     }
 
     /// Gracefully drains connected clients over `duration` in staggered waves so rolling deploys
@@ -1066,6 +1188,92 @@ impl AsyncSyncHub {
             .revocations_total
             .fetch_add(targets.len() as u64, Ordering::Relaxed);
         targets.len()
+    }
+
+    /// Immediately revokes `slice` across every live connection authenticated as `subject` that
+    /// currently has `slice` granted or subscribed, leaving all other subjects untouched.
+    /// Returns the number of connections notified.
+    pub fn revoke_slice_for_subject(&self, subject: &str, slice: &SliceId) -> usize {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        self.counters
+            .revocation_epoch
+            .fetch_add(1, Ordering::Release);
+        let targets: Vec<Arc<str>> = state
+            .subject_clients
+            .get(subject)
+            .into_iter()
+            .flatten()
+            .filter(|cid| {
+                state
+                    .clients
+                    .get(*cid)
+                    .is_some_and(|h| h.granted.contains(slice) || h.subscribed.contains(slice))
+            })
+            .cloned()
+            .collect();
+
+        if targets.is_empty() {
+            return 0;
+        }
+
+        let json = encode_frame(&BorrowedServerFrame::SliceRevoked { slice });
+        for cid in &targets {
+            if let Some(handle) = state.clients.get_mut(cid) {
+                handle.granted.remove(slice);
+            }
+            state.remove_subscription(cid, slice);
+            state.try_send_json(&self.counters, cid, &json);
+        }
+
+        self.counters
+            .revocations_total
+            .fetch_add(targets.len() as u64, Ordering::Relaxed);
+        targets.len()
+    }
+
+    /// Revokes all subscribed slices on every live connection for `subject`, sends a terminal
+    /// `ServerFrame::Error { code: "session_revoked", .. }`, and immediately closes each
+    /// connection, leaving all other subjects untouched. Returns the number of connections closed.
+    pub fn revoke_subject(&self, subject: &str) -> usize {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        self.counters
+            .revocation_epoch
+            .fetch_add(1, Ordering::Release);
+        let targets: Vec<Arc<str>> = state
+            .subject_clients
+            .get(subject)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut revoked = 0usize;
+        for cid in targets {
+            if state.revoke_session(
+                &self.counters,
+                &cid,
+                "session_revoked",
+                "session revoked",
+            ) {
+                revoked += 1;
+            }
+        }
+        revoked
+    }
+
+    /// Revokes all subscribed slices on `client_id`, sends a terminal
+    /// `ServerFrame::Error { code: "session_revoked", .. }`, and immediately closes that
+    /// connection. Returns `true` if `client_id` was connected.
+    pub fn revoke_client(&self, client_id: &str) -> bool {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        self.counters
+            .revocation_epoch
+            .fetch_add(1, Ordering::Release);
+        state.revoke_session(
+            &self.counters,
+            client_id,
+            "session_revoked",
+            "session revoked",
+        )
     }
 
     /// Subscribes `client_id` to one or more slices, serving catch-up via ring buffer,
@@ -3170,5 +3378,162 @@ mod tests {
         assert_eq!(split(&[]), Vec::<usize>::new());
         assert_eq!(split(&[1, 1, 1, 1]), [3, 1]);
         assert_eq!(split(&[60, 60, 1, 500, 1]), [2, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn subject_clients_index_stays_clean_across_lifecycle_and_revocations() {
+        let adapter = SyncSourceAdapter::in_memory();
+        let hub = Arc::new(AsyncSyncHub::new(
+            Arc::new(adapter.clone()),
+            HubConfig::default(),
+        ));
+        let s1 = SliceId::new("workspace:s1");
+        let s2 = SliceId::new("workspace:s2");
+
+        let assert_subject_index_consistent = |hub: &AsyncSyncHub| {
+            let state = hub.state.read().unwrap();
+            let mut expected: HashMap<Arc<str>, HashSet<Arc<str>>> = HashMap::new();
+            for (cid, handle) in &state.clients {
+                if let Some(ref subject) = handle.subject {
+                    expected
+                        .entry(Arc::clone(subject))
+                        .or_default()
+                        .insert(Arc::clone(cid));
+                }
+            }
+            for cids in state.subject_clients.values() {
+                assert!(!cids.is_empty(), "empty client set leaked in subject_clients");
+            }
+            assert_eq!(state.subject_clients, expected);
+        };
+
+        // Two concurrent connections for alice, one for bob.
+        let mut a1 = hub.connect_client_with_subject(
+            "a1",
+            "alice",
+            vec![s1.clone(), s2.clone()],
+            u64::MAX,
+        );
+        let mut a2 = hub.connect_client_with_subject(
+            "a2",
+            "alice",
+            vec![s1.clone(), s2.clone()],
+            u64::MAX,
+        );
+        let mut b1 = hub.connect_client_with_subject(
+            "b1",
+            "bob",
+            vec![s1.clone(), s2.clone()],
+            u64::MAX,
+        );
+        for conn in [&mut a1, &mut a2, &mut b1] {
+            assert!(matches!(conn.rx.recv().await, Some(ServerFrame::Ready { .. })));
+        }
+        assert_subject_index_consistent(&hub);
+
+        // Reconnect `a2` under a different subject (`charlie`), then back to `alice`.
+        let old_a2_conn_id = a2.connection_id;
+        let mut a2_charlie = hub.connect_client_with_subject(
+            "a2",
+            "charlie",
+            vec![s1.clone()],
+            u64::MAX,
+        );
+        assert!(matches!(
+            a2_charlie.rx.recv().await,
+            Some(ServerFrame::Ready { .. })
+        ));
+        assert_subject_index_consistent(&hub);
+        // Old connection teardown must not disturb the replacement session.
+        hub.disconnect_client_connection("a2", old_a2_conn_id);
+        assert_eq!(hub.connected_client_count(), 3);
+        assert_subject_index_consistent(&hub);
+
+        let mut a2 = hub.connect_client_with_subject(
+            "a2",
+            "alice",
+            vec![s1.clone(), s2.clone()],
+            u64::MAX,
+        );
+        assert!(matches!(a2.rx.recv().await, Some(ServerFrame::Ready { .. })));
+        assert_subject_index_consistent(&hub);
+        assert!(!hub.state.read().unwrap().subject_clients.contains_key("charlie"));
+
+        // Subscribe all three to s1 and s2.
+        for cid in ["a1", "a2", "b1"] {
+            hub.subscribe(
+                cid,
+                vec![
+                    SliceSubscription::new(s1.clone(), Some(0)),
+                    SliceSubscription::new(s2.clone(), Some(0)),
+                ],
+            )
+            .await;
+        }
+        for conn in [&mut a1, &mut a2, &mut b1] {
+            for _ in 0..2 {
+                assert!(matches!(
+                    conn.rx.recv().await,
+                    Some(ServerFrame::CaughtUp { .. })
+                ));
+            }
+        }
+
+        // 1. revoke_slice_for_subject("alice", &s1) revokes ONLY a1 and a2 on s1, leaving b1 untouched.
+        assert_eq!(hub.revoke_slice_for_subject("alice", &s1), 2);
+        assert_eq!(a1.rx.recv().await, Some(ServerFrame::SliceRevoked { slice: s1.clone() }));
+        assert_eq!(a2.rx.recv().await, Some(ServerFrame::SliceRevoked { slice: s1.clone() }));
+        assert!(!hub.is_slice_granted("a1", &s1));
+        assert!(!hub.is_slice_granted("a2", &s1));
+        assert!(hub.is_slice_granted("b1", &s1));
+        assert_subject_index_consistent(&hub);
+
+        // Live Tx on s1 goes only to bob.
+        commit_row(&adapter, &s1, "t1");
+        hub.pump_once().await.unwrap();
+        assert!(matches!(b1.rx.recv().await, Some(ServerFrame::Tx(_))));
+        assert!(a1.rx.try_recv().is_err());
+        assert!(a2.rx.try_recv().is_err());
+
+        // 2. revoke_subject("alice") revokes remaining subscribed slice (s2), sends terminal
+        //    session_revoked Error, and closes both alice connections while leaving bob intact.
+        assert_eq!(hub.revoke_subject("alice"), 2);
+        for conn in [&mut a1, &mut a2] {
+            assert_eq!(
+                conn.rx.recv().await,
+                Some(ServerFrame::SliceRevoked { slice: s2.clone() })
+            );
+            assert!(matches!(
+                conn.rx.recv().await,
+                Some(ServerFrame::Error { ref code, .. }) if code == "session_revoked"
+            ));
+            assert!(conn.rx.recv().await.is_none(), "alice channel must close");
+        }
+        assert_eq!(hub.connected_client_count(), 1);
+        assert_subject_index_consistent(&hub);
+
+        // Bob stays connected and still receives live updates on s1.
+        commit_row(&adapter, &s1, "t2");
+        hub.pump_once().await.unwrap();
+        assert!(matches!(b1.rx.recv().await, Some(ServerFrame::Tx(_))));
+
+        // 3. revoke_client("b1") closes bob cleanly with session_revoked.
+        assert!(hub.revoke_client("b1"));
+        assert!(!hub.revoke_client("b1"));
+        assert_eq!(b1.rx.recv().await, Some(ServerFrame::SliceRevoked { slice: s1.clone() }));
+        assert_eq!(b1.rx.recv().await, Some(ServerFrame::SliceRevoked { slice: s2.clone() }));
+        assert!(matches!(
+            b1.rx.recv().await,
+            Some(ServerFrame::Error { ref code, .. }) if code == "session_revoked"
+        ));
+        assert!(b1.rx.recv().await.is_none());
+        assert_eq!(hub.connected_client_count(), 0);
+        assert_subject_index_consistent(&hub);
+
+        // 4. disconnect_all clears subject_clients too.
+        let _c = hub.connect_client_with_subject("c1", "dave", vec![s1], u64::MAX);
+        assert_subject_index_consistent(&hub);
+        hub.disconnect_all();
+        assert_subject_index_consistent(&hub);
     }
 }
