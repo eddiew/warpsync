@@ -50,6 +50,7 @@ struct RoomPeer {
     /// The same for every peer of a room.
     channel_id: ChannelId,
     connection_id: u64,
+    subject: String,
     sink: Arc<dyn PeerSink>,
     active: Arc<AtomicBool>,
 }
@@ -589,6 +590,70 @@ impl YjsModule {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(doc_name)
             .cloned()
+    }
+
+    fn revoke_peers_matching(&self, channel: &str, mut predicate: impl FnMut(&RoomPeer) -> bool) {
+        let Some(room) = self.get_loaded_room(channel) else {
+            return;
+        };
+        let became_idle = {
+            let mut guard = room.write();
+            let mut remaining = Vec::with_capacity(guard.peers.len());
+            for peer in guard.peers.drain(..) {
+                if predicate(&peer) {
+                    peer.active.store(false, Ordering::Release);
+                    peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
+                        channel: channel.to_string(),
+                        channel_id: peer.channel_id,
+                        reason: Some("revoked".into()),
+                    });
+                } else {
+                    remaining.push(peer);
+                }
+            }
+            guard.peers = remaining;
+            guard.transition_idle_if_empty()
+        };
+        if became_idle {
+            room.flush_notify.notify_one();
+        }
+    }
+
+    fn revoke_all_rooms_matching(&self, mut predicate: impl FnMut(&RoomPeer) -> bool) {
+        let rooms: Vec<(String, Arc<YjsRoom>)> = {
+            let guard = self
+                .inner
+                .rooms
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .iter()
+                .map(|(name, room)| (name.clone(), Arc::clone(room)))
+                .collect()
+        };
+        for (channel, room) in rooms {
+            let became_idle = {
+                let mut guard = room.write();
+                let mut remaining = Vec::with_capacity(guard.peers.len());
+                for peer in guard.peers.drain(..) {
+                    if predicate(&peer) {
+                        peer.active.store(false, Ordering::Release);
+                        peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
+                            channel: channel.clone(),
+                            channel_id: peer.channel_id,
+                            reason: Some("revoked".into()),
+                        });
+                    } else {
+                        remaining.push(peer);
+                    }
+                }
+                guard.peers = remaining;
+                guard.transition_idle_if_empty()
+            };
+            if became_idle {
+                room.flush_notify.notify_one();
+            }
+        }
     }
 
     /// Single-flight cold loader: concurrent joins for the same `doc_name` share one Postgres
@@ -1323,6 +1388,7 @@ impl ChannelModule for YjsModule {
                     client_id: ctx.client_id.clone(),
                     channel_id: ctx.channel_id,
                     connection_id: ctx.connection_id,
+                    subject: ctx.subject.clone(),
                     sink: Arc::clone(&ctx.peer),
                     active: Arc::clone(&active),
                 });
@@ -1356,31 +1422,21 @@ impl ChannelModule for YjsModule {
     }
 
     fn revoke(&self, channel: &str, client_id: Option<&str>) {
-        let Some(room) = self.get_loaded_room(channel) else {
-            return;
-        };
-        let became_idle = {
-            let mut guard = room.write();
-            let mut remaining = Vec::with_capacity(guard.peers.len());
-            for peer in guard.peers.drain(..) {
-                let matches = client_id.map(|cid| peer.client_id == cid).unwrap_or(true);
-                if matches {
-                    peer.active.store(false, Ordering::Release);
-                    peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
-                        channel: channel.to_string(),
-                        channel_id: peer.channel_id,
-                        reason: Some("revoked".into()),
-                    });
-                } else {
-                    remaining.push(peer);
-                }
-            }
-            guard.peers = remaining;
-            guard.transition_idle_if_empty()
-        };
-        if became_idle {
-            room.flush_notify.notify_one();
-        }
+        self.revoke_peers_matching(channel, |peer| {
+            client_id.is_none_or(|cid| peer.client_id == cid)
+        });
+    }
+
+    fn revoke_for_subject(&self, channel: &str, subject: &str) {
+        self.revoke_peers_matching(channel, |peer| peer.subject == subject);
+    }
+
+    fn revoke_subject(&self, subject: &str) {
+        self.revoke_all_rooms_matching(|peer| peer.subject == subject);
+    }
+
+    fn revoke_client(&self, client_id: &str) {
+        self.revoke_all_rooms_matching(|peer| peer.client_id == client_id);
     }
 
     fn internal_routes(&self) -> Option<Router> {

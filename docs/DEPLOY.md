@@ -141,7 +141,7 @@ Always set `WARPSYNC_INTERNAL_SECRET` in production and keep `/internal/*` off t
 | `/readyz` | `GET` | None | Readiness probe; pings Postgres (`200 {"status":"ready"}` or `503 {"status":"not_ready","error":"..."}`) |
 | `/metrics` | `GET` | None | Numeric hub gauges and counters (contains no user data) |
 | `/internal/wakeup` | `POST` | `Authorization: Bearer <WARPSYNC_INTERNAL_SECRET>` | Nudges the outbox tailer immediately after a Postgres commit |
-| `/internal/revoke` | `POST` | `Authorization: Bearer <WARPSYNC_INTERNAL_SECRET>` | Revokes a slice and invalidates its auth cache (`{"slice":"workspace:ws1"}` or `{"slice":"workspace:ws1","client_id":"c1"}`) |
+| `/internal/revoke` | `POST` | `Authorization: Bearer <WARPSYNC_INTERNAL_SECRET>` | Revokes slices or sessions and invalidates auth cache (`{"slice":"workspace:ws1"}`, `{"slice":"workspace:ws1","subject":"u1"}`, `{"slice":"workspace:ws1","client_id":"c1"}`, `{"subject":"u1"}`, or `{"client_id":"c1"}`) |
 
 `/metrics` returns a JSON snapshot:
 

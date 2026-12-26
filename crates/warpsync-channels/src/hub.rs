@@ -272,6 +272,52 @@ impl ChannelHub {
         }
     }
 
+    /// Revokes active channels matching `slice` (directly or via `auth_aliases`) only for
+    /// connections authenticated as `subject`, leaving other subjects uninterrupted.
+    pub fn revoke_slice_for_subject(&self, slice: &SliceId, subject: &str) {
+        let targets = self.active_channels_for_slice(slice);
+        if targets.is_empty() {
+            if let Some(module) = self.resolve_module(&slice.0) {
+                module.revoke_for_subject(&slice.0, subject);
+            }
+            return;
+        }
+        self.counters
+            .revocations_total
+            .fetch_add(targets.len() as u64, Ordering::Relaxed);
+        for channel in targets {
+            if let Some(module) = self.resolve_module(&channel) {
+                module.revoke_for_subject(&channel, subject);
+            }
+        }
+    }
+
+    /// Detaches and revokes every active channel session across all registered modules for
+    /// `subject`, leaving other subjects uninterrupted.
+    pub fn revoke_subject(&self, subject: &str) {
+        if !self.modules.is_empty() {
+            self.counters
+                .revocations_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        for module in &self.modules {
+            module.revoke_subject(subject);
+        }
+    }
+
+    /// Detaches and revokes every active channel session across all registered modules for
+    /// `client_id`, leaving other clients uninterrupted.
+    pub fn revoke_client(&self, client_id: &str) {
+        if !self.modules.is_empty() {
+            self.counters
+                .revocations_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        for module in &self.modules {
+            module.revoke_client(client_id);
+        }
+    }
+
     /// Calls `shutdown()` on every registered module.
     pub async fn shutdown(&self) {
         for module in &self.modules {

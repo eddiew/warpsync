@@ -16,6 +16,8 @@ export const {
   suppressOutbox,
   notifyWakeup,
   revokeSlice,
+  revokeSubject,
+  disconnectClient,
   signSliceJwt,
   signIdentityJwt,
 } = cjs;

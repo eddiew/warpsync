@@ -118,7 +118,7 @@ client.onSend(async ({ request_id, payload }) => {
 ```
 
 - **Schema & slices:** [`@warpsync/schema`](packages/warpsync-schema) — `defineTable`, `fromDrizzleTable`, `defineWarpSync`, `toServerConfig`, and typed `InferRow` / `upsert` / `patch`.
-- **API server:** [`@warpsync/server-sdk`](packages/warpsync-server-sdk) — `signIdentityJwt`, `withRequestId`, `revokeSlice`.
+- **API server:** [`@warpsync/server-sdk`](packages/warpsync-server-sdk) — `signIdentityJwt`, `withRequestId`, `revokeSlice`, `revokeSubject`.
 - **Rust:** [`warpsync-client`](https://crates.io/crates/warpsync-client) — the same engine as a crate.
 - **iOS & Android:** [`WarpSyncFFI.xcframework` & Android JNI](docs/MOBILE.md).
 

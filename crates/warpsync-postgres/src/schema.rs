@@ -114,14 +114,21 @@ CREATE TABLE IF NOT EXISTS sync_trigger_meta (
 
 CREATE TABLE IF NOT EXISTS sync_revocations (
     seq BIGSERIAL PRIMARY KEY,
-    slice TEXT NOT NULL,
+    slice TEXT,
     client_id TEXT,
+    subject TEXT,
     origin_node TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 ALTER TABLE sync_revocations
     ADD COLUMN IF NOT EXISTS origin_node TEXT;
+
+ALTER TABLE sync_revocations
+    ADD COLUMN IF NOT EXISTS subject TEXT;
+
+ALTER TABLE sync_revocations
+    ALTER COLUMN slice DROP NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_sync_revocations_created_at
     ON sync_revocations (created_at);
