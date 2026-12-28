@@ -19,6 +19,7 @@ pub use schema::{
 };
 pub use store::{
     open_readonly_connection, query_raw_on_conn, query_rows_on_conn, query_rows_sql_on_conn,
-    ApplyOutcome, LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult,
-    SqliteClientStore,
+    read_channel_cache_on_conn, ApplyOutcome, ChannelCacheEntry, LocalWriteResult,
+    OutgoingMutation, PendingMutation, RawQueryResult, SqliteClientStore,
+    DEFAULT_CHANNEL_CACHE_MAX_BYTES,
 };

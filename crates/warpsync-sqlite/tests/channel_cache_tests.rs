@@ -1,0 +1,235 @@
+use tempfile::TempDir;
+use warpsync_sqlite::{
+    validate_schema, ChannelCacheEntry, ColumnDef, ColumnType, SchemaDef, SqliteClientStore,
+    TableDef, DEFAULT_CHANNEL_CACHE_MAX_BYTES,
+};
+
+fn simple_schema() -> SchemaDef {
+    SchemaDef::new(vec![TableDef::new(
+        "items",
+        vec![ColumnDef::new("name", ColumnType::Text, false)],
+        vec![],
+    )])
+}
+
+#[test]
+fn round_trip_and_persistence_across_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("channel_cache.sqlite");
+
+    let binary_payload: Vec<u8> = vec![0x00, 0x01, 0xff, 0xfe, 0x42, 0x00, 0xab, 0xcd];
+    {
+        let store = SqliteClientStore::open(&db_path, simple_schema()).unwrap();
+        assert_eq!(
+            store.channel_cache_max_bytes(),
+            DEFAULT_CHANNEL_CACHE_MAX_BYTES
+        );
+        assert_eq!(store.read_channel_cache("doc:1").unwrap(), None);
+
+        store
+            .write_channel_cache("doc:1", "gen-1", &binary_payload)
+            .unwrap();
+        store.write_channel_cache("doc:empty", "gen-0", &[]).unwrap();
+
+        assert_eq!(
+            store.read_channel_cache("doc:1").unwrap(),
+            Some(ChannelCacheEntry {
+                generation: "gen-1".to_string(),
+                state: binary_payload.clone(),
+            })
+        );
+        assert_eq!(
+            store.read_channel_cache("doc:empty").unwrap(),
+            Some(ChannelCacheEntry {
+                generation: "gen-0".to_string(),
+                state: Vec::new(),
+            })
+        );
+    }
+
+    // Reopen from disk and verify entries survived intact.
+    let reopened = SqliteClientStore::open(&db_path, simple_schema()).unwrap();
+    assert_eq!(
+        reopened.read_channel_cache("doc:1").unwrap(),
+        Some(ChannelCacheEntry {
+            generation: "gen-1".to_string(),
+            state: binary_payload,
+        })
+    );
+    assert_eq!(
+        reopened.read_channel_cache("doc:empty").unwrap(),
+        Some(ChannelCacheEntry {
+            generation: "gen-0".to_string(),
+            state: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn generation_overwrite_replaces_state_and_generation() {
+    let store = SqliteClientStore::open_in_memory(simple_schema()).unwrap();
+    store
+        .write_channel_cache("doc:1", "gen-1", b"old-payload")
+        .unwrap();
+    store
+        .write_channel_cache("doc:1", "gen-2", b"new-longer-payload")
+        .unwrap();
+
+    assert_eq!(
+        store.read_channel_cache("doc:1").unwrap(),
+        Some(ChannelCacheEntry {
+            generation: "gen-2".to_string(),
+            state: b"new-longer-payload".to_vec(),
+        })
+    );
+
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM __warpsync_channel_cache", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn lru_eviction_order_respects_read_touch() {
+    let mut store = SqliteClientStore::open_in_memory(simple_schema()).unwrap();
+    store.set_channel_cache_max_bytes(200);
+
+    let payload_a = vec![b'a'; 80];
+    let payload_b = vec![b'b'; 80];
+    let payload_c = vec![b'c'; 80];
+    let payload_d = vec![b'd'; 130];
+
+    store.write_channel_cache("ch:a", "g1", &payload_a).unwrap();
+    store.write_channel_cache("ch:b", "g1", &payload_b).unwrap();
+
+    // Touch ch:a via read so ch:b becomes the least-recently-used entry.
+    let read_a = store.read_channel_cache("ch:a").unwrap().unwrap();
+    assert_eq!(read_a.state, payload_a);
+
+    // Writing ch:c (80 bytes) pushes total to 240 > 200 -> must evict ch:b, keeping ch:a & ch:c.
+    store.write_channel_cache("ch:c", "g1", &payload_c).unwrap();
+    assert!(store.read_channel_cache("ch:b").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:a").unwrap().is_some());
+    assert!(store.read_channel_cache("ch:c").unwrap().is_some());
+
+    // Now ch:a was read before ch:c, so ch:a is older than ch:c.
+    // Writing ch:d (130 bytes) requires evicting BOTH ch:a (80) and ch:c (80) since 80+130=210 > 200.
+    store.write_channel_cache("ch:d", "g2", &payload_d).unwrap();
+    assert!(store.read_channel_cache("ch:a").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:c").unwrap().is_none());
+    assert_eq!(
+        store.read_channel_cache("ch:d").unwrap(),
+        Some(ChannelCacheEntry {
+            generation: "g2".to_string(),
+            state: payload_d,
+        })
+    );
+}
+
+#[test]
+fn oversized_entry_rejected_and_cleans_self_without_wiping_cache() {
+    let mut store = SqliteClientStore::open_in_memory(simple_schema()).unwrap();
+    store.set_channel_cache_max_bytes(100);
+
+    store
+        .write_channel_cache("ch:keep", "g1", &[1u8; 40])
+        .unwrap();
+    store
+        .write_channel_cache("ch:big", "g1", &[2u8; 40])
+        .unwrap();
+
+    // Writing an oversized payload for ch:big (> 100 bytes) deletes its stale entry
+    // without disturbing ch:keep.
+    store
+        .write_channel_cache("ch:big", "g2", &[3u8; 101])
+        .unwrap();
+
+    assert!(store.read_channel_cache("ch:big").unwrap().is_none());
+    assert_eq!(
+        store.read_channel_cache("ch:keep").unwrap(),
+        Some(ChannelCacheEntry {
+            generation: "g1".to_string(),
+            state: vec![1u8; 40],
+        })
+    );
+
+    // Writing a brand-new oversized channel also leaves ch:keep intact.
+    store
+        .write_channel_cache("ch:too-large", "g1", &[4u8; 200])
+        .unwrap();
+    assert!(store.read_channel_cache("ch:too-large").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:keep").unwrap().is_some());
+}
+
+#[test]
+fn zero_budget_disables_writes_and_evicts_all() {
+    let mut store = SqliteClientStore::open_in_memory(simple_schema()).unwrap();
+    store
+        .write_channel_cache("ch:1", "g1", b"alpha")
+        .unwrap();
+    store.write_channel_cache("ch:2", "g1", b"beta").unwrap();
+
+    store.set_channel_cache_max_bytes(0);
+    assert!(store.read_channel_cache("ch:1").unwrap().is_none());
+
+    // Any write under max_bytes == 0 evicts all existing rows and stores nothing.
+    store
+        .write_channel_cache("ch:3", "g1", b"gamma")
+        .unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM __warpsync_channel_cache", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Re-enabling budget shows nothing was left behind.
+    store.set_channel_cache_max_bytes(1024);
+    assert!(store.read_channel_cache("ch:1").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:2").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:3").unwrap().is_none());
+}
+
+#[test]
+fn remove_and_clear_channel_cache() {
+    let store = SqliteClientStore::open_in_memory(simple_schema()).unwrap();
+    store.write_channel_cache("ch:1", "g1", b"one").unwrap();
+    store.write_channel_cache("ch:2", "g1", b"two").unwrap();
+    store.write_channel_cache("ch:3", "g1", b"three").unwrap();
+
+    store.remove_channel_cache("ch:2").unwrap();
+    store.remove_channel_cache("ch:nonexistent").unwrap();
+    assert!(store.read_channel_cache("ch:2").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:1").unwrap().is_some());
+    assert!(store.read_channel_cache("ch:3").unwrap().is_some());
+
+    store.clear_channel_cache().unwrap();
+    assert!(store.read_channel_cache("ch:1").unwrap().is_none());
+    assert!(store.read_channel_cache("ch:3").unwrap().is_none());
+}
+
+#[test]
+fn internal_channel_cache_table_is_protected_from_local_sql_and_schema() {
+    let mut store = SqliteClientStore::open_in_memory(simple_schema()).unwrap();
+    store.write_channel_cache("ch:1", "g1", b"secret").unwrap();
+
+    // execute_local must reject writes/drops against __warpsync_channel_cache.
+    assert!(store
+        .execute_local("DELETE FROM __warpsync_channel_cache", &[])
+        .is_err());
+    assert!(store
+        .execute_local("DROP TABLE __warpsync_channel_cache", &[])
+        .is_err());
+
+    // validate_schema rejects user tables using the reserved __warpsync_ prefix.
+    let bad_schema = SchemaDef::new(vec![TableDef::new(
+        "__warpsync_custom",
+        vec![ColumnDef::new("v", ColumnType::Text, false)],
+        vec![],
+    )]);
+    assert!(validate_schema(&bad_schema).is_err());
+}

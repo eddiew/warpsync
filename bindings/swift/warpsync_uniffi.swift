@@ -1635,6 +1635,11 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func beginWriteTx() throws  -> MobileWriteTx
     
     /**
+     * Removes all entries from the SQLite channel disk cache.
+     */
+    func clearChannelCache() throws 
+    
+    /**
      * Reports what happened to a mutation from [`Self::next_mutation`].
      */
     func completeMutation(requestId: String, outcome: MobileMutationOutcome) throws 
@@ -1755,9 +1760,20 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func querySqlJson(sql: String, paramsJson: String) throws  -> String
     
     /**
+     * Reads the cached binary state and generation for `channel` from local SQLite, touching
+     * `used_at` for LRU retention when found.
+     */
+    func readChannelCache(channel: String) throws  -> MobileChannelCacheEntry?
+    
+    /**
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
      */
     func rejectMutation(requestId: String) throws 
+    
+    /**
+     * Removes the cached entry for `channel` from local SQLite, if present.
+     */
+    func removeChannelCache(channel: String) throws 
     
     /**
      * Sends a binary payload on a joined channel by name.
@@ -1838,6 +1854,12 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
      * Waits until the client is connected and every subscribed slice has finished syncing.
      */
     func waitSynced(timeoutMs: UInt32) throws 
+    
+    /**
+     * Writes (upserts) a channel's cached generation and binary state into local SQLite,
+     * enforcing the configured byte budget via LRU eviction.
+     */
+    func writeChannelCache(channel: String, generation: String, state: Data) throws 
     
 }
 
@@ -1961,6 +1983,15 @@ open func beginWriteTx()throws  -> MobileWriteTx {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_write_tx(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Removes all entries from the SQLite channel disk cache.
+     */
+open func clearChannelCache()throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_clear_channel_cache(self.uniffiClonePointer(),$0
+    )
+}
 }
     
     /**
@@ -2209,11 +2240,33 @@ open func querySqlJson(sql: String, paramsJson: String)throws  -> String {
 }
     
     /**
+     * Reads the cached binary state and generation for `channel` from local SQLite, touching
+     * `used_at` for LRU retention when found.
+     */
+open func readChannelCache(channel: String)throws  -> MobileChannelCacheEntry? {
+    return try  FfiConverterOptionTypeMobileChannelCacheEntry.lift(try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_read_channel_cache(self.uniffiClonePointer(),
+        FfiConverterString.lower(channel),$0
+    )
+})
+}
+    
+    /**
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
      */
 open func rejectMutation(requestId: String)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
     uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(self.uniffiClonePointer(),
         FfiConverterString.lower(requestId),$0
+    )
+}
+}
+    
+    /**
+     * Removes the cached entry for `channel` from local SQLite, if present.
+     */
+open func removeChannelCache(channel: String)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_remove_channel_cache(self.uniffiClonePointer(),
+        FfiConverterString.lower(channel),$0
     )
 }
 }
@@ -2387,6 +2440,19 @@ open func waitSynced(timeoutMs: UInt32)throws  {try rustCallWithError(FfiConvert
 }
 }
     
+    /**
+     * Writes (upserts) a channel's cached generation and binary state into local SQLite,
+     * enforcing the configured byte budget via LRU eviction.
+     */
+open func writeChannelCache(channel: String, generation: String, state: Data)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_write_channel_cache(self.uniffiClonePointer(),
+        FfiConverterString.lower(channel),
+        FfiConverterString.lower(generation),
+        FfiConverterData.lower(state),$0
+    )
+}
+}
+    
 
 }
 
@@ -2443,6 +2509,75 @@ public func FfiConverterTypeWarpSyncMobileClient_lower(_ value: WarpSyncMobileCl
 
 
 /**
+ * Cached binary payload and history generation for a multiplexed channel stored in local SQLite.
+ */
+public struct MobileChannelCacheEntry {
+    public var generation: String
+    public var state: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(generation: String, state: Data) {
+        self.generation = generation
+        self.state = state
+    }
+}
+
+
+
+extension MobileChannelCacheEntry: Equatable, Hashable {
+    public static func ==(lhs: MobileChannelCacheEntry, rhs: MobileChannelCacheEntry) -> Bool {
+        if lhs.generation != rhs.generation {
+            return false
+        }
+        if lhs.state != rhs.state {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(generation)
+        hasher.combine(state)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMobileChannelCacheEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MobileChannelCacheEntry {
+        return
+            try MobileChannelCacheEntry(
+                generation: FfiConverterString.read(from: &buf), 
+                state: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MobileChannelCacheEntry, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.generation, into: &buf)
+        FfiConverterData.write(value.state, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChannelCacheEntry_lift(_ buf: RustBuffer) throws -> MobileChannelCacheEntry {
+    return try FfiConverterTypeMobileChannelCacheEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMobileChannelCacheEntry_lower(_ value: MobileChannelCacheEntry) -> RustBuffer {
+    return FfiConverterTypeMobileChannelCacheEntry.lower(value)
+}
+
+
+/**
  * Connection and runtime configuration passed from Swift or Kotlin into
  * [`WarpSyncMobileClient::connect`].
  *
@@ -2463,10 +2598,11 @@ public struct MobileConnectOptions {
     public var pongTimeoutMs: UInt32?
     public var connectTimeoutMs: UInt32?
     public var sliceTables: [String: [String]]?
+    public var channelCacheMaxBytes: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(wsUrl: String, clientId: String, dbPath: String?, token: String, slices: [String], schemaJson: String, initialBackoffMs: UInt32?, maxBackoffMs: UInt32?, refreshBeforeExpiryMs: UInt32?, pingIntervalMs: UInt32?, pongTimeoutMs: UInt32?, connectTimeoutMs: UInt32?, sliceTables: [String: [String]]? = nil) {
+    public init(wsUrl: String, clientId: String, dbPath: String?, token: String, slices: [String], schemaJson: String, initialBackoffMs: UInt32?, maxBackoffMs: UInt32?, refreshBeforeExpiryMs: UInt32?, pingIntervalMs: UInt32?, pongTimeoutMs: UInt32?, connectTimeoutMs: UInt32?, sliceTables: [String: [String]]? = nil, channelCacheMaxBytes: UInt64? = nil) {
         self.wsUrl = wsUrl
         self.clientId = clientId
         self.dbPath = dbPath
@@ -2480,6 +2616,7 @@ public struct MobileConnectOptions {
         self.pongTimeoutMs = pongTimeoutMs
         self.connectTimeoutMs = connectTimeoutMs
         self.sliceTables = sliceTables
+        self.channelCacheMaxBytes = channelCacheMaxBytes
     }
 }
 
@@ -2526,6 +2663,9 @@ extension MobileConnectOptions: Equatable, Hashable {
         if lhs.sliceTables != rhs.sliceTables {
             return false
         }
+        if lhs.channelCacheMaxBytes != rhs.channelCacheMaxBytes {
+            return false
+        }
         return true
     }
 
@@ -2543,6 +2683,7 @@ extension MobileConnectOptions: Equatable, Hashable {
         hasher.combine(pongTimeoutMs)
         hasher.combine(connectTimeoutMs)
         hasher.combine(sliceTables)
+        hasher.combine(channelCacheMaxBytes)
     }
 }
 
@@ -2566,7 +2707,8 @@ public struct FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer {
                 pingIntervalMs: FfiConverterOptionUInt32.read(from: &buf), 
                 pongTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
                 connectTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
-                sliceTables: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf)
+                sliceTables: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf), 
+                channelCacheMaxBytes: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -2584,6 +2726,7 @@ public struct FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer {
         FfiConverterOptionUInt32.write(value.pongTimeoutMs, into: &buf)
         FfiConverterOptionUInt32.write(value.connectTimeoutMs, into: &buf)
         FfiConverterOptionDictionaryStringSequenceString.write(value.sliceTables, into: &buf)
+        FfiConverterOptionUInt64.write(value.channelCacheMaxBytes, into: &buf)
     }
 }
 
@@ -2615,14 +2758,16 @@ public struct MobileLocalOptions {
     public var schemaJson: String
     public var sliceTables: [String: [String]]?
     public var readPoolSize: UInt32?
+    public var channelCacheMaxBytes: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(dbPath: String?, schemaJson: String, sliceTables: [String: [String]]? = nil, readPoolSize: UInt32? = nil) {
+    public init(dbPath: String?, schemaJson: String, sliceTables: [String: [String]]? = nil, readPoolSize: UInt32? = nil, channelCacheMaxBytes: UInt64? = nil) {
         self.dbPath = dbPath
         self.schemaJson = schemaJson
         self.sliceTables = sliceTables
         self.readPoolSize = readPoolSize
+        self.channelCacheMaxBytes = channelCacheMaxBytes
     }
 }
 
@@ -2642,6 +2787,9 @@ extension MobileLocalOptions: Equatable, Hashable {
         if lhs.readPoolSize != rhs.readPoolSize {
             return false
         }
+        if lhs.channelCacheMaxBytes != rhs.channelCacheMaxBytes {
+            return false
+        }
         return true
     }
 
@@ -2650,6 +2798,7 @@ extension MobileLocalOptions: Equatable, Hashable {
         hasher.combine(schemaJson)
         hasher.combine(sliceTables)
         hasher.combine(readPoolSize)
+        hasher.combine(channelCacheMaxBytes)
     }
 }
 
@@ -2664,7 +2813,8 @@ public struct FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer {
                 dbPath: FfiConverterOptionString.read(from: &buf), 
                 schemaJson: FfiConverterString.read(from: &buf), 
                 sliceTables: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf), 
-                readPoolSize: FfiConverterOptionUInt32.read(from: &buf)
+                readPoolSize: FfiConverterOptionUInt32.read(from: &buf), 
+                channelCacheMaxBytes: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -2673,6 +2823,7 @@ public struct FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer {
         FfiConverterString.write(value.schemaJson, into: &buf)
         FfiConverterOptionDictionaryStringSequenceString.write(value.sliceTables, into: &buf)
         FfiConverterOptionUInt32.write(value.readPoolSize, into: &buf)
+        FfiConverterOptionUInt64.write(value.channelCacheMaxBytes, into: &buf)
     }
 }
 
@@ -3734,6 +3885,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMobileChannelCacheEntry: FfiConverterRustBuffer {
+    typealias SwiftType = MobileChannelCacheEntry?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMobileChannelCacheEntry.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMobileChannelCacheEntry.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]?
 
@@ -3920,6 +4095,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx() != 53459) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_clear_channel_cache() != 50220) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_complete_mutation() != 10092) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3980,7 +4158,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json() != 45402) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_read_channel_cache() != 13880) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation() != 22470) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_remove_channel_cache() != 65147) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary() != 6130) {
@@ -4026,6 +4210,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_synced() != 5876) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_write_channel_cache() != 23824) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connect() != 33589) {

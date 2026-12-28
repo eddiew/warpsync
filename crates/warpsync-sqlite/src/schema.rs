@@ -194,7 +194,10 @@ pub fn validate_schema(schema: &SchemaDef) -> Result<(), SqliteError> {
             )));
         }
         let lower_table = table.name.to_ascii_lowercase();
-        if lower_table.starts_with("_sync_") || lower_table.starts_with("sqlite_") {
+        if lower_table.starts_with("_sync_")
+            || lower_table.starts_with("__warpsync_")
+            || lower_table.starts_with("sqlite_")
+        {
             return Err(SqliteError::InvalidSchema(format!(
                 "table name '{}' uses reserved prefix",
                 table.name
@@ -264,6 +267,8 @@ pub fn validate_schema(schema: &SchemaDef) -> Result<(), SqliteError> {
             let lower_idx = idx.name.to_ascii_lowercase();
             if lower_idx.starts_with("_sync_")
                 || lower_idx.starts_with("idx_sync_")
+                || lower_idx.starts_with("__warpsync_")
+                || lower_idx.starts_with("idx_warpsync_")
                 || lower_idx.starts_with("sqlite_")
             {
                 return Err(SqliteError::InvalidSchema(format!(
@@ -372,6 +377,17 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS __warpsync_channel_cache (
+            channel TEXT PRIMARY KEY,
+            generation TEXT NOT NULL,
+            state BLOB NOT NULL,
+            bytes INTEGER NOT NULL,
+            used_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_warpsync_channel_cache_used_at
+            ON __warpsync_channel_cache (used_at);
         "#,
     )?;
     add_missing_pending_columns(conn)?;

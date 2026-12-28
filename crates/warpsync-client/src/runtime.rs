@@ -24,9 +24,10 @@ use warpsync_protocol::{
 use warpsync_sqlite::rusqlite::Connection as SqliteConnection;
 use warpsync_sqlite::{
     open_readonly_connection, query_raw_on_conn, query_rows_on_conn, query_rows_sql_on_conn,
-    LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult, ReactiveSqliteClient,
-    SchemaDef, SchemaDiffReport, SqlValue, SqliteClientStore, SubscriptionId, TableChangeEvent,
-    TableSubscriptionId,
+    read_channel_cache_on_conn, ChannelCacheEntry, LocalWriteResult, OutgoingMutation,
+    PendingMutation, RawQueryResult, ReactiveSqliteClient, SchemaDef, SchemaDiffReport, SqlValue,
+    SqliteClientStore, SubscriptionId, TableChangeEvent, TableSubscriptionId,
+    DEFAULT_CHANNEL_CACHE_MAX_BYTES,
 };
 
 const MAX_TIMER_CHUNK_MS: u64 = 86_400_000; // 24h chunk to avoid Instant overflow
@@ -134,6 +135,9 @@ pub struct WarpSyncClientConfig {
     /// Keys may be exact slice IDs or slice prefixes (the segment before `:`), mapping to the
     /// local synced table names owned by those slices.
     pub slice_tables: Option<BTreeMap<String, Vec<String>>>,
+    /// Optional maximum byte budget for the SQLite channel disk cache (`None` defaults to 128 MiB;
+    /// `Some(0)` disables writes and evicts all cached entries).
+    pub channel_cache_max_bytes: Option<u64>,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub refresh_before_expiry: Duration,
@@ -149,6 +153,7 @@ impl Default for WarpSyncClientConfig {
             client_id: String::new(),
             db_path: None,
             slice_tables: None,
+            channel_cache_max_bytes: None,
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(15),
             refresh_before_expiry: Duration::from_secs(30),
@@ -173,6 +178,12 @@ impl WarpSyncClientConfig {
         self.slice_tables = Some(slice_tables);
         self
     }
+
+    /// Configures the byte budget for the SQLite channel disk cache (`0` disables caching).
+    pub fn with_channel_cache_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.channel_cache_max_bytes = Some(max_bytes);
+        self
+    }
 }
 
 /// Configuration for opening an offline-first local [`WarpSyncClient`] via
@@ -187,6 +198,9 @@ pub struct LocalClientConfig {
     pub slice_tables: HashMap<String, Vec<String>>,
     /// Number of read-only WAL SQLite connections opened in the read pool for file-backed DBs.
     pub read_pool_size: usize,
+    /// Optional maximum byte budget for the SQLite channel disk cache (`None` defaults to 128 MiB;
+    /// `Some(0)` disables writes and evicts all cached entries).
+    pub channel_cache_max_bytes: Option<u64>,
 }
 
 impl Default for LocalClientConfig {
@@ -196,6 +210,7 @@ impl Default for LocalClientConfig {
             schema: SchemaDef::default(),
             slice_tables: HashMap::new(),
             read_pool_size: DEFAULT_READ_POOL_SIZE,
+            channel_cache_max_bytes: None,
         }
     }
 }
@@ -1035,6 +1050,26 @@ enum ActorCmd {
     ReadAllRows {
         reply: oneshot::Sender<Result<BTreeMap<RowKey, RowMap>, ClientError>>,
     },
+    ReadChannelCache {
+        channel: String,
+        reply: oneshot::Sender<Result<Option<ChannelCacheEntry>, ClientError>>,
+    },
+    TouchChannelCache {
+        channel: String,
+    },
+    WriteChannelCache {
+        channel: String,
+        generation: String,
+        state: Vec<u8>,
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+    RemoveChannelCache {
+        channel: String,
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+    ClearChannelCache {
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -1773,6 +1808,42 @@ impl SqliteActor {
                     let res = self.reactive.read_all_rows().map_err(ClientError::from);
                     let _ = reply.send(res);
                 }
+                ActorCmd::ReadChannelCache { channel, reply } => {
+                    let res = self
+                        .reactive
+                        .read_channel_cache(&channel)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::TouchChannelCache { channel } => {
+                    let _ = self.reactive.touch_channel_cache(&channel);
+                }
+                ActorCmd::WriteChannelCache {
+                    channel,
+                    generation,
+                    state,
+                    reply,
+                } => {
+                    let res = self
+                        .reactive
+                        .write_channel_cache(&channel, &generation, &state)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::RemoveChannelCache { channel, reply } => {
+                    let res = self
+                        .reactive
+                        .remove_channel_cache(&channel)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
+                ActorCmd::ClearChannelCache { reply } => {
+                    let res = self
+                        .reactive
+                        .clear_channel_cache()
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
                 ActorCmd::Shutdown { reply } => {
                     self.reactive.clear_subscriptions();
                     let _ = reply.send(());
@@ -2382,6 +2453,7 @@ impl StopSignal {
 struct ClientInner {
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     read_pool: Option<Arc<ReadPool>>,
+    channel_cache_max_bytes: u64,
     state: StdMutex<ClientState>,
     lifecycle_lock: AsyncMutex<()>,
     slice_manager: Arc<StdMutex<SliceManager>>,
@@ -2478,6 +2550,9 @@ impl WarpSyncClient {
             Some(config.slice_tables.into_iter().collect())
         };
         let read_pool_size = config.read_pool_size;
+        let channel_cache_max_bytes = config
+            .channel_cache_max_bytes
+            .unwrap_or(DEFAULT_CHANNEL_CACHE_MAX_BYTES);
 
         let actor_join = std::thread::Builder::new()
             .name("warpsync-sqlite".to_string())
@@ -2492,13 +2567,20 @@ impl WarpSyncClient {
                     }
                     (None, None) => SqliteClientStore::open_in_memory(schema),
                 };
-                let store = match store_res {
+                let mut store = match store_res {
                     Ok(store) => store,
                     Err(err) => {
                         let _ = init_tx.send(Err(ClientError::Sqlite(err)));
                         return;
                     }
                 };
+                store.set_channel_cache_max_bytes(channel_cache_max_bytes);
+                if channel_cache_max_bytes == 0 {
+                    if let Err(err) = store.clear_channel_cache() {
+                        let _ = init_tx.send(Err(ClientError::Sqlite(err)));
+                        return;
+                    }
+                }
                 let initial_pending = match store.pending_count() {
                     Ok(count) => count,
                     Err(err) => {
@@ -2582,6 +2664,7 @@ impl WarpSyncClient {
             inner: Arc::new(ClientInner {
                 actor_tx,
                 read_pool,
+                channel_cache_max_bytes,
                 state: StdMutex::new(ClientState::LocalOnly),
                 lifecycle_lock: AsyncMutex::new(()),
                 slice_manager,
@@ -2704,6 +2787,7 @@ impl WarpSyncClient {
             schema,
             slice_tables,
             read_pool_size: DEFAULT_READ_POOL_SIZE,
+            channel_cache_max_bytes: config.channel_cache_max_bytes,
         })
         .await?;
 
@@ -3389,6 +3473,82 @@ impl WarpSyncClient {
     pub async fn read_all_rows(&self) -> Result<BTreeMap<RowKey, RowMap>, ClientError> {
         let (reply, rx) = oneshot::channel();
         self.send_actor(ActorCmd::ReadAllRows { reply })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Reads the cached binary state and generation for `channel` from SQLite, updating `used_at`
+    /// for LRU retention.
+    ///
+    /// For file-backed databases with a WAL read pool, reads concurrently from the read pool
+    /// without blocking the SQLite write actor and queues an asynchronous LRU touch on the actor
+    /// (FIFO-ordered before any subsequent cache writes).
+    pub async fn read_channel_cache(
+        &self,
+        channel: &str,
+    ) -> Result<Option<ChannelCacheEntry>, ClientError> {
+        if self.inner.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        if self.inner.channel_cache_max_bytes == 0 {
+            return Ok(None);
+        }
+        if let Some(pool) = &self.inner.read_pool {
+            let pooled = pool.checkout().await?;
+            let channel_owned = channel.to_string();
+            let entry = tokio::task::spawn_blocking(move || {
+                read_channel_cache_on_conn(pooled.conn(), &channel_owned).map_err(ClientError::from)
+            })
+            .await
+            .map_err(|err| {
+                ClientError::Transport(format!("channel cache read pool task failed: {err}"))
+            })??;
+            if entry.is_some() {
+                let _ = self.inner.actor_tx.send(ActorCmd::TouchChannelCache {
+                    channel: channel.to_string(),
+                });
+            }
+            return Ok(entry);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ReadChannelCache {
+            channel: channel.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Writes (upserts) `channel`'s cached generation and binary state into SQLite, enforcing the
+    /// configured `channel_cache_max_bytes` LRU budget.
+    pub async fn write_channel_cache(
+        &self,
+        channel: &str,
+        generation: &str,
+        state: &[u8],
+    ) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::WriteChannelCache {
+            channel: channel.to_string(),
+            generation: generation.to_string(),
+            state: state.to_vec(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Removes the cached entry for `channel` from SQLite, if present.
+    pub async fn remove_channel_cache(&self, channel: &str) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::RemoveChannelCache {
+            channel: channel.to_string(),
+            reply,
+        })?;
+        rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Removes all entries from the SQLite channel disk cache.
+    pub async fn clear_channel_cache(&self) -> Result<(), ClientError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_actor(ActorCmd::ClearChannelCache { reply })?;
         rx.await.map_err(|_| ClientError::Closed)?
     }
 
@@ -4460,6 +4620,17 @@ async fn run_session(
                                 channel_id,
                                 reason,
                             } => {
+                                let (reply, rx) = oneshot::channel();
+                                if ctx
+                                    .actor_tx
+                                    .send(ActorCmd::RemoveChannelCache {
+                                        channel: channel.clone(),
+                                        reply,
+                                    })
+                                    .is_ok()
+                                {
+                                    let _ = rx.await;
+                                }
                                 ctx.channel_manager
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())

@@ -47,6 +47,7 @@ pub struct ConnectOptions {
     pub ping_interval_ms: Option<u32>,
     pub pong_timeout_ms: Option<u32>,
     pub connect_timeout_ms: Option<u32>,
+    pub channel_cache_max_bytes: Option<f64>,
 }
 
 /// Offline-first local SQLite options passed to [`NativeWarpSyncClient::open_local`].
@@ -56,6 +57,7 @@ pub struct LocalOpenOptions {
     pub schema: serde_json::Value,
     pub slice_tables: Option<HashMap<String, Vec<String>>>,
     pub read_pool_size: Option<u32>,
+    pub channel_cache_max_bytes: Option<f64>,
 }
 
 /// WebSocket sync session options passed to [`NativeWarpSyncClient::connect_sync`].
@@ -86,6 +88,27 @@ pub struct SliceSubscribeOptions {
 pub struct LocalWriteResultJs {
     pub rows_affected: u32,
     pub touched_tables: Vec<String>,
+}
+
+/// Cached binary state and history generation for a multiplexed channel stored in local SQLite.
+#[napi(object)]
+pub struct ChannelCacheEntryJs {
+    pub generation: String,
+    pub state: Buffer,
+}
+
+fn parse_channel_cache_max_bytes(val: Option<f64>) -> napi::Result<Option<u64>> {
+    match val {
+        None => Ok(None),
+        Some(n) => {
+            if !n.is_finite() || n < 0.0 || n > (u64::MAX as f64) {
+                return Err(napi::Error::from_reason(format!(
+                    "channelCacheMaxBytes must be a finite non-negative number, got {n}"
+                )));
+            }
+            Ok(Some(n as u64))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -689,6 +712,8 @@ impl NativeWarpSyncClient {
             .filter(|p| !p.is_empty() && *p != ":memory:")
             .map(PathBuf::from);
         config.db_path = options.db_path.map(PathBuf::from);
+        config.channel_cache_max_bytes =
+            parse_channel_cache_max_bytes(options.channel_cache_max_bytes)?;
 
         if let Some(slice_tables) = options.slice_tables {
             let map: BTreeMap<String, Vec<String>> = slice_tables.into_iter().collect();
@@ -761,6 +786,8 @@ impl NativeWarpSyncClient {
             .filter(|p| !p.is_empty() && *p != ":memory:")
             .map(PathBuf::from);
 
+        let channel_cache_max_bytes =
+            parse_channel_cache_max_bytes(options.channel_cache_max_bytes)?;
         let config = LocalClientConfig {
             db_path: options.db_path.map(PathBuf::from),
             schema,
@@ -769,6 +796,7 @@ impl NativeWarpSyncClient {
                 .read_pool_size
                 .map(|n| n as usize)
                 .unwrap_or(DEFAULT_READ_POOL_SIZE),
+            channel_cache_max_bytes,
         };
 
         let client = WarpSyncClient::open_local(config)
@@ -1479,6 +1507,54 @@ impl NativeWarpSyncClient {
         self.client
             .send_channel_binary(&channel, kind_u8, payload.as_ref())
             .map_err(client_err)
+    }
+
+    /// Reads the cached binary state and generation for `channel` from local SQLite, touching
+    /// `used_at` for LRU retention when found.
+    #[napi]
+    pub async fn read_channel_cache(
+        &self,
+        channel: String,
+    ) -> napi::Result<Option<ChannelCacheEntryJs>> {
+        let entry = self
+            .client
+            .read_channel_cache(&channel)
+            .await
+            .map_err(client_err)?;
+        Ok(entry.map(|e| ChannelCacheEntryJs {
+            generation: e.generation,
+            state: Buffer::from(e.state),
+        }))
+    }
+
+    /// Writes (upserts) a channel's cached generation and binary state into local SQLite,
+    /// enforcing the configured byte budget via LRU eviction.
+    #[napi]
+    pub async fn write_channel_cache(
+        &self,
+        channel: String,
+        generation: String,
+        state: Buffer,
+    ) -> napi::Result<()> {
+        self.client
+            .write_channel_cache(&channel, &generation, state.as_ref())
+            .await
+            .map_err(client_err)
+    }
+
+    /// Removes the cached entry for `channel` from local SQLite, if present.
+    #[napi]
+    pub async fn remove_channel_cache(&self, channel: String) -> napi::Result<()> {
+        self.client
+            .remove_channel_cache(&channel)
+            .await
+            .map_err(client_err)
+    }
+
+    /// Removes all entries from the SQLite channel disk cache.
+    #[napi]
+    pub async fn clear_channel_cache(&self) -> napi::Result<()> {
+        self.client.clear_channel_cache().await.map_err(client_err)
     }
 
     /// Executes a parameterized SQL statement against co-located local (non-synced) tables

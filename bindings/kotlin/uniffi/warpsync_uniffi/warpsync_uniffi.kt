@@ -964,6 +964,14 @@ internal open class UniffiVTableCallbackInterfaceTableChangeObserver(
 
 
 
+
+
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1069,6 +1077,8 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_begin_write_tx(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_clear_channel_cache(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_complete_mutation(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_connect_sync(`ptr`: Pointer,`options`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1109,7 +1119,11 @@ internal interface UniffiLib : Library {
     ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_query_sql_json(`ptr`: Pointer,`sql`: RustBuffer.ByValue,`paramsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_read_channel_cache(`ptr`: Pointer,`channel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(`ptr`: Pointer,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_remove_channel_cache(`ptr`: Pointer,`channel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_send_channel_binary(`ptr`: Pointer,`channel`: RustBuffer.ByValue,`kind`: Byte,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1140,6 +1154,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_for_slice(`ptr`: Pointer,`slice`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_wait_synced(`ptr`: Pointer,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_write_channel_cache(`ptr`: Pointer,`channel`: RustBuffer.ByValue,`generation`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_warpsync_uniffi_fn_init_callback_vtable_channelobserver(`vtable`: UniffiVTableCallbackInterfaceChannelObserver,
     ): Unit
@@ -1311,6 +1327,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_clear_channel_cache(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_complete_mutation(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_connect_sync(
@@ -1351,7 +1369,11 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_read_channel_cache(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_remove_channel_cache(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary(
     ): Short
@@ -1382,6 +1404,8 @@ internal interface UniffiLib : Library {
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_for_slice(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_synced(
+    ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_write_channel_cache(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connect(
     ): Short
@@ -1495,6 +1519,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_begin_write_tx() != 53459.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_clear_channel_cache() != 50220.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_complete_mutation() != 10092.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1555,7 +1582,13 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_query_sql_json() != 45402.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_read_channel_cache() != 13880.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_reject_mutation() != 22470.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_remove_channel_cache() != 65147.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_send_channel_binary() != 6130.toShort()) {
@@ -1601,6 +1634,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_wait_synced() != 5876.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_write_channel_cache() != 23824.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_constructor_warpsyncmobileclient_connect() != 33589.toShort()) {
@@ -3873,6 +3909,11 @@ public interface WarpSyncMobileClientInterface {
     fun `beginWriteTx`(): MobileWriteTx
     
     /**
+     * Removes all entries from the SQLite channel disk cache.
+     */
+    fun `clearChannelCache`()
+    
+    /**
      * Reports what happened to a mutation from [`Self::next_mutation`].
      */
     fun `completeMutation`(`requestId`: kotlin.String, `outcome`: MobileMutationOutcome)
@@ -3993,9 +4034,20 @@ public interface WarpSyncMobileClientInterface {
     fun `querySqlJson`(`sql`: kotlin.String, `paramsJson`: kotlin.String): kotlin.String
     
     /**
+     * Reads the cached binary state and generation for `channel` from local SQLite, touching
+     * `used_at` for LRU retention when found.
+     */
+    fun `readChannelCache`(`channel`: kotlin.String): MobileChannelCacheEntry?
+    
+    /**
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
      */
     fun `rejectMutation`(`requestId`: kotlin.String)
+    
+    /**
+     * Removes the cached entry for `channel` from local SQLite, if present.
+     */
+    fun `removeChannelCache`(`channel`: kotlin.String)
     
     /**
      * Sends a binary payload on a joined channel by name.
@@ -4076,6 +4128,12 @@ public interface WarpSyncMobileClientInterface {
      * Waits until the client is connected and every subscribed slice has finished syncing.
      */
     fun `waitSynced`(`timeoutMs`: kotlin.UInt)
+    
+    /**
+     * Writes (upserts) a channel's cached generation and binary state into local SQLite,
+     * enforcing the configured byte budget via LRU eviction.
+     */
+    fun `writeChannelCache`(`channel`: kotlin.String, `generation`: kotlin.String, `state`: kotlin.ByteArray)
     
     companion object
 }
@@ -4228,6 +4286,21 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     }
     )
     }
+    
+
+    
+    /**
+     * Removes all entries from the SQLite channel disk cache.
+     */
+    @Throws(MobileSyncException::class)override fun `clearChannelCache`()
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_clear_channel_cache(
+        it, _status)
+}
+    }
+    
     
 
     
@@ -4565,6 +4638,23 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Reads the cached binary state and generation for `channel` from local SQLite, touching
+     * `used_at` for LRU retention when found.
+     */
+    @Throws(MobileSyncException::class)override fun `readChannelCache`(`channel`: kotlin.String): MobileChannelCacheEntry? {
+            return FfiConverterOptionalTypeMobileChannelCacheEntry.lift(
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_read_channel_cache(
+        it, FfiConverterString.lower(`channel`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Permanently rolls back a rejected optimistic mutation and refreshes reactive queries.
      */
     @Throws(MobileSyncException::class)override fun `rejectMutation`(`requestId`: kotlin.String)
@@ -4573,6 +4663,21 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     uniffiRustCallWithError(MobileSyncException) { _status ->
     UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_reject_mutation(
         it, FfiConverterString.lower(`requestId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Removes the cached entry for `channel` from local SQLite, if present.
+     */
+    @Throws(MobileSyncException::class)override fun `removeChannelCache`(`channel`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_remove_channel_cache(
+        it, FfiConverterString.lower(`channel`),_status)
 }
     }
     
@@ -4812,6 +4917,22 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
     
 
     
+    /**
+     * Writes (upserts) a channel's cached generation and binary state into local SQLite,
+     * enforcing the configured byte budget via LRU eviction.
+     */
+    @Throws(MobileSyncException::class)override fun `writeChannelCache`(`channel`: kotlin.String, `generation`: kotlin.String, `state`: kotlin.ByteArray)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_write_channel_cache(
+        it, FfiConverterString.lower(`channel`),FfiConverterString.lower(`generation`),FfiConverterByteArray.lower(`state`),_status)
+}
+    }
+    
+    
+
+    
 
     
     companion object {
@@ -4883,6 +5004,41 @@ public object FfiConverterTypeWarpSyncMobileClient: FfiConverter<WarpSyncMobileC
 
 
 /**
+ * Cached binary payload and history generation for a multiplexed channel stored in local SQLite.
+ */
+data class MobileChannelCacheEntry (
+    var `generation`: kotlin.String, 
+    var `state`: kotlin.ByteArray
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMobileChannelCacheEntry: FfiConverterRustBuffer<MobileChannelCacheEntry> {
+    override fun read(buf: ByteBuffer): MobileChannelCacheEntry {
+        return MobileChannelCacheEntry(
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MobileChannelCacheEntry) = (
+            FfiConverterString.allocationSize(value.`generation`) +
+            FfiConverterByteArray.allocationSize(value.`state`)
+    )
+
+    override fun write(value: MobileChannelCacheEntry, buf: ByteBuffer) {
+            FfiConverterString.write(value.`generation`, buf)
+            FfiConverterByteArray.write(value.`state`, buf)
+    }
+}
+
+
+
+/**
  * Connection and runtime configuration passed from Swift or Kotlin into
  * [`WarpSyncMobileClient::connect`].
  *
@@ -4902,7 +5058,8 @@ data class MobileConnectOptions (
     var `pingIntervalMs`: kotlin.UInt?, 
     var `pongTimeoutMs`: kotlin.UInt?, 
     var `connectTimeoutMs`: kotlin.UInt?, 
-    var `sliceTables`: Map<kotlin.String, List<kotlin.String>>? = null
+    var `sliceTables`: Map<kotlin.String, List<kotlin.String>>? = null, 
+    var `channelCacheMaxBytes`: kotlin.ULong? = null
 ) {
     
     companion object
@@ -4927,6 +5084,7 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalMapStringSequenceString.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -4943,7 +5101,8 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
             FfiConverterOptionalUInt.allocationSize(value.`pingIntervalMs`) +
             FfiConverterOptionalUInt.allocationSize(value.`pongTimeoutMs`) +
             FfiConverterOptionalUInt.allocationSize(value.`connectTimeoutMs`) +
-            FfiConverterOptionalMapStringSequenceString.allocationSize(value.`sliceTables`)
+            FfiConverterOptionalMapStringSequenceString.allocationSize(value.`sliceTables`) +
+            FfiConverterOptionalULong.allocationSize(value.`channelCacheMaxBytes`)
     )
 
     override fun write(value: MobileConnectOptions, buf: ByteBuffer) {
@@ -4960,6 +5119,7 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
             FfiConverterOptionalUInt.write(value.`pongTimeoutMs`, buf)
             FfiConverterOptionalUInt.write(value.`connectTimeoutMs`, buf)
             FfiConverterOptionalMapStringSequenceString.write(value.`sliceTables`, buf)
+            FfiConverterOptionalULong.write(value.`channelCacheMaxBytes`, buf)
     }
 }
 
@@ -4976,7 +5136,8 @@ data class MobileLocalOptions (
     var `dbPath`: kotlin.String?, 
     var `schemaJson`: kotlin.String, 
     var `sliceTables`: Map<kotlin.String, List<kotlin.String>>? = null, 
-    var `readPoolSize`: kotlin.UInt? = null
+    var `readPoolSize`: kotlin.UInt? = null, 
+    var `channelCacheMaxBytes`: kotlin.ULong? = null
 ) {
     
     companion object
@@ -4992,6 +5153,7 @@ public object FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer<MobileL
             FfiConverterString.read(buf),
             FfiConverterOptionalMapStringSequenceString.read(buf),
             FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -4999,7 +5161,8 @@ public object FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer<MobileL
             FfiConverterOptionalString.allocationSize(value.`dbPath`) +
             FfiConverterString.allocationSize(value.`schemaJson`) +
             FfiConverterOptionalMapStringSequenceString.allocationSize(value.`sliceTables`) +
-            FfiConverterOptionalUInt.allocationSize(value.`readPoolSize`)
+            FfiConverterOptionalUInt.allocationSize(value.`readPoolSize`) +
+            FfiConverterOptionalULong.allocationSize(value.`channelCacheMaxBytes`)
     )
 
     override fun write(value: MobileLocalOptions, buf: ByteBuffer) {
@@ -5007,6 +5170,7 @@ public object FfiConverterTypeMobileLocalOptions: FfiConverterRustBuffer<MobileL
             FfiConverterString.write(value.`schemaJson`, buf)
             FfiConverterOptionalMapStringSequenceString.write(value.`sliceTables`, buf)
             FfiConverterOptionalUInt.write(value.`readPoolSize`, buf)
+            FfiConverterOptionalULong.write(value.`channelCacheMaxBytes`, buf)
     }
 }
 
@@ -5707,6 +5871,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeMobileChannelCacheEntry: FfiConverterRustBuffer<MobileChannelCacheEntry?> {
+    override fun read(buf: ByteBuffer): MobileChannelCacheEntry? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeMobileChannelCacheEntry.read(buf)
+    }
+
+    override fun allocationSize(value: MobileChannelCacheEntry?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeMobileChannelCacheEntry.allocationSize(value)
+        }
+    }
+
+    override fun write(value: MobileChannelCacheEntry?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeMobileChannelCacheEntry.write(value, buf)
         }
     }
 }

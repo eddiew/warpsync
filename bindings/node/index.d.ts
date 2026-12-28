@@ -138,6 +138,7 @@ export interface ConnectOptions {
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   connectTimeoutMs?: number;
+  channelCacheMaxBytes?: number;
 }
 
 export interface LocalOpenOptions {
@@ -145,6 +146,7 @@ export interface LocalOpenOptions {
   schema: SchemaDef;
   sliceTables?: Record<string, string[]> | null;
   readPoolSize?: number;
+  channelCacheMaxBytes?: number;
 }
 
 export interface SyncSessionOptions {
@@ -181,6 +183,11 @@ export declare class SliceSubscriptionHandle {
 export interface LocalWriteResult {
   rowsAffected: number;
   touchedTables: string[];
+}
+
+export interface ChannelCacheEntryJs {
+  generation: string;
+  state: Buffer;
 }
 
 export type UnsubscribeFn = () => Promise<boolean>;
@@ -302,6 +309,10 @@ export declare class NativeWarpSyncClient {
     callback: (event: ChannelEvent) => void,
   ): NativeChannelHandle;
   sendChannelBinary(channel: string, kind: number, payload: Buffer): void;
+  readChannelCache(channel: string): Promise<ChannelCacheEntryJs | null>;
+  writeChannelCache(channel: string, generation: string, state: Buffer): Promise<void>;
+  removeChannelCache(channel: string): Promise<void>;
+  clearChannelCache(): Promise<void>;
   executeLocal(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
   executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
@@ -372,6 +383,14 @@ export declare class WarpSyncClient {
     callback: (event: ChannelEvent) => void,
   ): NativeChannelHandle;
   sendChannelBinary(channel: string, kind: number, payload: Buffer | Uint8Array): void;
+  readChannelCache(channel: string): Promise<ChannelCacheEntryJs | null>;
+  writeChannelCache(
+    channel: string,
+    generation: string,
+    state: Buffer | Uint8Array,
+  ): Promise<void>;
+  removeChannelCache(channel: string): Promise<void>;
+  clearChannelCache(): Promise<void>;
   executeLocal(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
   executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;

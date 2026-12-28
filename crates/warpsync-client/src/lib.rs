@@ -16,5 +16,6 @@ pub use send_queue::MutationOutcome;
 pub use status::{ConnectionState, SyncStatus};
 pub use token::{AuthSession, FnTokenProvider, StaticTokenProvider, TokenProvider};
 pub use warpsync_sqlite::{
-    LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult, TableChangeEvent,
+    ChannelCacheEntry, LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult,
+    TableChangeEvent, DEFAULT_CHANNEL_CACHE_MAX_BYTES,
 };

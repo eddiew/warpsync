@@ -63,6 +63,8 @@ pub struct MobileConnectOptions {
     pub connect_timeout_ms: Option<u32>,
     #[uniffi(default = None)]
     pub slice_tables: Option<HashMap<String, Vec<String>>>,
+    #[uniffi(default = None)]
+    pub channel_cache_max_bytes: Option<u64>,
 }
 
 /// Configuration for opening an offline-first local SQLite database via
@@ -78,6 +80,8 @@ pub struct MobileLocalOptions {
     pub slice_tables: Option<HashMap<String, Vec<String>>>,
     #[uniffi(default = None)]
     pub read_pool_size: Option<u32>,
+    #[uniffi(default = None)]
+    pub channel_cache_max_bytes: Option<u64>,
 }
 
 /// Configuration for attaching a WebSocket sync session via
@@ -117,6 +121,13 @@ pub struct MobileSliceOptions {
 pub struct MobileLocalWriteResult {
     pub rows_affected: u64,
     pub touched_tables: Vec<String>,
+}
+
+/// Cached binary payload and history generation for a multiplexed channel stored in local SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileChannelCacheEntry {
+    pub generation: String,
+    pub state: Vec<u8>,
 }
 
 /// Callback interface implemented by Swift/Kotlin code to observe reactive SQLite queries.
@@ -689,6 +700,7 @@ impl WarpSyncMobileClient {
         if let Some(slice_tables) = options.slice_tables {
             config.slice_tables = Some(slice_tables.into_iter().collect());
         }
+        config.channel_cache_max_bytes = options.channel_cache_max_bytes;
 
         if let Some(ms) = options.initial_backoff_ms {
             config.initial_backoff = Duration::from_millis(u64::from(ms));
@@ -759,6 +771,7 @@ impl WarpSyncMobileClient {
                 .read_pool_size
                 .map(|n| n as usize)
                 .unwrap_or(DEFAULT_READ_POOL_SIZE),
+            channel_cache_max_bytes: options.channel_cache_max_bytes,
         };
 
         let runtime = Arc::new(
@@ -945,6 +958,45 @@ impl WarpSyncMobileClient {
     ) -> Result<(), MobileSyncError> {
         self.client
             .send_channel_binary(&channel, kind, &payload)
+            .map_err(client_err)
+    }
+
+    /// Reads the cached binary state and generation for `channel` from local SQLite, touching
+    /// `used_at` for LRU retention when found.
+    pub fn read_channel_cache(
+        &self,
+        channel: String,
+    ) -> Result<Option<MobileChannelCacheEntry>, MobileSyncError> {
+        let entry = self
+            .block_on(self.client.read_channel_cache(&channel))
+            .map_err(client_err)?;
+        Ok(entry.map(|e| MobileChannelCacheEntry {
+            generation: e.generation,
+            state: e.state,
+        }))
+    }
+
+    /// Writes (upserts) a channel's cached generation and binary state into local SQLite,
+    /// enforcing the configured byte budget via LRU eviction.
+    pub fn write_channel_cache(
+        &self,
+        channel: String,
+        generation: String,
+        state: Vec<u8>,
+    ) -> Result<(), MobileSyncError> {
+        self.block_on(self.client.write_channel_cache(&channel, &generation, &state))
+            .map_err(client_err)
+    }
+
+    /// Removes the cached entry for `channel` from local SQLite, if present.
+    pub fn remove_channel_cache(&self, channel: String) -> Result<(), MobileSyncError> {
+        self.block_on(self.client.remove_channel_cache(&channel))
+            .map_err(client_err)
+    }
+
+    /// Removes all entries from the SQLite channel disk cache.
+    pub fn clear_channel_cache(&self) -> Result<(), MobileSyncError> {
+        self.block_on(self.client.clear_channel_cache())
             .map_err(client_err)
     }
 
@@ -1751,6 +1803,7 @@ mod tests {
             pong_timeout_ms: None,
             connect_timeout_ms: None,
             slice_tables: None,
+            channel_cache_max_bytes: None,
         });
         assert!(matches!(bad, Err(MobileSyncError::InvalidInput { .. })));
 
@@ -1768,6 +1821,7 @@ mod tests {
             pong_timeout_ms: None,
             connect_timeout_ms: Some(250),
             slice_tables: None,
+            channel_cache_max_bytes: None,
         })
         .expect("connect should succeed locally");
 
@@ -1945,6 +1999,7 @@ mod tests {
             pong_timeout_ms: None,
             connect_timeout_ms: Some(250),
             slice_tables: Some(slice_tables),
+            channel_cache_max_bytes: None,
         })
         .expect("connect with source_name and slice_tables");
 
@@ -2269,6 +2324,7 @@ mod tests {
                 schema_json: "{invalid".to_string(),
                 slice_tables: None,
                 read_pool_size: None,
+                channel_cache_max_bytes: None,
             }),
             Err(MobileSyncError::InvalidInput { .. })
         ));
@@ -2289,6 +2345,7 @@ mod tests {
                 vec!["tasks".to_string()],
             )])),
             read_pool_size: Some(2),
+            channel_cache_max_bytes: None,
         })
         .expect("open_local file-backed DB");
 
@@ -2648,6 +2705,124 @@ mod tests {
             })),
             Err(MobileSyncError::Closed)
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn mobile_client_channel_cache_crud_lru_and_zero_budget() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("warpsync-uniffi-chcache-{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("channel_cache.sqlite");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+
+        {
+            let client = WarpSyncMobileClient::open_local(MobileLocalOptions {
+                db_path: Some(db_path_str.clone()),
+                schema_json: sample_schema_json(),
+                slice_tables: None,
+                read_pool_size: Some(2),
+                channel_cache_max_bytes: Some(200),
+            })
+            .expect("open_local with channel_cache_max_bytes");
+
+            assert_eq!(client.read_channel_cache("doc:a".to_string()).unwrap(), None);
+
+            let state_a = vec![1u8; 80];
+            let state_b = vec![2u8; 80];
+            let state_c = vec![3u8; 80];
+
+            client
+                .write_channel_cache("doc:a".to_string(), "gen-1".to_string(), state_a.clone())
+                .unwrap();
+            client
+                .write_channel_cache("doc:b".to_string(), "gen-1".to_string(), state_b)
+                .unwrap();
+
+            // Touch doc:a via read so doc:b is evicted when doc:c arrives.
+            assert_eq!(
+                client.read_channel_cache("doc:a".to_string()).unwrap(),
+                Some(MobileChannelCacheEntry {
+                    generation: "gen-1".to_string(),
+                    state: state_a.clone(),
+                })
+            );
+
+            client
+                .write_channel_cache("doc:c".to_string(), "gen-2".to_string(), state_c.clone())
+                .unwrap();
+            assert_eq!(client.read_channel_cache("doc:b".to_string()).unwrap(), None);
+            assert!(client
+                .read_channel_cache("doc:a".to_string())
+                .unwrap()
+                .is_some());
+            assert_eq!(
+                client.read_channel_cache("doc:c".to_string()).unwrap(),
+                Some(MobileChannelCacheEntry {
+                    generation: "gen-2".to_string(),
+                    state: state_c.clone(),
+                })
+            );
+
+            // Remove single entry.
+            client.remove_channel_cache("doc:a".to_string()).unwrap();
+            assert_eq!(client.read_channel_cache("doc:a".to_string()).unwrap(), None);
+            assert!(client
+                .read_channel_cache("doc:c".to_string())
+                .unwrap()
+                .is_some());
+
+            client.shutdown().unwrap();
+        }
+
+        // Reopen and verify persistence, then clear.
+        {
+            let client = WarpSyncMobileClient::open_local(MobileLocalOptions {
+                db_path: Some(db_path_str.clone()),
+                schema_json: sample_schema_json(),
+                slice_tables: None,
+                read_pool_size: Some(2),
+                channel_cache_max_bytes: None,
+            })
+            .unwrap();
+
+            assert_eq!(
+                client.read_channel_cache("doc:c".to_string()).unwrap(),
+                Some(MobileChannelCacheEntry {
+                    generation: "gen-2".to_string(),
+                    state: vec![3u8; 80],
+                })
+            );
+            client.clear_channel_cache().unwrap();
+            assert_eq!(client.read_channel_cache("doc:c".to_string()).unwrap(), None);
+            client.shutdown().unwrap();
+        }
+
+        // Zero budget disables writes.
+        {
+            let client = WarpSyncMobileClient::open_local(MobileLocalOptions {
+                db_path: Some(db_path_str),
+                schema_json: sample_schema_json(),
+                slice_tables: None,
+                read_pool_size: Some(2),
+                channel_cache_max_bytes: Some(0),
+            })
+            .unwrap();
+            client
+                .write_channel_cache("doc:disabled".to_string(), "g1".to_string(), b"abc".to_vec())
+                .unwrap();
+            assert_eq!(
+                client
+                    .read_channel_cache("doc:disabled".to_string())
+                    .unwrap(),
+                None
+            );
+            client.shutdown().unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

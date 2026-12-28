@@ -2054,6 +2054,7 @@ async fn offline_open_local_tx_lifecycle_connect_disconnect_reconnect() {
         schema: tasks_schema(),
         slice_tables: std::collections::HashMap::new(),
         read_pool_size: 4,
+        ..LocalClientConfig::default()
     })
     .await
     .unwrap();
@@ -2323,6 +2324,7 @@ async fn concurrent_wal_torture_stress_test_preserves_sqlite_integrity() {
         schema: tasks_schema(),
         slice_tables: std::collections::HashMap::new(),
         read_pool_size: 4,
+        ..LocalClientConfig::default()
     })
     .await
     .unwrap();
@@ -2595,6 +2597,7 @@ async fn wait_synced_after_reconnect_waits_for_the_backlog() {
         schema: tasks_schema(),
         slice_tables: std::collections::HashMap::new(),
         read_pool_size: 2,
+        ..LocalClientConfig::default()
     })
     .await
     .unwrap();
@@ -2718,6 +2721,7 @@ async fn a_snapshot_larger_than_any_connection_survives_completes_in_parts() {
         schema: tasks_schema(),
         slice_tables: std::collections::HashMap::new(),
         read_pool_size: 2,
+        ..LocalClientConfig::default()
     })
     .await
     .unwrap();
@@ -2759,6 +2763,7 @@ async fn send_queue_fixture(
         schema: tasks_schema(),
         slice_tables: std::collections::HashMap::new(),
         read_pool_size: 2,
+        ..LocalClientConfig::default()
     })
     .await
     .unwrap();
@@ -3031,6 +3036,7 @@ async fn wait_for_requests_observes_snapshot_and_live_deltas() {
         schema: tasks_schema(),
         slice_tables: std::collections::HashMap::new(),
         read_pool_size: 2,
+        ..LocalClientConfig::default()
     })
     .await
     .unwrap();

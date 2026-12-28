@@ -2,8 +2,8 @@ use crate::codec::SqlValue;
 use crate::error::SqliteError;
 use crate::schema::{SchemaDef, SchemaDiffReport};
 use crate::store::{
-    ApplyOutcome, LocalWriteResult, OutgoingMutation, PendingMutation, RawCell, RawQueryResult,
-    SqliteClientStore,
+    ApplyOutcome, ChannelCacheEntry, LocalWriteResult, OutgoingMutation, PendingMutation, RawCell,
+    RawQueryResult, SqliteClientStore,
 };
 use rusqlite::Transaction;
 use serde_json::Value as JsonValue;
@@ -465,6 +465,42 @@ impl ReactiveSqliteClient {
         self.store.read_all_rows()
     }
 
+    pub fn channel_cache_max_bytes(&self) -> u64 {
+        self.store.channel_cache_max_bytes()
+    }
+
+    pub fn set_channel_cache_max_bytes(&mut self, max_bytes: u64) {
+        self.store.set_channel_cache_max_bytes(max_bytes);
+    }
+
+    pub fn read_channel_cache(
+        &self,
+        channel: &str,
+    ) -> Result<Option<ChannelCacheEntry>, SqliteError> {
+        self.store.read_channel_cache(channel)
+    }
+
+    pub fn touch_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
+        self.store.touch_channel_cache(channel)
+    }
+
+    pub fn write_channel_cache(
+        &self,
+        channel: &str,
+        generation: &str,
+        state: &[u8],
+    ) -> Result<(), SqliteError> {
+        self.store.write_channel_cache(channel, generation, state)
+    }
+
+    pub fn remove_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
+        self.store.remove_channel_cache(channel)
+    }
+
+    pub fn clear_channel_cache(&self) -> Result<(), SqliteError> {
+        self.store.clear_channel_cache()
+    }
+
     fn notify_dirty(&mut self, dirty_tables: &BTreeSet<String>) -> Result<(), SqliteError> {
         let mut dead_ids = Vec::new();
 
@@ -528,7 +564,8 @@ fn list_local_table_names(conn: &rusqlite::Connection) -> Result<Vec<String>, Sq
         "SELECT name FROM sqlite_master
          WHERE type IN ('table', 'view')
            AND name NOT LIKE 'sqlite_%'
-           AND name NOT LIKE '_sync_%'",
+           AND name NOT LIKE '_sync_%'
+           AND name NOT LIKE '__warpsync_%'",
     )?;
     let iter = stmt.query_map([], |row| row.get::<_, String>(0))?;
     let mut names = Vec::new();

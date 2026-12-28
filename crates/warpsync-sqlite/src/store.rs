@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use warpsync_protocol::{
@@ -59,6 +60,40 @@ const SQL_BACKUP_INSERT: &str =
     "INSERT INTO _sync_base_backup (table_name, row_id, row_json) VALUES (?1, ?2, ?3)";
 const SQL_BACKUP_SELECT_ALL: &str = "SELECT table_name, row_id, row_json FROM _sync_base_backup";
 const SQL_BACKUP_DELETE_ALL: &str = "DELETE FROM _sync_base_backup";
+
+const SQL_CHANNEL_CACHE_SELECT: &str =
+    "SELECT generation, state FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_CACHE_TOUCH: &str =
+    "UPDATE __warpsync_channel_cache SET used_at = ?1 WHERE channel = ?2";
+const SQL_CHANNEL_CACHE_UPSERT: &str =
+    "INSERT INTO __warpsync_channel_cache (channel, generation, state, bytes, used_at)
+     VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT(channel) DO UPDATE SET
+         generation = excluded.generation,
+         state = excluded.state,
+         bytes = excluded.bytes,
+         used_at = excluded.used_at";
+const SQL_CHANNEL_CACHE_DELETE: &str =
+    "DELETE FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_CACHE_CLEAR: &str = "DELETE FROM __warpsync_channel_cache";
+const SQL_CHANNEL_CACHE_TOTAL_BYTES: &str =
+    "SELECT COALESCE(SUM(bytes), 0) FROM __warpsync_channel_cache";
+const SQL_CHANNEL_CACHE_EVICT_CANDIDATES: &str =
+    "SELECT channel, bytes FROM __warpsync_channel_cache
+     WHERE channel != ?1
+     ORDER BY used_at ASC, channel ASC";
+const SQL_CHANNEL_CACHE_MAX_USED_AT: &str =
+    "SELECT COALESCE(MAX(used_at), 0) FROM __warpsync_channel_cache";
+
+/// Default byte budget for the SQLite-backed channel disk cache (128 MiB).
+pub const DEFAULT_CHANNEL_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// A cached channel payload and its server history generation stored in `__warpsync_channel_cache`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCacheEntry {
+    pub generation: String,
+    pub state: Vec<u8>,
+}
 
 /// Compact raw SQLite cell value used for zero-allocation reactive query diffing.
 #[derive(Debug, PartialEq, Eq)]
@@ -237,6 +272,24 @@ pub fn query_raw_on_conn(
         column_names,
         rows: rows_out,
     })
+}
+
+/// Reads a cached channel entry on an arbitrary `rusqlite::Connection` (including read-only WAL
+/// read-pool connections) without touching `used_at`.
+pub fn read_channel_cache_on_conn(
+    conn: &Connection,
+    channel: &str,
+) -> Result<Option<ChannelCacheEntry>, SqliteError> {
+    let mut stmt = conn.prepare_cached(SQL_CHANNEL_CACHE_SELECT)?;
+    let entry = stmt
+        .query_row(params![channel], |row| {
+            Ok(ChannelCacheEntry {
+                generation: row.get(0)?,
+                state: row.get(1)?,
+            })
+        })
+        .optional()?;
+    Ok(entry)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -680,6 +733,8 @@ pub struct SqliteClientStore {
     active_slices: HashSet<String>,
     cursors: HashMap<String, Cursor>,
     overlay: OverlayState,
+    channel_cache_max_bytes: u64,
+    last_cache_used_at: AtomicI64,
     scratch_json_bufs: Vec<Vec<u8>>,
     scratch_backup_buf: Vec<u8>,
     scratch_sql_buf: String,
@@ -763,6 +818,9 @@ impl SqliteClientStore {
             .max()
             .unwrap_or(0);
         let (active_slices, cursors, pending_requests, base_backup) = load_state_from_db(&conn)?;
+        let max_cache_used_at: i64 = conn.query_row(SQL_CHANNEL_CACHE_MAX_USED_AT, [], |row| {
+            row.get(0)
+        })?;
         let overlay = OverlayState::from_loaded(pending_requests, base_backup);
         Ok(Self {
             conn,
@@ -777,6 +835,8 @@ impl SqliteClientStore {
             active_slices,
             cursors,
             overlay,
+            channel_cache_max_bytes: DEFAULT_CHANNEL_CACHE_MAX_BYTES,
+            last_cache_used_at: AtomicI64::new(max_cache_used_at),
             scratch_json_bufs: (0..max_json_cols)
                 .map(|_| Vec::with_capacity(256))
                 .collect(),
@@ -2569,6 +2629,172 @@ impl SqliteClientStore {
         Ok((val, touched_tables))
     }
 
+    /// Returns the configured byte budget for the SQLite channel disk cache.
+    pub fn channel_cache_max_bytes(&self) -> u64 {
+        self.channel_cache_max_bytes
+    }
+
+    /// Configures the byte budget for the SQLite channel disk cache (`0` disables caching and
+    /// causes subsequent writes to clear all cached entries).
+    pub fn set_channel_cache_max_bytes(&mut self, max_bytes: u64) {
+        self.channel_cache_max_bytes = max_bytes;
+    }
+
+    fn next_cache_used_at(&self) -> i64 {
+        let now = now_ms();
+        let mut prev = self.last_cache_used_at.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = if now > prev { now } else { prev.saturating_add(1) };
+            match self.last_cache_used_at.compare_exchange_weak(
+                prev,
+                next,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    /// Reads the cached binary state and generation for `channel`, updating its `used_at`
+    /// timestamp for LRU eviction when found.
+    pub fn read_channel_cache(&self, channel: &str) -> Result<Option<ChannelCacheEntry>, SqliteError> {
+        if self.channel_cache_max_bytes == 0 {
+            return Ok(None);
+        }
+        let entry = read_channel_cache_on_conn(&self.conn, channel)?;
+        if entry.is_some() {
+            self.touch_channel_cache(channel)?;
+        }
+        Ok(entry)
+    }
+
+    /// Updates `used_at` for an existing cached channel entry (LRU touch).
+    pub fn touch_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
+        let used_at = self.next_cache_used_at();
+        let mut stmt = self.conn.prepare_cached(SQL_CHANNEL_CACHE_TOUCH)?;
+        stmt.execute(params![used_at, channel])?;
+        Ok(())
+    }
+
+    /// Writes (upserts) a channel's cached generation and binary state, enforcing the configured
+    /// `channel_cache_max_bytes` budget via metadata-only LRU eviction.
+    ///
+    /// - If `channel_cache_max_bytes == 0`, clears all cached entries and returns `Ok(())`.
+    /// - If `state.len() as u64 > channel_cache_max_bytes`, deletes any existing entry for
+    ///   `channel` without disturbing other cached entries and returns `Ok(())`.
+    pub fn write_channel_cache(
+        &self,
+        channel: &str,
+        generation: &str,
+        state: &[u8],
+    ) -> Result<(), SqliteError> {
+        if self.conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            self.write_channel_cache_in_tx(&tx, channel, generation, state)?;
+            tx.commit()?;
+            Ok(())
+        } else {
+            self.conn
+                .execute_batch("SAVEPOINT _warpsync_channel_cache_write")?;
+            match self.write_channel_cache_in_tx(&self.conn, channel, generation, state) {
+                Ok(()) => {
+                    self.conn
+                        .execute_batch("RELEASE SAVEPOINT _warpsync_channel_cache_write")?;
+                    Ok(())
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT _warpsync_channel_cache_write;
+                         RELEASE SAVEPOINT _warpsync_channel_cache_write;",
+                    );
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn write_channel_cache_in_tx(
+        &self,
+        tx: &Connection,
+        channel: &str,
+        generation: &str,
+        state: &[u8],
+    ) -> Result<(), SqliteError> {
+        let max_bytes = self.channel_cache_max_bytes;
+        if max_bytes == 0 {
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_CLEAR)?;
+            stmt.execute([])?;
+            return Ok(());
+        }
+
+        let entry_bytes = state.len() as u64;
+        if entry_bytes > max_bytes {
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+            stmt.execute(params![channel])?;
+            return Ok(());
+        }
+
+        let bytes_i64 = i64::try_from(entry_bytes).map_err(|_| {
+            SqliteError::InvalidSchema(format!(
+                "channel cache entry size {} exceeds SQLite i64 range",
+                entry_bytes
+            ))
+        })?;
+        let used_at = self.next_cache_used_at();
+        {
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_UPSERT)?;
+            stmt.execute(params![channel, generation, state, bytes_i64, used_at])?;
+        }
+
+        let total_bytes: i64 = {
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_TOTAL_BYTES)?;
+            stmt.query_row([], |row| row.get(0))?
+        };
+        let total_u64 = u64::try_from(total_bytes.max(0)).unwrap_or(0);
+        if total_u64 > max_bytes {
+            let mut excess = total_u64 - max_bytes;
+            let mut victims: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_EVICT_CANDIDATES)?;
+                let mut rows = stmt.query(params![channel])?;
+                while excess > 0 {
+                    let Some(row) = rows.next()? else {
+                        break;
+                    };
+                    let victim_channel: String = row.get(0)?;
+                    let victim_bytes: i64 = row.get(1)?;
+                    let victim_u64 = u64::try_from(victim_bytes.max(0)).unwrap_or(0);
+                    victims.push(victim_channel);
+                    excess = excess.saturating_sub(victim_u64);
+                }
+            }
+            if !victims.is_empty() {
+                let mut del_stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+                for victim in victims {
+                    del_stmt.execute(params![victim])?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Removes the cached entry for `channel`, if present.
+    pub fn remove_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
+        let mut stmt = self.conn.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+        stmt.execute(params![channel])?;
+        Ok(())
+    }
+
+    /// Removes all entries from the channel disk cache.
+    pub fn clear_channel_cache(&self) -> Result<(), SqliteError> {
+        let mut stmt = self.conn.prepare_cached(SQL_CHANNEL_CACHE_CLEAR)?;
+        stmt.execute([])?;
+        Ok(())
+    }
+
     /// Reads all currently visible rows across every table in the schema.
     pub fn read_all_rows(&self) -> Result<BTreeMap<RowKey, RowMap>, SqliteError> {
         let mut out = BTreeMap::new();
@@ -3497,6 +3723,7 @@ impl ProtectedCatalog {
         with_ascii_lower(name, |lower| {
             self.tables.contains(lower)
                 || lower.starts_with("_sync_")
+                || lower.starts_with("__warpsync_")
                 || lower.starts_with("sqlite_")
         })
     }
@@ -3507,6 +3734,8 @@ impl ProtectedCatalog {
             self.indexes.contains(lower)
                 || lower.starts_with("_sync_")
                 || lower.starts_with("idx_sync_")
+                || lower.starts_with("__warpsync_")
+                || lower.starts_with("idx_warpsync_")
         })
     }
 }
@@ -3514,7 +3743,9 @@ impl ProtectedCatalog {
 #[inline]
 fn is_internal_or_system_table(name: &str) -> bool {
     with_ascii_lower(name, |lower| {
-        lower.starts_with("_sync_") || lower.starts_with("sqlite_")
+        lower.starts_with("_sync_")
+            || lower.starts_with("__warpsync_")
+            || lower.starts_with("sqlite_")
     })
 }
 

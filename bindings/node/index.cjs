@@ -543,6 +543,50 @@ class WarpSyncClient {
   }
 
   /**
+   * Reads the cached binary state and generation for `channel` from local SQLite, touching
+   * `used_at` for LRU retention when found.
+   *
+   * @param {string} channel
+   * @returns {Promise<import('./index.d.ts').ChannelCacheEntryJs | null>}
+   */
+  readChannelCache(channel) {
+    return this._native.readChannelCache(channel);
+  }
+
+  /**
+   * Writes (upserts) a channel's cached generation and binary state into local SQLite,
+   * enforcing the configured byte budget via LRU eviction.
+   *
+   * @param {string} channel
+   * @param {string} generation
+   * @param {Buffer | Uint8Array} state
+   * @returns {Promise<void>}
+   */
+  writeChannelCache(channel, generation, state) {
+    const buf = Buffer.isBuffer(state) ? state : Buffer.from(state);
+    return this._native.writeChannelCache(channel, generation, buf);
+  }
+
+  /**
+   * Removes the cached entry for `channel` from local SQLite, if present.
+   *
+   * @param {string} channel
+   * @returns {Promise<void>}
+   */
+  removeChannelCache(channel) {
+    return this._native.removeChannelCache(channel);
+  }
+
+  /**
+   * Removes all entries from the SQLite channel disk cache.
+   *
+   * @returns {Promise<void>}
+   */
+  clearChannelCache() {
+    return this._native.clearChannelCache();
+  }
+
+  /**
    * Executes a parameterized SQL statement against co-located local (non-synced) tables
    * with authorizer protection against writes to synced or `_sync_*` tables.
    * @param {string} sql
