@@ -381,13 +381,13 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
         CREATE TABLE IF NOT EXISTS __warpsync_channel_cache (
             channel TEXT PRIMARY KEY,
             generation TEXT NOT NULL,
-            state BLOB NOT NULL,
             bytes INTEGER NOT NULL,
-            used_at INTEGER NOT NULL
+            used_at INTEGER NOT NULL,
+            state BLOB NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_warpsync_channel_cache_used_at
-            ON __warpsync_channel_cache (used_at);
+            ON __warpsync_channel_cache (used_at, channel, bytes);
         "#,
     )?;
     add_missing_pending_columns(conn)?;

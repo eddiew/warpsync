@@ -27,7 +27,7 @@ export interface ChannelClientLike {
   ): ChannelHandleLike;
   query?(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>;
   executeLocal?(sql: string, params?: unknown[]): Promise<unknown>;
-  readChannelCache?(channel: string): Promise<{ generation: string; state: Buffer } | null>;
+  readChannelCache?(channel: string): Promise<{ generation: string; state: Uint8Array } | null>;
   writeChannelCache?(channel: string, generation: string, state: Buffer | Uint8Array): Promise<void>;
   removeChannelCache?(channel: string): Promise<void>;
   clearChannelCache?(): Promise<void>;
@@ -40,7 +40,18 @@ export interface SqliteYjsCacheOptions {
 
 export declare class SqliteYjsCache {
   constructor(
-    db: { query(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>; executeLocal(sql: string, params?: unknown[]): Promise<unknown> },
+    db: {
+      query?(sql: string, params?: unknown[]): Promise<Record<string, unknown>[]>;
+      executeLocal?(sql: string, params?: unknown[]): Promise<unknown>;
+      readChannelCache?(channel: string): Promise<{ generation: string; state: Uint8Array } | null>;
+      writeChannelCache?(
+        channel: string,
+        generation: string,
+        state: Buffer | Uint8Array,
+      ): Promise<void>;
+      removeChannelCache?(channel: string): Promise<void>;
+      clearChannelCache?(): Promise<void>;
+    },
     options?: SqliteYjsCacheOptions,
   );
   ensureTable(): Promise<unknown>;

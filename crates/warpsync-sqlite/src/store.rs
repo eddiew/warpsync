@@ -15,11 +15,11 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use warpsync_protocol::{
@@ -66,13 +66,13 @@ const SQL_CHANNEL_CACHE_SELECT: &str =
 const SQL_CHANNEL_CACHE_TOUCH: &str =
     "UPDATE __warpsync_channel_cache SET used_at = ?1 WHERE channel = ?2";
 const SQL_CHANNEL_CACHE_UPSERT: &str =
-    "INSERT INTO __warpsync_channel_cache (channel, generation, state, bytes, used_at)
+    "INSERT INTO __warpsync_channel_cache (channel, generation, bytes, used_at, state)
      VALUES (?1, ?2, ?3, ?4, ?5)
      ON CONFLICT(channel) DO UPDATE SET
          generation = excluded.generation,
-         state = excluded.state,
          bytes = excluded.bytes,
-         used_at = excluded.used_at";
+         used_at = excluded.used_at,
+         state = excluded.state";
 const SQL_CHANNEL_CACHE_DELETE: &str =
     "DELETE FROM __warpsync_channel_cache WHERE channel = ?1";
 const SQL_CHANNEL_CACHE_CLEAR: &str = "DELETE FROM __warpsync_channel_cache";
@@ -734,7 +734,7 @@ pub struct SqliteClientStore {
     cursors: HashMap<String, Cursor>,
     overlay: OverlayState,
     channel_cache_max_bytes: u64,
-    last_cache_used_at: AtomicI64,
+    last_cache_used_at: Cell<i64>,
     scratch_json_bufs: Vec<Vec<u8>>,
     scratch_backup_buf: Vec<u8>,
     scratch_sql_buf: String,
@@ -769,7 +769,8 @@ impl SqliteClientStore {
              PRAGMA busy_timeout = 10000;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -65536;
-             PRAGMA mmap_size = 268435456;",
+             PRAGMA mmap_size = 268435456;
+             PRAGMA secure_delete = FAST;",
         )?;
         apply_schema_sliced(&conn, &schema, slice_tables.as_ref())?;
         Self::from_initialized_conn(conn, schema, slice_tables)
@@ -798,7 +799,8 @@ impl SqliteClientStore {
         conn.execute_batch(
             "PRAGMA busy_timeout = 10000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -65536;",
+             PRAGMA cache_size = -65536;
+             PRAGMA secure_delete = FAST;",
         )?;
         apply_schema_sliced(&conn, &schema, slice_tables.as_ref())?;
         Self::from_initialized_conn(conn, schema, slice_tables)
@@ -836,7 +838,7 @@ impl SqliteClientStore {
             cursors,
             overlay,
             channel_cache_max_bytes: DEFAULT_CHANNEL_CACHE_MAX_BYTES,
-            last_cache_used_at: AtomicI64::new(max_cache_used_at),
+            last_cache_used_at: Cell::new(max_cache_used_at),
             scratch_json_bufs: (0..max_json_cols)
                 .map(|_| Vec::with_capacity(256))
                 .collect(),
@@ -2635,26 +2637,24 @@ impl SqliteClientStore {
     }
 
     /// Configures the byte budget for the SQLite channel disk cache (`0` disables caching and
-    /// causes subsequent writes to clear all cached entries).
+    /// clears any existing cached entries).
     pub fn set_channel_cache_max_bytes(&mut self, max_bytes: u64) {
         self.channel_cache_max_bytes = max_bytes;
+        if max_bytes == 0 {
+            let _ = self.clear_channel_cache();
+        }
     }
 
     fn next_cache_used_at(&self) -> i64 {
         let now = now_ms();
-        let mut prev = self.last_cache_used_at.load(AtomicOrdering::Relaxed);
-        loop {
-            let next = if now > prev { now } else { prev.saturating_add(1) };
-            match self.last_cache_used_at.compare_exchange_weak(
-                prev,
-                next,
-                AtomicOrdering::SeqCst,
-                AtomicOrdering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(actual) => prev = actual,
-            }
-        }
+        let prev = self.last_cache_used_at.get();
+        let next = if now > prev {
+            now
+        } else {
+            prev.saturating_add(1)
+        };
+        self.last_cache_used_at.set(next);
+        next
     }
 
     /// Reads the cached binary state and generation for `channel`, updating its `used_at`
@@ -2681,7 +2681,8 @@ impl SqliteClientStore {
     /// Writes (upserts) a channel's cached generation and binary state, enforcing the configured
     /// `channel_cache_max_bytes` budget via metadata-only LRU eviction.
     ///
-    /// - If `channel_cache_max_bytes == 0`, clears all cached entries and returns `Ok(())`.
+    /// - If `channel_cache_max_bytes == 0`, returns `Ok(())` immediately without starting a write
+    ///   transaction.
     /// - If `state.len() as u64 > channel_cache_max_bytes`, deletes any existing entry for
     ///   `channel` without disturbing other cached entries and returns `Ok(())`.
     pub fn write_channel_cache(
@@ -2690,6 +2691,9 @@ impl SqliteClientStore {
         generation: &str,
         state: &[u8],
     ) -> Result<(), SqliteError> {
+        if self.channel_cache_max_bytes == 0 {
+            return Ok(());
+        }
         if self.conn.is_autocommit() {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             self.write_channel_cache_in_tx(&tx, channel, generation, state)?;
@@ -2723,12 +2727,6 @@ impl SqliteClientStore {
         state: &[u8],
     ) -> Result<(), SqliteError> {
         let max_bytes = self.channel_cache_max_bytes;
-        if max_bytes == 0 {
-            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_CLEAR)?;
-            stmt.execute([])?;
-            return Ok(());
-        }
-
         let entry_bytes = state.len() as u64;
         if entry_bytes > max_bytes {
             let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
@@ -2745,7 +2743,7 @@ impl SqliteClientStore {
         let used_at = self.next_cache_used_at();
         {
             let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_UPSERT)?;
-            stmt.execute(params![channel, generation, state, bytes_i64, used_at])?;
+            stmt.execute(params![channel, generation, bytes_i64, used_at, state])?;
         }
 
         let total_bytes: i64 = {

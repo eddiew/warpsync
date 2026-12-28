@@ -185,7 +185,7 @@ export interface LocalWriteResult {
   touchedTables: string[];
 }
 
-export interface ChannelCacheEntryJs {
+export interface ChannelCacheEntry {
   generation: string;
   state: Buffer;
 }
@@ -309,7 +309,7 @@ export declare class NativeWarpSyncClient {
     callback: (event: ChannelEvent) => void,
   ): NativeChannelHandle;
   sendChannelBinary(channel: string, kind: number, payload: Buffer): void;
-  readChannelCache(channel: string): Promise<ChannelCacheEntryJs | null>;
+  readChannelCache(channel: string): Promise<ChannelCacheEntry | null>;
   writeChannelCache(channel: string, generation: string, state: Buffer): Promise<void>;
   removeChannelCache(channel: string): Promise<void>;
   clearChannelCache(): Promise<void>;
@@ -383,7 +383,7 @@ export declare class WarpSyncClient {
     callback: (event: ChannelEvent) => void,
   ): NativeChannelHandle;
   sendChannelBinary(channel: string, kind: number, payload: Buffer | Uint8Array): void;
-  readChannelCache(channel: string): Promise<ChannelCacheEntryJs | null>;
+  readChannelCache(channel: string): Promise<ChannelCacheEntry | null>;
   writeChannelCache(
     channel: string,
     generation: string,

@@ -1274,6 +1274,16 @@ impl ChannelManager {
         }
     }
 
+    fn resolve_channel_name(
+        &self,
+        channel: Option<&str>,
+        channel_id: Option<ChannelId>,
+    ) -> Option<String> {
+        channel
+            .map(ToOwned::to_owned)
+            .or_else(|| channel_id.and_then(|id| self.by_id.get(&id).cloned()))
+    }
+
     fn on_error(
         &mut self,
         channel: Option<String>,
@@ -1430,14 +1440,27 @@ fn release_channel_handle(inner: &ClientInner, channel: &str, handle_id: u64) {
 struct SqliteActor {
     reactive: ReactiveSqliteClient,
     settled_requests: Arc<SettledRequestTracker>,
+    revoked_channels: Arc<StdMutex<HashSet<String>>>,
 }
 
 impl SqliteActor {
-    fn new(reactive: ReactiveSqliteClient, settled_requests: Arc<SettledRequestTracker>) -> Self {
+    fn new(
+        reactive: ReactiveSqliteClient,
+        settled_requests: Arc<SettledRequestTracker>,
+        revoked_channels: Arc<StdMutex<HashSet<String>>>,
+    ) -> Self {
         Self {
             reactive,
             settled_requests,
+            revoked_channels,
         }
+    }
+
+    fn is_channel_revoked(&self, channel: &str) -> bool {
+        self.revoked_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(channel)
     }
 
     fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
@@ -1809,14 +1832,19 @@ impl SqliteActor {
                     let _ = reply.send(res);
                 }
                 ActorCmd::ReadChannelCache { channel, reply } => {
-                    let res = self
-                        .reactive
-                        .read_channel_cache(&channel)
-                        .map_err(ClientError::from);
+                    let res = if self.is_channel_revoked(&channel) {
+                        Ok(None)
+                    } else {
+                        self.reactive
+                            .read_channel_cache(&channel)
+                            .map_err(ClientError::from)
+                    };
                     let _ = reply.send(res);
                 }
                 ActorCmd::TouchChannelCache { channel } => {
-                    let _ = self.reactive.touch_channel_cache(&channel);
+                    if !self.is_channel_revoked(&channel) {
+                        let _ = self.reactive.touch_channel_cache(&channel);
+                    }
                 }
                 ActorCmd::WriteChannelCache {
                     channel,
@@ -1824,10 +1852,13 @@ impl SqliteActor {
                     state,
                     reply,
                 } => {
-                    let res = self
-                        .reactive
-                        .write_channel_cache(&channel, &generation, &state)
-                        .map_err(ClientError::from);
+                    let res = if self.is_channel_revoked(&channel) {
+                        Ok(())
+                    } else {
+                        self.reactive
+                            .write_channel_cache(&channel, &generation, &state)
+                            .map_err(ClientError::from)
+                    };
                     let _ = reply.send(res);
                 }
                 ActorCmd::RemoveChannelCache { channel, reply } => {
@@ -2454,6 +2485,7 @@ struct ClientInner {
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     read_pool: Option<Arc<ReadPool>>,
     channel_cache_max_bytes: u64,
+    revoked_channels: Arc<StdMutex<HashSet<String>>>,
     state: StdMutex<ClientState>,
     lifecycle_lock: AsyncMutex<()>,
     slice_manager: Arc<StdMutex<SliceManager>>,
@@ -2538,6 +2570,8 @@ impl WarpSyncClient {
     pub async fn open_local(config: LocalClientConfig) -> Result<Self, ClientError> {
         let settled_requests = Arc::new(SettledRequestTracker::new());
         let actor_settled_requests = Arc::clone(&settled_requests);
+        let revoked_channels = Arc::new(StdMutex::new(HashSet::new()));
+        let actor_revoked_channels = Arc::clone(&revoked_channels);
         let (actor_tx, actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
         let (init_tx, init_rx) = oneshot::channel::<Result<usize, ClientError>>();
 
@@ -2590,7 +2624,8 @@ impl WarpSyncClient {
                 };
                 let reactive = ReactiveSqliteClient::new(store);
                 let _ = init_tx.send(Ok(initial_pending));
-                SqliteActor::new(reactive, actor_settled_requests).run(actor_rx);
+                SqliteActor::new(reactive, actor_settled_requests, actor_revoked_channels)
+                    .run(actor_rx);
             })
             .map_err(|err| {
                 ClientError::Transport(format!("failed to spawn sqlite actor thread: {err}"))
@@ -2665,6 +2700,7 @@ impl WarpSyncClient {
                 actor_tx,
                 read_pool,
                 channel_cache_max_bytes,
+                revoked_channels,
                 state: StdMutex::new(ClientState::LocalOnly),
                 lifecycle_lock: AsyncMutex::new(()),
                 slice_manager,
@@ -2716,6 +2752,7 @@ impl WarpSyncClient {
             actor_tx: self.inner.actor_tx.clone(),
             slice_manager: Arc::clone(&self.inner.slice_manager),
             channel_manager: Arc::clone(&self.inner.channel_manager),
+            revoked_channels: Arc::clone(&self.inner.revoked_channels),
             status_tx: self.inner.status_tx.clone(),
             stop: StopSignal {
                 session_stop: stop_rx,
@@ -3492,6 +3529,15 @@ impl WarpSyncClient {
         if self.inner.channel_cache_max_bytes == 0 {
             return Ok(None);
         }
+        if self
+            .inner
+            .revoked_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(channel)
+        {
+            return Ok(None);
+        }
         if let Some(pool) = &self.inner.read_pool {
             let pooled = pool.checkout().await?;
             let channel_owned = channel.to_string();
@@ -3502,6 +3548,15 @@ impl WarpSyncClient {
             .map_err(|err| {
                 ClientError::Transport(format!("channel cache read pool task failed: {err}"))
             })??;
+            if self
+                .inner
+                .revoked_channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(channel)
+            {
+                return Ok(None);
+            }
             if entry.is_some() {
                 let _ = self.inner.actor_tx.send(ActorCmd::TouchChannelCache {
                     channel: channel.to_string(),
@@ -3519,17 +3574,32 @@ impl WarpSyncClient {
 
     /// Writes (upserts) `channel`'s cached generation and binary state into SQLite, enforcing the
     /// configured `channel_cache_max_bytes` LRU budget.
+    ///
+    /// Silently drops writes for channels currently marked revoked until a subsequent
+    /// `ChannelJoined` restores access.
     pub async fn write_channel_cache(
         &self,
         channel: &str,
         generation: &str,
-        state: &[u8],
+        state: impl Into<Vec<u8>>,
     ) -> Result<(), ClientError> {
+        if self.inner.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        if self
+            .inner
+            .revoked_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(channel)
+        {
+            return Ok(());
+        }
         let (reply, rx) = oneshot::channel();
         self.send_actor(ActorCmd::WriteChannelCache {
             channel: channel.to_string(),
             generation: generation.to_string(),
-            state: state.to_vec(),
+            state: state.into(),
             reply,
         })?;
         rx.await.map_err(|_| ClientError::Closed)?
@@ -4007,9 +4077,50 @@ struct SupervisorContext {
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     slice_manager: Arc<StdMutex<SliceManager>>,
     channel_manager: Arc<StdMutex<ChannelManager>>,
+    revoked_channels: Arc<StdMutex<HashSet<String>>>,
     status_tx: watch::Sender<SyncStatus>,
     stop: StopSignal,
     control_rx: mpsc::UnboundedReceiver<SupervisorControl>,
+}
+
+async fn remove_channel_cache_from_actor(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    channel: &str,
+    reason: &str,
+) {
+    let (reply, rx) = oneshot::channel();
+    if actor_tx
+        .send(ActorCmd::RemoveChannelCache {
+            channel: channel.to_string(),
+            reply,
+        })
+        .is_err()
+    {
+        tracing::warn!(
+            channel = %channel,
+            reason = %reason,
+            "failed to dispatch channel cache removal: sqlite actor closed"
+        );
+        return;
+    }
+    match rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                channel = %channel,
+                reason = %reason,
+                error = %err,
+                "failed to remove channel cache entry"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                channel = %channel,
+                reason = %reason,
+                "channel cache removal reply dropped"
+            );
+        }
+    }
 }
 
 enum SessionOutcome {
@@ -4595,6 +4706,10 @@ async fn run_session(
                                 channel_id,
                                 meta,
                             } => {
+                                ctx.revoked_channels
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .remove(&channel);
                                 let reply = ctx
                                     .channel_manager
                                     .lock()
@@ -4620,17 +4735,16 @@ async fn run_session(
                                 channel_id,
                                 reason,
                             } => {
-                                let (reply, rx) = oneshot::channel();
-                                if ctx
-                                    .actor_tx
-                                    .send(ActorCmd::RemoveChannelCache {
-                                        channel: channel.clone(),
-                                        reply,
-                                    })
-                                    .is_ok()
-                                {
-                                    let _ = rx.await;
-                                }
+                                ctx.revoked_channels
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .insert(channel.clone());
+                                remove_channel_cache_from_actor(
+                                    &ctx.actor_tx,
+                                    &channel,
+                                    "channel_revoked",
+                                )
+                                .await;
                                 ctx.channel_manager
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
@@ -4644,6 +4758,36 @@ async fn run_session(
                                 message,
                                 meta,
                             } => {
+                                let resolved_name = ctx
+                                    .channel_manager
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .resolve_channel_name(channel.as_deref(), channel_id);
+                                if let Some(ref name) = resolved_name {
+                                    match code.as_str() {
+                                        "forbidden" | "unknown_channel" => {
+                                            ctx.revoked_channels
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .insert(name.clone());
+                                            remove_channel_cache_from_actor(
+                                                &ctx.actor_tx,
+                                                name,
+                                                &code,
+                                            )
+                                            .await;
+                                        }
+                                        "stale_generation" => {
+                                            remove_channel_cache_from_actor(
+                                                &ctx.actor_tx,
+                                                name,
+                                                "stale_generation",
+                                            )
+                                            .await;
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 ctx.channel_manager
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
@@ -4651,6 +4795,18 @@ async fn run_session(
                                 continue;
                             }
                             other => {
+                                if let ServerFrame::SliceRevoked { ref slice } = other {
+                                    ctx.revoked_channels
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .insert(slice.0.clone());
+                                    remove_channel_cache_from_actor(
+                                        &ctx.actor_tx,
+                                        &slice.0,
+                                        "slice_revoked",
+                                    )
+                                    .await;
+                                }
                                 let outcome = handle_server_frame(
                                     other,
                                     &ctx.actor_tx,

@@ -97,13 +97,15 @@ pub struct ChannelCacheEntryJs {
     pub state: Buffer,
 }
 
+const MAX_SAFE_JS_INTEGER: f64 = 9_007_199_254_740_991.0;
+
 fn parse_channel_cache_max_bytes(val: Option<f64>) -> napi::Result<Option<u64>> {
     match val {
         None => Ok(None),
         Some(n) => {
-            if !n.is_finite() || n < 0.0 || n > (u64::MAX as f64) {
+            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > MAX_SAFE_JS_INTEGER {
                 return Err(napi::Error::from_reason(format!(
-                    "channelCacheMaxBytes must be a finite non-negative number, got {n}"
+                    "channelCacheMaxBytes must be a non-negative safe integer, got {n}"
                 )));
             }
             Ok(Some(n as u64))
@@ -1529,17 +1531,31 @@ impl NativeWarpSyncClient {
 
     /// Writes (upserts) a channel's cached generation and binary state into local SQLite,
     /// enforcing the configured byte budget via LRU eviction.
-    #[napi]
-    pub async fn write_channel_cache(
+    ///
+    /// Copies `state` synchronously on the JS thread before handing off to Tokio so caller
+    /// mutations to the backing `ArrayBuffer` cannot race with the async write.
+    #[napi(
+        ts_args_type = "channel: string, generation: string, state: Buffer",
+        ts_return_type = "Promise<void>"
+    )]
+    pub fn write_channel_cache(
         &self,
+        env: Env,
         channel: String,
         generation: String,
         state: Buffer,
-    ) -> napi::Result<()> {
-        self.client
-            .write_channel_cache(&channel, &generation, state.as_ref())
-            .await
-            .map_err(client_err)
+    ) -> napi::Result<JsObject> {
+        let bytes = state.as_ref().to_vec();
+        let client = self.client.clone();
+        env.execute_tokio_future(
+            async move {
+                client
+                    .write_channel_cache(&channel, &generation, bytes)
+                    .await
+                    .map_err(client_err)
+            },
+            |&mut env, ()| env.get_undefined(),
+        )
     }
 
     /// Removes the cached entry for `channel` from local SQLite, if present.

@@ -53,10 +53,8 @@ import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import Collaboration from '@tiptap/extension-collaboration';
 import CollaborationCursor from '@tiptap/extension-collaboration-cursor';
-import { SqliteYjsCache, WarpSyncYjsProvider } from '@warpsync/yjs';
+import { WarpSyncYjsProvider } from '@warpsync/yjs';
 import type { WarpSyncClient } from '@warpsync/node';
-
-const yjsCache = new SqliteYjsCache(client); // _warpsync_yjs_cache, 256 MiB LRU
 
 export function openDoc(
   client: WarpSyncClient,
@@ -68,6 +66,9 @@ export function openDoc(
   const ydoc = new Y.Doc();
   const awareness = new Awareness(ydoc);
 
+  // Uses WarpSync's native SQLite channel cache (__warpsync_channel_cache, 128 MiB LRU default)
+  // automatically when client exposes readChannelCache/writeChannelCache/removeChannelCache.
+  // Pass `cache: null` to disable caching, or `new SqliteYjsCache(client, { tableName })` for a custom table.
   const provider = new WarpSyncYjsProvider({
     client,
     channel: `doc:${docId}`,
@@ -76,7 +77,6 @@ export function openDoc(
     awareness,
     encodeAwarenessUpdate,
     applyAwarenessUpdate,
-    cache: yjsCache,
   });
 
   const editor = new Editor({
@@ -88,7 +88,7 @@ export function openDoc(
   });
 
   function cleanup() {
-    provider.destroy(); // flushes final snapshot to SqliteYjsCache
+    provider.destroy(); // flushes final snapshot to the channel cache (skipped if revoked)
     editor.destroy();
     awareness.destroy();
     ydoc.destroy();
@@ -103,8 +103,9 @@ export function openDoc(
 }
 ```
 
-- **Offline:** Opens from `SqliteYjsCache` (`'cached'`), persists offline edits on a 1s debounce, and merges diffs via `SyncStep1`/`SyncStep2` on reconnect.
-- **Reset:** If the server doc was deleted and recreated, `'staleGeneration'` fires and the stale cache row is cleared. Clear on sign-out via `yjsCache.clearPrefix('doc:')`.
+- **Native SQLite channel cache:** Desktop (N-API) and mobile (UniFFI) clients share the built-in `__warpsync_channel_cache` table (`readChannelCache` / `writeChannelCache` / `removeChannelCache` / `clearChannelCache`, configurable via `channelCacheMaxBytes`, default 128 MiB LRU). `WarpSyncYjsProvider` uses it automatically when available (`SqliteYjsCache` remains as a fallback for older clients or custom `tableName`).
+- **Offline:** Opens from SQLite (`'cached'`), persists offline edits on a 1s debounce, and merges diffs via `SyncStep1`/`SyncStep2` on reconnect.
+- **Revocation & reset:** Channel/slice revocations and terminal access errors (`forbidden`, `unknown_channel`) immediately delete the cached entry on disk and block stale flushes; `'staleGeneration'` clears the stale cache row so the client can resync cleanly. Clear everything on sign-out via `client.clearChannelCache()`.
 
 ## 3. Server HTTP API & Webhooks
 

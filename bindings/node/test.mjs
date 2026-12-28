@@ -1639,6 +1639,108 @@ async function main() {
     } finally {
       await v02Client.shutdown();
     }
+
+    // =========================================================================
+    // Native SQLite channel disk cache (LRU, persistence, zero-copy safety, validation)
+    // =========================================================================
+    console.log('[e2e] verifying native SQLite channel disk cache...');
+    const chCacheDbPath = path.join(tmpRoot, 'channel-cache-e2e.sqlite');
+    const chCacheSchema = {
+      tables: [
+        {
+          name: 'items',
+          columns: [{ name: 'title', col_type: 'Text', nullable: false }],
+          indexes: [],
+        },
+      ],
+    };
+
+    const cc1 = await WarpSyncClient.openLocal({
+      dbPath: chCacheDbPath,
+      schema: chCacheSchema,
+      channelCacheMaxBytes: 200,
+    });
+    try {
+      assert.equal(await cc1.readChannelCache('doc:a'), null);
+
+      const bufA = Buffer.alloc(80, 0xaa);
+      const bufB = Buffer.alloc(80, 0xbb);
+      // Test Uint8Array subarray with non-zero byteOffset AND immediate mutation after call
+      // to verify synchronous JS-thread copy before Tokio handoff.
+      const backing = new Uint8Array(100).fill(0xcc);
+      const subC = backing.subarray(10, 90); // 80 bytes at offset 10
+
+      await cc1.writeChannelCache('doc:a', 'gen-1', bufA);
+      await cc1.writeChannelCache('doc:b', 'gen-1', bufB);
+
+      // Touch doc:a via read so doc:b becomes the LRU victim.
+      const gotA = await cc1.readChannelCache('doc:a');
+      assert.equal(gotA.generation, 'gen-1');
+      assert.ok(Buffer.isBuffer(gotA.state));
+      assert.deepEqual(gotA.state, bufA);
+
+      // Kick off write with subarray and immediately overwrite backing buffer synchronously!
+      const writeCPromise = cc1.writeChannelCache('doc:c', 'gen-2', subC);
+      backing.fill(0x00);
+      await writeCPromise;
+
+      // doc:b must be evicted; doc:a and doc:c (with original 0xcc bytes!) must remain.
+      assert.equal(await cc1.readChannelCache('doc:b'), null);
+      assert.deepEqual((await cc1.readChannelCache('doc:a')).state, bufA);
+      const gotC = await cc1.readChannelCache('doc:c');
+      assert.equal(gotC.generation, 'gen-2');
+      assert.deepEqual(gotC.state, Buffer.alloc(80, 0xcc));
+
+      // Oversized entry deletes only itself without wiping doc:c.
+      await cc1.writeChannelCache('doc:a', 'gen-3', Buffer.alloc(201, 0xff));
+      assert.equal(await cc1.readChannelCache('doc:a'), null);
+      assert.deepEqual((await cc1.readChannelCache('doc:c')).state, Buffer.alloc(80, 0xcc));
+    } finally {
+      await cc1.shutdown();
+    }
+
+    // Reopen and verify persistence, removeChannelCache, and clearChannelCache.
+    const cc2 = await WarpSyncClient.openLocal({
+      dbPath: chCacheDbPath,
+      schema: chCacheSchema,
+    });
+    try {
+      const persisted = await cc2.readChannelCache('doc:c');
+      assert.equal(persisted.generation, 'gen-2');
+      assert.deepEqual(persisted.state, Buffer.alloc(80, 0xcc));
+
+      await cc2.removeChannelCache('doc:c');
+      assert.equal(await cc2.readChannelCache('doc:c'), null);
+
+      await cc2.writeChannelCache('doc:x', 'g1', Buffer.from([0, 1, 2, 255]));
+      await cc2.clearChannelCache();
+      assert.equal(await cc2.readChannelCache('doc:x'), null);
+    } finally {
+      await cc2.shutdown();
+    }
+
+    // channelCacheMaxBytes: 0 disables writes and clears existing entries on open.
+    const cc3 = await WarpSyncClient.openLocal({
+      dbPath: chCacheDbPath,
+      schema: chCacheSchema,
+      channelCacheMaxBytes: 0,
+    });
+    try {
+      await cc3.writeChannelCache('doc:z', 'g1', Buffer.from('disabled'));
+      assert.equal(await cc3.readChannelCache('doc:z'), null);
+    } finally {
+      await cc3.shutdown();
+    }
+
+    // Invalid channelCacheMaxBytes values (non-integer, negative, > MAX_SAFE_INTEGER) reject.
+    for (const bad of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
+      await assert.rejects(
+        () => WarpSyncClient.openLocal({ schema: chCacheSchema, channelCacheMaxBytes: bad }),
+        /channelCacheMaxBytes/,
+        `expected channelCacheMaxBytes=${bad} to reject`,
+      );
+    }
+    console.log('[e2e] native SQLite channel disk cache — PASS');
   } finally {
     if (unsub) {
       try {

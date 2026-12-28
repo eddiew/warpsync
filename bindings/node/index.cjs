@@ -547,7 +547,7 @@ class WarpSyncClient {
    * `used_at` for LRU retention when found.
    *
    * @param {string} channel
-   * @returns {Promise<import('./index.d.ts').ChannelCacheEntryJs | null>}
+   * @returns {Promise<import('./index.d.ts').ChannelCacheEntry | null>}
    */
   readChannelCache(channel) {
     return this._native.readChannelCache(channel);
@@ -563,7 +563,11 @@ class WarpSyncClient {
    * @returns {Promise<void>}
    */
   writeChannelCache(channel, generation, state) {
-    const buf = Buffer.isBuffer(state) ? state : Buffer.from(state);
+    const buf = Buffer.isBuffer(state)
+      ? state
+      : state instanceof Uint8Array
+        ? Buffer.from(state.buffer, state.byteOffset, state.byteLength)
+        : Buffer.from(state);
     return this._native.writeChannelCache(channel, generation, buf);
   }
 

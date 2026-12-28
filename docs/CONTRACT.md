@@ -92,7 +92,8 @@ WarpSync splits projection cleanly between server and client so each side does o
 
 - **Raw typed tables:** Synced rows live directly in declared typed SQLite tables (`TEXT`, `INTEGER`, `REAL`, `BOOLEAN`, `JSON_TEXT`, `BLOB`) with secondary indexes. `apply_schema_sliced` migrates schemas safely without losing unaffected slices.
 - **Column aliasing:** Columns accept an optional `source_name` so local SQLite column names can differ from wire names while table names match the server's `target_table` 1:1.
-- **Co-located local tables & FTS5:** `execute_local` runs caller SQL inside the same SQLite database behind a SQLite authorizer that blocks direct writes to synced tables and `_sync_*` metadata while allowing local tables, caches, and FTS5 indexes.
+- **Co-located local tables & FTS5:** `execute_local` runs caller SQL inside the same SQLite database behind a SQLite authorizer that blocks direct writes to synced tables, `_sync_*` metadata, and `__warpsync_*` internal tables (plus `idx_sync_*` / `idx_warpsync_*` reserved indexes) while allowing local tables, caches, and FTS5 indexes.
+- **Native channel disk cache:** Binary channel snapshots (such as Yjs document states) are stored in the internal `__warpsync_channel_cache` table with a configurable LRU byte budget (`channel_cache_max_bytes`, default 128 MiB; `0` disables caching), `PRAGMA secure_delete = FAST` for overflow page zeroing, and automatic removal on channel/slice revocation or terminal access errors.
 - **Reactive updates:** Applications can watch specific queries or subscribe to batched dirty-table notifications via `subscribe_tables`.
 
 ## 9. Optimistic Overlay (Zero-Style)

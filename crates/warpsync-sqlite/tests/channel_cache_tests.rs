@@ -233,3 +233,78 @@ fn internal_channel_cache_table_is_protected_from_local_sql_and_schema() {
     )]);
     assert!(validate_schema(&bad_schema).is_err());
 }
+
+#[test]
+fn channel_cache_uses_covering_index_blob_last_and_secure_delete_fast() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("plan_check.sqlite");
+    let store = SqliteClientStore::open(&db_path, simple_schema()).unwrap();
+
+    // Verify PRAGMA secure_delete = FAST (SQLite returns 2 for FAST).
+    let secure_delete: i64 = store
+        .connection()
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(secure_delete, 2, "expected PRAGMA secure_delete = FAST (2)");
+
+    // Verify column order places `state` BLOB last.
+    let col_names: Vec<String> = {
+        let mut stmt = store
+            .connection()
+            .prepare("PRAGMA table_info('__warpsync_channel_cache')")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        col_names,
+        vec!["channel", "generation", "bytes", "used_at", "state"]
+    );
+
+    // Verify SUM(bytes) uses idx_warpsync_channel_cache_used_at as a covering index.
+    let sum_plan: Vec<String> = {
+        let mut stmt = store
+            .connection()
+            .prepare("EXPLAIN QUERY PLAN SELECT COALESCE(SUM(bytes), 0) FROM __warpsync_channel_cache")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(
+        sum_plan.iter().any(|detail| {
+            detail.contains("COVERING INDEX") && detail.contains("idx_warpsync_channel_cache_used_at")
+        }),
+        "expected SUM(bytes) to use covering index, got plan: {sum_plan:?}"
+    );
+
+    // Verify eviction query uses idx_warpsync_channel_cache_used_at as a covering index with no temp sort.
+    let evict_plan: Vec<String> = {
+        let mut stmt = store
+            .connection()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT channel, bytes FROM __warpsync_channel_cache
+                 WHERE channel != ?1
+                 ORDER BY used_at ASC, channel ASC",
+            )
+            .unwrap();
+        stmt.query_map(["doc:keep"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(
+        evict_plan.iter().any(|detail| {
+            detail.contains("COVERING INDEX") && detail.contains("idx_warpsync_channel_cache_used_at")
+        }),
+        "expected eviction scan to use covering index, got plan: {evict_plan:?}"
+    );
+    assert!(
+        !evict_plan.iter().any(|detail| detail.contains("TEMP B-TREE")),
+        "expected eviction scan to avoid TEMP B-TREE sort, got plan: {evict_plan:?}"
+    );
+}

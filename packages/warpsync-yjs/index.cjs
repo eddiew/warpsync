@@ -36,23 +36,62 @@ function validateTableName(name) {
   return name;
 }
 
+function hasNativeChannelCache(client) {
+  return (
+    client != null &&
+    typeof client.readChannelCache === 'function' &&
+    typeof client.writeChannelCache === 'function' &&
+    typeof client.removeChannelCache === 'function'
+  );
+}
+
+function createNativeChannelCacheAdapter(client) {
+  return {
+    async read(docKey) {
+      const entry = await client.readChannelCache(docKey);
+      if (!entry || typeof entry.generation !== 'string' || !entry.state) return null;
+      return {
+        generation: entry.generation,
+        state: toUint8Array(entry.state),
+      };
+    },
+    async write(docKey, generation, state) {
+      await client.writeChannelCache(docKey, generation, toUint8Array(state));
+    },
+    async remove(docKey) {
+      await client.removeChannelCache(docKey);
+    },
+  };
+}
+
 /**
- * Optional local SQLite persistence helper storing Yjs snapshots + generations inside WarpSync's
+ * Local SQLite persistence helper storing Yjs snapshots + generations inside WarpSync's
  * co-located local SQLite database (no IndexedDB, works identically on desktop and mobile).
+ *
+ * When `db` exposes WarpSync's native channel cache methods (`readChannelCache` /
+ * `writeChannelCache` / `removeChannelCache`) and no custom `tableName` is provided, all
+ * operations delegate directly to the native SQLite `__warpsync_channel_cache` table.
  */
 class SqliteYjsCache {
   /**
-   * @param {{ query: Function, executeLocal: Function }} db
+   * @param {{ query?: Function, executeLocal?: Function, readChannelCache?: Function, writeChannelCache?: Function, removeChannelCache?: Function, clearChannelCache?: Function }} db
    * @param {{ tableName?: string, maxBytes?: number }} [options]
    */
   constructor(db, options = {}) {
     this._db = db;
+    this._native =
+      !options.tableName && hasNativeChannelCache(db)
+        ? createNativeChannelCacheAdapter(db)
+        : null;
     this._table = validateTableName(options.tableName ?? DEFAULT_CACHE_TABLE);
     this._maxBytes = options.maxBytes ?? DEFAULT_MAX_CACHE_BYTES;
     this._initPromise = null;
   }
 
   ensureTable() {
+    if (this._native) {
+      return Promise.resolve();
+    }
     if (!this._initPromise) {
       this._initPromise = this._db.executeLocal(
         `CREATE TABLE IF NOT EXISTS "${this._table}" (
@@ -73,6 +112,9 @@ class SqliteYjsCache {
    * @returns {Promise<{ generation: string, state: Uint8Array } | null>}
    */
   async read(docKey) {
+    if (this._native) {
+      return this._native.read(docKey);
+    }
     await this.ensureTable();
     const rows = await this._db.query(
       `SELECT generation, state_b64 FROM "${this._table}" WHERE doc_key = ? LIMIT 1`,
@@ -99,6 +141,10 @@ class SqliteYjsCache {
    * @param {Uint8Array} state
    */
   async write(docKey, generation, state) {
+    if (this._native) {
+      await this._native.write(docKey, generation, state);
+      return;
+    }
     await this.ensureTable();
     const stateB64 = toBase64(state);
     await this._db.executeLocal(
@@ -115,11 +161,21 @@ class SqliteYjsCache {
   }
 
   async remove(docKey) {
+    if (this._native) {
+      await this._native.remove(docKey);
+      return;
+    }
     await this.ensureTable();
     await this._db.executeLocal(`DELETE FROM "${this._table}" WHERE doc_key = ?`, [docKey]);
   }
 
   async clearPrefix(prefix) {
+    if (this._native) {
+      if (typeof this._db.clearChannelCache === 'function') {
+        await this._db.clearChannelCache();
+      }
+      return;
+    }
     await this.ensureTable();
     await this._db.executeLocal(`DELETE FROM "${this._table}" WHERE doc_key LIKE ?`, [
       `${prefix}%`,
@@ -173,7 +229,12 @@ class WarpSyncYjsProvider {
     this.awareness = options.awareness ?? null;
     this._encodeAwarenessUpdate = options.encodeAwarenessUpdate ?? null;
     this._applyAwarenessUpdate = options.applyAwarenessUpdate ?? null;
-    this._cache = options.cache ?? null;
+    this._cache =
+      options.cache === undefined
+        ? hasNativeChannelCache(options.client)
+          ? createNativeChannelCacheAdapter(options.client)
+          : null
+        : options.cache;
     this._cacheKey = options.cacheKey ?? options.channel;
     this._cacheWriteDelayMs = options.cacheWriteDelayMs ?? DEFAULT_CACHE_WRITE_DELAY_MS;
 
@@ -184,11 +245,12 @@ class WarpSyncYjsProvider {
 
     this._handle = null;
     this._destroyed = false;
+    this._revoked = false;
     this._cacheTimer = null;
     this._listeners = new Map();
 
     this._onDocUpdate = (update, origin) => {
-      if (this._destroyed || origin === this || origin === CACHE_ORIGIN) return;
+      if (this._destroyed || this._revoked || origin === this || origin === CACHE_ORIGIN) return;
       this._scheduleCacheWrite();
       if (this._handle && this.connected) {
         try {
@@ -294,6 +356,7 @@ class WarpSyncYjsProvider {
     switch (event.type) {
       case 'joined': {
         this.connected = true;
+        this._revoked = false;
         if (event.meta && typeof event.meta.generation === 'string') {
           this.generation = event.meta.generation;
         }
@@ -348,9 +411,13 @@ class WarpSyncYjsProvider {
       case 'error': {
         this.connected = false;
         if (event.code === 'stale_generation') {
-          // Server history generation changed: drop local cache and notify caller so it can
-          // recreate a fresh Y.Doc without merging divergent histories.
+          // Server history generation changed: cancel pending writes, drop local cache, and notify
+          // caller so it can recreate a fresh Y.Doc without merging divergent histories.
           this.generation = null;
+          if (this._cacheTimer) {
+            clearTimeout(this._cacheTimer);
+            this._cacheTimer = null;
+          }
           if (this._cache) {
             void this._cache.remove(this._cacheKey).catch(() => {});
           }
@@ -361,6 +428,17 @@ class WarpSyncYjsProvider {
           });
           return;
         }
+        if (event.code === 'forbidden' || event.code === 'unknown_channel') {
+          this._revoked = true;
+          this.generation = null;
+          if (this._cacheTimer) {
+            clearTimeout(this._cacheTimer);
+            this._cacheTimer = null;
+          }
+          if (this._cache) {
+            void this._cache.remove(this._cacheKey).catch(() => {});
+          }
+        }
         this._emit('error', {
           code: event.code,
           message: event.message,
@@ -370,6 +448,12 @@ class WarpSyncYjsProvider {
       }
       case 'revoked': {
         this.connected = false;
+        this._revoked = true;
+        this.generation = null;
+        if (this._cacheTimer) {
+          clearTimeout(this._cacheTimer);
+          this._cacheTimer = null;
+        }
         if (this._cache) {
           void this._cache.remove(this._cacheKey).catch(() => {});
         }
@@ -385,7 +469,9 @@ class WarpSyncYjsProvider {
   }
 
   _scheduleCacheWrite() {
-    if (!this._cache || !this.generation || this._destroyed || this._cacheTimer) return;
+    if (!this._cache || !this.generation || this._destroyed || this._revoked || this._cacheTimer) {
+      return;
+    }
     this._cacheTimer = setTimeout(() => {
       this._cacheTimer = null;
       this._writeCacheNow();
@@ -396,7 +482,13 @@ class WarpSyncYjsProvider {
   }
 
   _writeCacheNow() {
-    if (!this._cache || !this.generation || this._destroyed || (!this.synced && !this.cached)) {
+    if (
+      !this._cache ||
+      !this.generation ||
+      this._destroyed ||
+      this._revoked ||
+      (!this.synced && !this.cached)
+    ) {
       return;
     }
     const state = this.Y.encodeStateAsUpdate(this.document);
@@ -407,7 +499,9 @@ class WarpSyncYjsProvider {
     if (this._destroyed) return;
     clearTimeout(this._cacheTimer);
     this._cacheTimer = null;
-    this._writeCacheNow();
+    if (!this._revoked) {
+      this._writeCacheNow();
+    }
     this._destroyed = true;
     this.connected = false;
     this.document.off('update', this._onDocUpdate);

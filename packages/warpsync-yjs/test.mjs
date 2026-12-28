@@ -202,3 +202,126 @@ test('WarpSyncYjsProvider syncs, caches to SQLite, and handles stale_generation 
 
   provider2.destroy();
 });
+
+test('WarpSyncYjsProvider defaults to native channel cache and skips flush on revoke', async () => {
+  const Y = createMockYjs();
+  const nativeStore = new Map();
+  const writes = [];
+  const removals = [];
+  let activeCallback = null;
+
+  const mockNativeClient = {
+    joinChannel(channel, _meta, cb) {
+      activeCallback = cb;
+      return {
+        channel,
+        channelId: () => 42,
+        sendBinary() {},
+        leave() {},
+      };
+    },
+    async readChannelCache(channel) {
+      return nativeStore.get(channel) ?? null;
+    },
+    async writeChannelCache(channel, generation, state) {
+      const copy = Uint8Array.from(state);
+      writes.push({ channel, generation, state: copy });
+      nativeStore.set(channel, { generation, state: copy });
+    },
+    async removeChannelCache(channel) {
+      removals.push(channel);
+      nativeStore.delete(channel);
+    },
+    async clearChannelCache() {
+      nativeStore.clear();
+    },
+  };
+
+  // Pre-seed native cache.
+  nativeStore.set('doc:native', {
+    generation: 'gen-1',
+    state: Uint8Array.from([10, 20]),
+  });
+
+  // 1. Default provider auto-wires native channel cache without passing `cache`.
+  const doc = new Y.Doc();
+  let revokedCount = 0;
+  const provider = new WarpSyncYjsProvider({
+    client: mockNativeClient,
+    channel: 'doc:native',
+    document: doc,
+    yjs: Y,
+    cacheWriteDelayMs: 30,
+  });
+  provider.on('revoked', () => {
+    revokedCount += 1;
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(provider.cached, true);
+  assert.equal(provider.generation, 'gen-1');
+
+  activeCallback({
+    type: 'joined',
+    channel: 'doc:native',
+    channelId: 42,
+    meta: { generation: 'gen-1' },
+  });
+  activeCallback({
+    type: 'binary',
+    channel: 'doc:native',
+    channelId: 42,
+    kind: CHANNEL_KIND.YJS_SYNC_STEP2,
+    payload: Buffer.from([30]),
+  });
+  assert.equal(writes.length, 1);
+
+  // Trigger a local edit (schedules debounced write), then revoke before timer fires!
+  doc.pushLocal([40, 50]);
+  activeCallback({
+    type: 'revoked',
+    channel: 'doc:native',
+    channelId: 42,
+    reason: 'permission_removed',
+  });
+  assert.equal(revokedCount, 1);
+  assert.equal(provider.generation, null);
+
+  // destroy() after revocation MUST NOT flush revoked data back into cache!
+  const writesBeforeDestroy = writes.length;
+  provider.destroy();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(writes.length, writesBeforeDestroy);
+  assert.equal(nativeStore.has('doc:native'), false);
+  assert.deepEqual(removals, ['doc:native']);
+
+  // 2. Explicit `cache: null` disables caching even when client has native cache methods.
+  const doc2 = new Y.Doc();
+  nativeStore.set('doc:disabled', { generation: 'g1', state: Uint8Array.from([1]) });
+  const provider2 = new WarpSyncYjsProvider({
+    client: mockNativeClient,
+    channel: 'doc:disabled',
+    document: doc2,
+    yjs: Y,
+    cache: null,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(provider2.cached, false);
+  provider2.destroy();
+
+  // 3. SqliteYjsCache delegates to native cache unless custom tableName is given.
+  const defaultCache = new SqliteYjsCache(mockNativeClient);
+  await defaultCache.write('doc:via-helper', 'g9', Uint8Array.from([7, 8]));
+  const got = await defaultCache.read('doc:via-helper');
+  assert.equal(got.generation, 'g9');
+  assert.deepEqual([...got.state], [7, 8]);
+  await defaultCache.remove('doc:via-helper');
+  assert.equal(await defaultCache.read('doc:via-helper'), null);
+
+  const customDb = createMockSqlite();
+  const customClient = { ...mockNativeClient, ...customDb };
+  const customCache = new SqliteYjsCache(customClient, { tableName: 'custom_yjs_cache' });
+  await customCache.write('doc:custom', 'g1', Uint8Array.from([9]));
+  assert.equal(customDb.rows.has('doc:custom'), true);
+  assert.equal(nativeStore.has('doc:custom'), false);
+});

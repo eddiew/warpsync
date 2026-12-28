@@ -984,7 +984,7 @@ impl WarpSyncMobileClient {
         generation: String,
         state: Vec<u8>,
     ) -> Result<(), MobileSyncError> {
-        self.block_on(self.client.write_channel_cache(&channel, &generation, &state))
+        self.block_on(self.client.write_channel_cache(&channel, &generation, state))
             .map_err(client_err)
     }
 
