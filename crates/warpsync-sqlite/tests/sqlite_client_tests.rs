@@ -225,17 +225,69 @@ fn schema_auto_diff_lifecycle_and_idempotence() {
     assert_eq!(r3.added_columns, vec![("tasks".into(), "priority".into())]);
     assert_eq!(r3.dropped_indexes, vec!["idx_tasks_counter"]);
     assert_eq!(r3.created_indexes, vec!["idx_tasks_priority"]);
-    assert!(!r3.resync_triggered);
-    // Existing cursor & row survive additive migration!
-    assert_eq!(store.cursor(&SliceId::new("slice:a")).unwrap(), Some(10));
+    // Additive column on a synced slice preserves existing rows offline while clearing the
+    // slice cursor so the next snapshot backfills server values for the new column.
+    assert!(r3.resync_triggered);
+    assert_eq!(store.cursor(&SliceId::new("slice:a")).unwrap(), None);
+    let subs = store.build_subscriptions(&[SliceId::new("slice:a")]).unwrap();
+    assert_eq!(subs[0].cursor, None);
     let rows = store
         .query_rows("SELECT id, title, priority FROM tasks", &[])
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["priority"], json!(0));
 
-    // Idempotent check on v2
-    assert!(store.apply_schema(v2).unwrap().is_empty());
+    // Re-snapshot populates the newly added column cleanly and advances the cursor.
+    for f in snapshot_frames(
+        "slice:a",
+        11,
+        "tasks",
+        vec![(
+            "t1",
+            row(&[("title", json!("hello")), ("counter", json!(1)), ("priority", json!(5))]),
+        )],
+        vec![],
+    ) {
+        store.apply_frame(f).unwrap();
+    }
+    assert_eq!(store.cursor(&SliceId::new("slice:a")).unwrap(), Some(11));
+    let rows = store
+        .query_rows("SELECT id, title, priority FROM tasks", &[])
+        .unwrap();
+    assert_eq!(rows[0]["priority"], json!(5));
+
+    // Index-only migration does NOT trigger resync or clear cursors.
+    let v2_idx = SchemaDef::new(vec![
+        TableDef::new(
+            "tasks",
+            vec![
+                ColumnDef::new("title", ColumnType::Text, false),
+                ColumnDef::new("counter", ColumnType::Integer, false),
+                ColumnDef::new("done", ColumnType::Boolean, true),
+                ColumnDef::new("notes", ColumnType::Text, true),
+                ColumnDef::new("priority", ColumnType::Integer, false).with_default("0"),
+            ],
+            vec![IndexDef::new("idx_tasks_done", vec!["done".into()], false)],
+        ),
+        TableDef::new(
+            "comments",
+            vec![
+                ColumnDef::new("task_id", ColumnType::Text, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+            vec![IndexDef::new("idx_comments_task_id", vec!["task_id".into()], false)],
+        ),
+    ]);
+    let r_idx = store.apply_schema(v2_idx.clone()).unwrap();
+    assert!(r_idx.added_columns.is_empty());
+    assert!(r_idx.rebuilt_tables.is_empty());
+    assert_eq!(r_idx.dropped_indexes, vec!["idx_tasks_priority"]);
+    assert_eq!(r_idx.created_indexes, vec!["idx_tasks_done"]);
+    assert!(!r_idx.resync_triggered);
+    assert_eq!(store.cursor(&SliceId::new("slice:a")).unwrap(), Some(11));
+
+    // Idempotent check on v2_idx
+    assert!(store.apply_schema(v2_idx).unwrap().is_empty());
 
     // 4. Breaking column type change (`counter`: Integer -> Text) AND drop `comments` table.
     let v3 = SchemaDef::new(vec![TableDef::new(
@@ -2319,6 +2371,173 @@ fn sliced_resync_rebuilds_only_affected_slices_leaving_others_intact() {
         .query_row("SELECT COUNT(*) FROM _sync_cursors", [], |r| r.get(0))
         .unwrap();
     assert_eq!(remaining_cursors, 0);
+}
+
+#[test]
+fn sliced_resync_on_added_column_and_new_table_backfills_only_affected_slices() {
+    let v1 = SchemaDef::new(vec![
+        TableDef::new(
+            "items",
+            vec![
+                ColumnDef::new("kind", ColumnType::Text, false),
+                ColumnDef::new("name", ColumnType::Text, true),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "payloads",
+            vec![ColumnDef::new("body", ColumnType::Text, false)],
+            vec![],
+        ),
+    ]);
+
+    let slice_tables = BTreeMap::from([
+        ("space".to_string(), vec!["items".to_string(), "space_meta".to_string()]),
+        ("turn_payload".to_string(), vec!["payloads".to_string()]),
+        ("brand_new".to_string(), vec!["brand_new_rows".to_string()]),
+    ]);
+
+    let mut store =
+        SqliteClientStore::open_in_memory_with_slice_tables(v1, slice_tables).unwrap();
+
+    let sp1 = SliceId::new("space:s1");
+    let sp2_partial = SliceId::new("space:s2");
+    let tp1 = SliceId::new("turn_payload:t1");
+
+    store
+        .apply_frame(ready(&["space:s1", "space:s2", "turn_payload:t1"]))
+        .unwrap();
+    store
+        .apply_frames_batch(snapshot_frames(
+            "space:s1",
+            10,
+            "items",
+            vec![("i1", row(&[("kind", json!("custom")), ("name", json!(""))]))],
+            vec![],
+        ))
+        .unwrap();
+    // Simulate an interrupted partial snapshot on `space:s2` captured under v1.
+    store.apply_frame(begin(&sp2_partial, 8, false)).unwrap();
+    store
+        .apply_frame(ServerFrame::SnapshotChunk {
+            slice: sp2_partial.clone(),
+            table: "items".into(),
+            rows: vec![(
+                "i2".into(),
+                row(&[("kind", json!("custom")), ("name", json!("Partial"))]),
+            )],
+        })
+        .unwrap();
+    store
+        .apply_frame(ServerFrame::SnapshotPart {
+            slice: sp2_partial.clone(),
+            position: "part-1".into(),
+        })
+        .unwrap();
+    store
+        .apply_frames_batch(snapshot_frames(
+            "turn_payload:t1",
+            42,
+            "payloads",
+            vec![("p1", row(&[("body", json!("big payload"))]))],
+            vec![],
+        ))
+        .unwrap();
+
+    // 1. Add nullable `fileType` (`file_type`) to `items`.
+    let v2 = SchemaDef::new(vec![
+        TableDef::new(
+            "items",
+            vec![
+                ColumnDef::new("kind", ColumnType::Text, false),
+                ColumnDef::new("name", ColumnType::Text, true),
+                ColumnDef::new("fileType", ColumnType::Text, true).with_source_name("file_type"),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "payloads",
+            vec![ColumnDef::new("body", ColumnType::Text, false)],
+            vec![],
+        ),
+    ]);
+    let r2 = store.apply_schema(v2.clone()).unwrap();
+    assert_eq!(r2.added_columns, vec![("items".into(), "fileType".into())]);
+    assert!(r2.rebuilt_tables.is_empty());
+    assert!(r2.resync_triggered);
+
+    // Existing row in `items` stays immediately readable offline (no blank flash),
+    // while `space:s1` and `space:s2` reset for a fresh snapshot (clearing stale partial state)
+    // and `turn_payload:t1` keeps its cursor untouched.
+    let pre_resync = store
+        .query_rows("SELECT id, kind, fileType FROM items WHERE id = 'i1'", &[])
+        .unwrap();
+    assert_eq!(pre_resync.len(), 1);
+    assert_eq!(pre_resync[0]["kind"], json!("custom"));
+    assert_eq!(pre_resync[0]["fileType"], json!(null));
+
+    assert_eq!(store.cursor(&sp1).unwrap(), None);
+    assert_eq!(store.cursor(&tp1).unwrap(), Some(42));
+    let subs = store
+        .build_subscriptions(&[sp1.clone(), sp2_partial.clone(), tp1.clone()])
+        .unwrap();
+    assert_eq!(subs[0].cursor, None);
+    assert_eq!(subs[0].snapshot_position, None);
+    assert_eq!(subs[1].cursor, None);
+    assert_eq!(subs[1].snapshot_position, None);
+    assert_eq!(subs[2].cursor, Some(42));
+
+    // Fresh snapshot backfills `fileType` on `i1`.
+    store
+        .apply_frames_batch(snapshot_frames(
+            "space:s1",
+            10,
+            "items",
+            vec![(
+                "i1",
+                row(&[
+                    ("kind", json!("custom")),
+                    ("name", json!("")),
+                    ("file_type", json!("matter/sheet")),
+                ]),
+            )],
+            vec![],
+        ))
+        .unwrap();
+    let post_resync = store
+        .query_rows("SELECT id, fileType FROM items WHERE id = 'i1'", &[])
+        .unwrap();
+    assert_eq!(post_resync[0]["fileType"], json!("matter/sheet"));
+    assert_eq!(store.cursor(&sp1).unwrap(), Some(10));
+
+    // 2. Add a brand-new table owned by an existing slice (`space:s1` -> `space_meta`):
+    //    marks only `space:*` for resync, leaving `turn_payload:t1` untouched.
+    let mut v3 = v2;
+    v3.tables.push(TableDef::new(
+        "space_meta",
+        vec![ColumnDef::new("label", ColumnType::Text, true)],
+        vec![],
+    ));
+    let r3 = store.apply_schema(v3.clone()).unwrap();
+    assert_eq!(r3.created_tables, vec!["space_meta".to_string()]);
+    assert!(r3.resync_triggered);
+    assert_eq!(store.cursor(&sp1).unwrap(), None);
+    assert_eq!(store.cursor(&tp1).unwrap(), Some(42));
+
+    // 3. Add a brand-new table owned by a brand-new, unsynced slice (`brand_new`):
+    //    does NOT trigger resync on any existing slice.
+    let mut v4 = v3;
+    v4.tables.push(TableDef::new(
+        "brand_new_rows",
+        vec![ColumnDef::new("val", ColumnType::Text, true)],
+        vec![],
+    ));
+    let r4 = store.apply_schema(v4.clone()).unwrap();
+    assert_eq!(r4.created_tables, vec!["brand_new_rows".to_string()]);
+    assert!(!r4.resync_triggered);
+    assert_eq!(store.cursor(&tp1).unwrap(), Some(42));
+
+    assert!(store.apply_schema(v4).unwrap().is_empty());
 }
 
 // ============================================================================

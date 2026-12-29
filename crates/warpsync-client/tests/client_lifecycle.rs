@@ -970,6 +970,165 @@ async fn sliced_schema_rebuild_only_resyncs_affected_slices() {
 }
 
 #[tokio::test]
+async fn additive_nullable_column_backfills_existing_rows_on_affected_slice_only() {
+    let adapter = SyncSourceAdapter::in_memory();
+    let space_slice = SliceId::new("space:s1");
+    let notes_slice = SliceId::new("notes:n1");
+
+    {
+        let mut outbox = adapter.write();
+        let mut item = RowMap::new();
+        item.insert("id".into(), json!("item-1"));
+        item.insert("kind".into(), json!("custom"));
+        item.insert("file_type".into(), json!("matter/sheet"));
+        outbox.commit_immediate(
+            space_slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "items".into(),
+                id: "item-1".into(),
+                row: item,
+            }],
+        );
+
+        let mut note = RowMap::new();
+        note.insert("id".into(), json!("note-1"));
+        note.insert("body".into(), json!("Keep me warm"));
+        outbox.commit_immediate(
+            notes_slice.clone(),
+            None,
+            vec![RowOp::Upsert {
+                table: "notes".into(),
+                id: "note-1".into(),
+                row: note,
+            }],
+        );
+    }
+
+    let source = Arc::new(InstrumentedSource::new(adapter.clone()));
+    let auth = Hs256JwtAuth::new(JWT_SECRET);
+    let server = TestServer::start_with_source(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&source) as Arc<dyn AsyncChangeSource>,
+        auth.clone(),
+    )
+    .await;
+
+    let token = auth
+        .sign_for_duration(
+            "user-additive-backfill",
+            &[space_slice.clone(), notes_slice.clone()],
+            Duration::from_secs(300),
+        )
+        .unwrap();
+
+    let v1_schema = SchemaDef::new(vec![
+        TableDef::new(
+            "items",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("kind", ColumnType::Text, false),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "notes",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+            vec![],
+        ),
+    ]);
+
+    let v2_schema = SchemaDef::new(vec![
+        TableDef::new(
+            "items",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("kind", ColumnType::Text, false),
+                ColumnDef::new("fileType", ColumnType::Text, true).with_source_name("file_type"),
+            ],
+            vec![],
+        ),
+        TableDef::new(
+            "notes",
+            vec![
+                ColumnDef::new("id", ColumnType::Text, false),
+                ColumnDef::new("body", ColumnType::Text, false),
+            ],
+            vec![],
+        ),
+    ]);
+
+    let mut slice_tables = BTreeMap::new();
+    slice_tables.insert("space".to_string(), vec!["items".to_string()]);
+    slice_tables.insert("notes".to_string(), vec!["notes".to_string()]);
+
+    let db_dir = tempfile::tempdir().unwrap();
+    let db_path = db_dir.path().join("upgrade-backfill.db");
+
+    // 1. Old app build syncs both slices on v1 schema (dropping unknown `file_type`).
+    {
+        let token_provider = Arc::new(StaticTokenProvider::new(
+            token.clone(),
+            vec![space_slice.clone(), notes_slice.clone()],
+        ));
+        let mut config = WarpSyncClientConfig::new(server.ws_url(), "client-additive-v1")
+            .with_slice_tables(slice_tables.clone());
+        config.db_path = Some(db_path.clone());
+        let client = WarpSyncClient::connect(config, v1_schema, token_provider)
+            .await
+            .unwrap();
+        client.wait_synced(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(source.snapshot_count(&space_slice), 1);
+        assert_eq!(source.snapshot_count(&notes_slice), 1);
+        client.shutdown().await.unwrap();
+    }
+
+    // 2. Upgraded app build reopens the same SQLite DB with v2 schema (nullable `fileType` added):
+    //    only `space:s1` re-snapshots and backfills `fileType = "matter/sheet"`; `notes:n1` stays warm.
+    {
+        let token_provider = Arc::new(StaticTokenProvider::new(
+            token,
+            vec![space_slice.clone(), notes_slice.clone()],
+        ));
+        let mut config = WarpSyncClientConfig::new(server.ws_url(), "client-additive-v2")
+            .with_slice_tables(slice_tables);
+        config.db_path = Some(db_path.clone());
+        let client = WarpSyncClient::connect(config, v2_schema, token_provider)
+            .await
+            .unwrap();
+        client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+        assert_eq!(source.snapshot_count(&space_slice), 2);
+        assert_eq!(source.snapshot_count(&notes_slice), 1);
+
+        let items = client
+            .query("SELECT id, kind, fileType FROM items ORDER BY id", vec![])
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], json!("item-1"));
+        assert_eq!(items[0]["kind"], json!("custom"));
+        assert_eq!(items[0]["fileType"], json!("matter/sheet"));
+
+        let notes = client
+            .query("SELECT id, body FROM notes ORDER BY id", vec![])
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["body"], json!("Keep me warm"));
+
+        client.shutdown().await.unwrap();
+    }
+
+    server
+        .shutdown(&["client-additive-v1", "client-additive-v2"])
+        .await;
+}
+
+#[tokio::test]
 async fn subscribe_slice_refcounting_and_ttl_grace_eviction() {
     let adapter = SyncSourceAdapter::in_memory();
     let slice_a = SliceId::new("slice:pinned");

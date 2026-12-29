@@ -589,8 +589,10 @@ fn write_meta(conn: &Connection, key: &str, value: &str) -> Result<(), SqliteErr
 
 /// Atomically applies `schema` to `conn`:
 /// - Creates bookkeeping tables and new declarative tables/indexes.
-/// - Applies additive column changes via `ALTER TABLE ADD COLUMN`.
-/// - Drops obsolete indexes on managed tables.
+/// - Applies additive column changes via `ALTER TABLE ADD COLUMN`, keeping existing rows visible
+///   while marking affected slices for re-snapshot so pre-existing rows backfill the new columns.
+/// - Marks already-synced slices for re-snapshot when a newly created table belongs to them.
+/// - Drops obsolete indexes on managed tables (without triggering resync).
 /// - Rebuilds managed tables with breaking changes (removed column, changed column type,
 ///   changed nullability, changed `source_name`, or non-null added column without a default),
 ///   clearing `_sync_cursors` and marking active slices in `_sync_needs_resync`.
@@ -604,12 +606,13 @@ pub fn apply_schema(conn: &Connection, schema: &SchemaDef) -> Result<SchemaDiffR
 ///
 /// When `slice_tables` is `Some(map)`, each key maps either an exact slice ID or a slice prefix
 /// (the segment before `:`) to the list of local table names owned by that slice. On a breaking
-/// table rebuild, only affected slices (matching `slice_tables` or currently holding rows for that
-/// table in `_sync_slice_rows`) have their cursors cleared and are marked in `_sync_needs_resync`.
-/// Unaffected slices retain their cursors and rows untouched.
+/// table rebuild, an additive `ALTER TABLE ADD COLUMN`, or a newly created table belonging to
+/// already-synced slices, only affected slices (matching `slice_tables` or currently holding rows
+/// for that table in `_sync_slice_rows`) have their cursors and partial snapshots cleared and are
+/// marked in `_sync_needs_resync`. Unaffected slices retain their cursors and rows untouched.
 ///
-/// When `slice_tables` is `None`, any breaking table rebuild falls back to clearing all cursors
-/// and marking all active slices for resync.
+/// When `slice_tables` is `None`, any resync-requiring table change falls back to clearing all
+/// cursors and partial snapshots and marking all known slices for resync.
 pub fn apply_schema_sliced(
     conn: &Connection,
     schema: &SchemaDef,
@@ -686,6 +689,9 @@ fn apply_schema_sliced_in_tx(
             for idx in &table.indexes {
                 tx.execute(&create_index_sql(&table.name, idx), [])?;
                 report.created_indexes.push(idx.name.clone());
+            }
+            if mark_table_slices_for_resync(tx, &table.name, slice_tables)? {
+                report.resync_triggered = true;
             }
             continue;
         }
@@ -764,51 +770,7 @@ fn apply_schema_sliced_in_tx(
 
         if breaking {
             // Breaking local cache change: drop & recreate table, clear sync ownership & cursors.
-            if let Some(slice_map) = slice_tables {
-                let mut affected_slices: BTreeSet<String> = BTreeSet::new();
-
-                // 1) Any slice currently owning rows for this table in `_sync_slice_rows`.
-                {
-                    let mut stmt = tx.prepare(
-                        "SELECT DISTINCT slice FROM _sync_slice_rows WHERE table_name = ?1",
-                    )?;
-                    let rows = stmt.query_map(params![&table.name], |row| row.get::<_, String>(0))?;
-                    for r in rows {
-                        affected_slices.insert(r?);
-                    }
-                }
-
-                // 2) Any active or cursored slice whose exact ID or prefix (before `:`) maps to this table.
-                {
-                    let mut stmt = tx.prepare(
-                        "SELECT slice FROM _sync_active_slices
-                         UNION
-                         SELECT slice FROM _sync_cursors",
-                    )?;
-                    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-                    for r in rows {
-                        let slice = r?;
-                        if slice_owns_table(slice_map, &slice, &table.name) {
-                            affected_slices.insert(slice);
-                        }
-                    }
-                }
-
-                for slice in &affected_slices {
-                    tx.execute("DELETE FROM _sync_cursors WHERE slice = ?1", params![slice])?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO _sync_needs_resync (slice) VALUES (?1)",
-                        params![slice],
-                    )?;
-                }
-            } else {
-                tx.execute("DELETE FROM _sync_cursors", [])?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO _sync_needs_resync (slice)
-                     SELECT slice FROM _sync_active_slices",
-                    [],
-                )?;
-            }
+            mark_table_slices_for_resync(tx, &table.name, slice_tables)?;
 
             tx.execute(&format!("DROP TABLE IF EXISTS \"{}\"", table.name), [])?;
             tx.execute(&create_table_sql(table), [])?;
@@ -831,17 +793,24 @@ fn apply_schema_sliced_in_tx(
             continue;
         }
 
-        // Additive column updates via ALTER TABLE.
-        for col in columns_to_add {
-            let alter_sql = format!(
-                "ALTER TABLE \"{}\" ADD COLUMN {}",
-                table.name,
-                column_ddl(col)
-            );
-            tx.execute(&alter_sql, [])?;
-            report
-                .added_columns
-                .push((table.name.clone(), col.name.clone()));
+        // Additive column updates via ALTER TABLE. Existing rows remain readable while
+        // offline/reconnecting, and affected slices are marked to re-snapshot so server-side
+        // values for the new columns backfill automatically instead of staying NULL/DEFAULT.
+        if !columns_to_add.is_empty() {
+            for col in columns_to_add {
+                let alter_sql = format!(
+                    "ALTER TABLE \"{}\" ADD COLUMN {}",
+                    table.name,
+                    column_ddl(col)
+                );
+                tx.execute(&alter_sql, [])?;
+                report
+                    .added_columns
+                    .push((table.name.clone(), col.name.clone()));
+            }
+            if mark_table_slices_for_resync(tx, &table.name, slice_tables)? {
+                report.resync_triggered = true;
+            }
         }
 
         // Diff indexes on this managed table.
@@ -883,6 +852,86 @@ fn apply_schema_sliced_in_tx(
     write_meta(tx, META_SCHEMA_JSON, &serde_json::to_string(schema)?)?;
 
     Ok(report)
+}
+
+/// Clears cursors and any interrupted partial snapshot state for slices affected by a schema
+/// change on `table_name`, and marks them in `_sync_needs_resync`.
+///
+/// Returns `true` if at least one synced/active/partial slice was marked for resync.
+fn mark_table_slices_for_resync(
+    tx: &Connection,
+    table_name: &str,
+    slice_tables: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<bool, SqliteError> {
+    let mut affected_slices: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(slice_map) = slice_tables {
+        // 1) Any slice currently owning rows for this table in `_sync_slice_rows`.
+        {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT slice FROM _sync_slice_rows WHERE table_name = ?1",
+            )?;
+            let rows = stmt.query_map(params![table_name], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                affected_slices.insert(r?);
+            }
+        }
+
+        // 2) Any active, cursored, or partially-snapshotted slice whose exact ID or prefix
+        //    (before `:`) maps to this table.
+        {
+            let mut stmt = tx.prepare(
+                "SELECT slice FROM _sync_active_slices
+                 UNION
+                 SELECT slice FROM _sync_cursors
+                 UNION
+                 SELECT slice FROM _sync_partial_snapshots",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                let slice = r?;
+                if slice_owns_table(slice_map, &slice, table_name) {
+                    affected_slices.insert(slice);
+                }
+            }
+        }
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT slice FROM _sync_active_slices
+             UNION
+             SELECT slice FROM _sync_cursors
+             UNION
+             SELECT slice FROM _sync_partial_snapshots
+             UNION
+             SELECT DISTINCT slice FROM _sync_slice_rows",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for r in rows {
+            affected_slices.insert(r?);
+        }
+    }
+
+    if affected_slices.is_empty() {
+        return Ok(false);
+    }
+
+    for slice in &affected_slices {
+        tx.execute("DELETE FROM _sync_cursors WHERE slice = ?1", params![slice])?;
+        tx.execute(
+            "DELETE FROM _sync_partial_snapshots WHERE slice = ?1",
+            params![slice],
+        )?;
+        tx.execute(
+            "DELETE FROM _sync_partial_snapshot_rows WHERE slice = ?1",
+            params![slice],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO _sync_needs_resync (slice) VALUES (?1)",
+            params![slice],
+        )?;
+    }
+
+    Ok(true)
 }
 
 fn slice_owns_table(
