@@ -63,19 +63,58 @@ const SQL_BACKUP_DELETE_ALL: &str = "DELETE FROM _sync_base_backup";
 
 const SQL_CHANNEL_CACHE_SELECT: &str =
     "SELECT generation, state FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_CACHE_SELECT_RECORD: &str =
+    "SELECT generation, seq, used_at, state FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_CACHE_SELECT_USED_AT: &str =
+    "SELECT used_at FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_CACHE_SELECT_VERSION: &str =
+    "SELECT generation, seq, bytes FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_CACHE_SELECT_VERSION_WITH_SLICE: &str =
+    "SELECT c.generation, c.seq, c.bytes, s.slice IS NOT NULL
+     FROM __warpsync_channel_cache c
+     LEFT JOIN __warpsync_channel_slices s
+         ON s.channel = c.channel AND s.slice = ?2
+     WHERE c.channel = ?1";
 const SQL_CHANNEL_CACHE_TOUCH: &str =
     "UPDATE __warpsync_channel_cache SET used_at = ?1 WHERE channel = ?2";
-const SQL_CHANNEL_CACHE_UPSERT: &str =
-    "INSERT INTO __warpsync_channel_cache (channel, generation, bytes, used_at, state)
-     VALUES (?1, ?2, ?3, ?4, ?5)
+const SQL_CHANNEL_CACHE_UPSERT_PRESERVE_SEQ: &str =
+    "INSERT INTO __warpsync_channel_cache (channel, generation, seq, bytes, used_at, state)
+     VALUES (?1, ?2, 0, ?3, ?4, ?5)
+     ON CONFLICT(channel) DO UPDATE SET
+         seq = CASE WHEN __warpsync_channel_cache.generation = excluded.generation
+                    THEN __warpsync_channel_cache.seq
+                    ELSE 0
+               END,
+         generation = excluded.generation,
+         bytes = excluded.bytes,
+         used_at = excluded.used_at,
+         state = excluded.state";
+const SQL_CHANNEL_CACHE_UPSERT_SYNCED: &str =
+    "INSERT INTO __warpsync_channel_cache (channel, generation, seq, bytes, used_at, state)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
      ON CONFLICT(channel) DO UPDATE SET
          generation = excluded.generation,
+         seq = excluded.seq,
          bytes = excluded.bytes,
          used_at = excluded.used_at,
          state = excluded.state";
 const SQL_CHANNEL_CACHE_DELETE: &str =
     "DELETE FROM __warpsync_channel_cache WHERE channel = ?1";
 const SQL_CHANNEL_CACHE_CLEAR: &str = "DELETE FROM __warpsync_channel_cache";
+const SQL_CHANNEL_SLICES_INSERT_EXISTING: &str =
+    "INSERT OR IGNORE INTO __warpsync_channel_slices (channel, slice)
+     SELECT ?1, ?2 FROM __warpsync_channel_cache WHERE channel = ?1";
+const SQL_CHANNEL_SLICES_INSERT: &str =
+    "INSERT OR IGNORE INTO __warpsync_channel_slices (channel, slice) VALUES (?1, ?2)";
+const SQL_CHANNEL_SLICES_DELETE_CHANNEL: &str =
+    "DELETE FROM __warpsync_channel_slices WHERE channel = ?1";
+const SQL_CHANNEL_SLICES_CLEAR: &str = "DELETE FROM __warpsync_channel_slices";
+const SQL_CHANNEL_SLICES_SELECT_BY_SLICE: &str =
+    "SELECT channel FROM __warpsync_channel_slices WHERE slice = ?1 ORDER BY channel ASC";
+const SQL_CHANNEL_SLICES_DELETE_BY_SLICE: &str =
+    "DELETE FROM __warpsync_channel_slices WHERE slice = ?1";
+const SQL_CHANNEL_SLICES_HAS_ANY: &str =
+    "SELECT 1 FROM __warpsync_channel_slices WHERE channel = ?1 LIMIT 1";
 const SQL_CHANNEL_CACHE_TOTAL_BYTES: &str =
     "SELECT COALESCE(SUM(bytes), 0) FROM __warpsync_channel_cache";
 const SQL_CHANNEL_CACHE_EVICT_CANDIDATES: &str =
@@ -93,6 +132,35 @@ pub const DEFAULT_CHANNEL_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub struct ChannelCacheEntry {
     pub generation: String,
     pub state: Vec<u8>,
+}
+
+/// Full cached channel record including the synced sequence watermark and monotonic `used_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCacheRecord {
+    pub generation: String,
+    pub seq: i64,
+    pub used_at: i64,
+    pub state: Vec<u8>,
+}
+
+/// Outcome of a conditional synced channel cache write (`write_synced_channel_cache_checked`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncedChannelCacheWrite {
+    /// Entry was written and tagged cleanly.
+    Written,
+    /// Skipped because caching is disabled (`channel_cache_max_bytes == 0`) or entry exceeds budget.
+    Skipped,
+    /// Row's `used_at` changed since the caller read it (e.g. concurrent local `write_channel_cache`);
+    /// caller should re-read and re-merge rather than clobbering newer local edits.
+    Conflict,
+}
+
+/// Compact version metadata for a cached channel without loading its binary payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelCacheVersion {
+    pub generation: String,
+    pub seq: i64,
+    pub bytes: u64,
 }
 
 /// Compact raw SQLite cell value used for zero-allocation reactive query diffing.
@@ -1263,6 +1331,7 @@ impl SqliteClientStore {
             ServerFrame::ChannelJoined { .. }
             | ServerFrame::ChannelRevoked { .. }
             | ServerFrame::ChannelError { .. }
+            | ServerFrame::ChannelSyncDigests { .. }
             | ServerFrame::Error { .. } => Ok(ApplyOutcome::default()),
         }
     }
@@ -2678,8 +2747,240 @@ impl SqliteClientStore {
         Ok(())
     }
 
+    fn run_in_channel_cache_tx<T>(
+        &self,
+        savepoint: &str,
+        f: impl FnOnce(&Connection) -> Result<T, SqliteError>,
+    ) -> Result<T, SqliteError> {
+        if self.conn.is_autocommit() {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let out = f(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        } else {
+            self.conn
+                .execute_batch(&format!("SAVEPOINT {savepoint}"))?;
+            match f(&self.conn) {
+                Ok(out) => {
+                    self.conn
+                        .execute_batch(&format!("RELEASE SAVEPOINT {savepoint}"))?;
+                    Ok(out)
+                }
+                Err(err) => {
+                    let _ = self.conn.execute_batch(&format!(
+                        "ROLLBACK TO SAVEPOINT {savepoint}; RELEASE SAVEPOINT {savepoint};"
+                    ));
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn enforce_channel_cache_lru_in_tx(
+        &self,
+        tx: &Connection,
+        keep_channel: &str,
+    ) -> Result<(), SqliteError> {
+        let max_bytes = self.channel_cache_max_bytes;
+        let total_bytes: i64 = {
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_TOTAL_BYTES)?;
+            stmt.query_row([], |row| row.get(0))?
+        };
+        let total_u64 = u64::try_from(total_bytes.max(0)).unwrap_or(0);
+        if total_u64 <= max_bytes {
+            return Ok(());
+        }
+
+        let mut excess = total_u64 - max_bytes;
+        let mut victims: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_EVICT_CANDIDATES)?;
+            let mut rows = stmt.query(params![keep_channel])?;
+            while excess > 0 {
+                let Some(row) = rows.next()? else {
+                    break;
+                };
+                let victim_channel: String = row.get(0)?;
+                let victim_bytes: i64 = row.get(1)?;
+                let victim_u64 = u64::try_from(victim_bytes.max(0)).unwrap_or(0);
+                victims.push(victim_channel);
+                excess = excess.saturating_sub(victim_u64);
+            }
+        }
+        if !victims.is_empty() {
+            let mut del_cache = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+            let mut del_slices = tx.prepare_cached(SQL_CHANNEL_SLICES_DELETE_CHANNEL)?;
+            for victim in victims {
+                del_cache.execute(params![victim])?;
+                del_slices.execute(params![victim])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the cached binary state, generation, synced `seq`, and `used_at` for `channel`.
+    pub fn read_channel_cache_record(
+        &self,
+        channel: &str,
+    ) -> Result<Option<ChannelCacheRecord>, SqliteError> {
+        if self.channel_cache_max_bytes == 0 {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(SQL_CHANNEL_CACHE_SELECT_RECORD)?;
+        let record = stmt
+            .query_row(params![channel], |row| {
+                Ok(ChannelCacheRecord {
+                    generation: row.get(0)?,
+                    seq: row.get(1)?,
+                    used_at: row.get(2)?,
+                    state: row.get(3)?,
+                })
+            })
+            .optional()?;
+        Ok(record)
+    }
+
+    /// Inspects cached `(generation, seq, bytes)` metadata for `digests` (`(channel, generation, seq)`)
+    /// using a single read-only scan, and when `slice` is `Some(s)`, records `(channel, s)` in
+    /// `__warpsync_channel_slices` in **at most one** batched `IMMEDIATE` transaction for channels
+    /// that are already cached and up-to-date (`cached.generation == digest.generation && cached.seq >= digest.seq`)
+    /// but not yet tagged for `s`.
+    ///
+    /// Performs **zero** SQLite write transactions on warm steady-state checks (or when `slice` is `None`).
+    pub fn prepare_channel_sync_digests(
+        &self,
+        slice: Option<&str>,
+        digests: &[(String, String, i64)],
+    ) -> Result<HashMap<String, ChannelCacheVersion>, SqliteError> {
+        if self.channel_cache_max_bytes == 0 || digests.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(digests.len());
+        let mut untagged_up_to_date: Vec<&str> = Vec::new();
+        match slice {
+            Some(slice_name) => {
+                {
+                    let mut stmt = self
+                        .conn
+                        .prepare_cached(SQL_CHANNEL_CACHE_SELECT_VERSION_WITH_SLICE)?;
+                    for (channel, digest_gen, digest_seq) in digests {
+                        if out.contains_key(channel) {
+                            continue;
+                        }
+                        if let Some((version, already_tagged)) = stmt
+                            .query_row(params![channel, slice_name], |row| {
+                                let bytes: i64 = row.get(2)?;
+                                let tagged: bool = row.get(3)?;
+                                Ok((
+                                    ChannelCacheVersion {
+                                        generation: row.get(0)?,
+                                        seq: row.get(1)?,
+                                        bytes: u64::try_from(bytes.max(0)).unwrap_or(0),
+                                    },
+                                    tagged,
+                                ))
+                            })
+                            .optional()?
+                        {
+                            if !already_tagged
+                                && version.generation == *digest_gen
+                                && version.seq >= *digest_seq
+                            {
+                                untagged_up_to_date.push(channel.as_str());
+                            }
+                            out.insert(channel.clone(), version);
+                        }
+                    }
+                }
+                if !untagged_up_to_date.is_empty() {
+                    self.run_in_channel_cache_tx("_warpsync_channel_slices_batch_tag", |tx| {
+                        let mut tag_stmt = tx.prepare_cached(SQL_CHANNEL_SLICES_INSERT_EXISTING)?;
+                        for ch in untagged_up_to_date {
+                            tag_stmt.execute(params![ch, slice_name])?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            None => {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached(SQL_CHANNEL_CACHE_SELECT_VERSION)?;
+                for (channel, _, _) in digests {
+                    if out.contains_key(channel) {
+                        continue;
+                    }
+                    if let Some(version) = stmt
+                        .query_row(params![channel], |row| {
+                            let bytes: i64 = row.get(2)?;
+                            Ok(ChannelCacheVersion {
+                                generation: row.get(0)?,
+                                seq: row.get(1)?,
+                                bytes: u64::try_from(bytes.max(0)).unwrap_or(0),
+                            })
+                        })
+                        .optional()?
+                    {
+                        out.insert(channel.clone(), version);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads `(generation, seq, bytes)` metadata for the requested channels without loading blobs.
+    pub fn channel_cache_versions(
+        &self,
+        channels: &[String],
+    ) -> Result<HashMap<String, ChannelCacheVersion>, SqliteError> {
+        if self.channel_cache_max_bytes == 0 || channels.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(channels.len());
+        let mut stmt = self
+            .conn
+            .prepare_cached(SQL_CHANNEL_CACHE_SELECT_VERSION)?;
+        for channel in channels {
+            if out.contains_key(channel) {
+                continue;
+            }
+            if let Some(version) = stmt
+                .query_row(params![channel], |row| {
+                    let bytes: i64 = row.get(2)?;
+                    Ok(ChannelCacheVersion {
+                        generation: row.get(0)?,
+                        seq: row.get(1)?,
+                        bytes: u64::try_from(bytes.max(0)).unwrap_or(0),
+                    })
+                })
+                .optional()?
+            {
+                out.insert(channel.clone(), version);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Associates an already-cached `channel` with `slice` idempotently.
+    ///
+    /// No-ops if `channel` is not present in `__warpsync_channel_cache` or caching is disabled.
+    pub fn tag_channel_slice(&self, channel: &str, slice: &str) -> Result<(), SqliteError> {
+        if self.channel_cache_max_bytes == 0 {
+            return Ok(());
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(SQL_CHANNEL_SLICES_INSERT_EXISTING)?;
+        stmt.execute(params![channel, slice])?;
+        Ok(())
+    }
+
     /// Writes (upserts) a channel's cached generation and binary state, enforcing the configured
     /// `channel_cache_max_bytes` budget via metadata-only LRU eviction.
+    ///
+    /// Preserves existing `seq` when `generation` matches (resets `seq` to `0` if `generation`
+    /// changed) and preserves existing `__warpsync_channel_slices` ownership rows.
     ///
     /// - If `channel_cache_max_bytes == 0`, returns `Ok(())` immediately without starting a write
     ///   transaction.
@@ -2694,29 +2995,9 @@ impl SqliteClientStore {
         if self.channel_cache_max_bytes == 0 {
             return Ok(());
         }
-        if self.conn.is_autocommit() {
-            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            self.write_channel_cache_in_tx(&tx, channel, generation, state)?;
-            tx.commit()?;
-            Ok(())
-        } else {
-            self.conn
-                .execute_batch("SAVEPOINT _warpsync_channel_cache_write")?;
-            match self.write_channel_cache_in_tx(&self.conn, channel, generation, state) {
-                Ok(()) => {
-                    self.conn
-                        .execute_batch("RELEASE SAVEPOINT _warpsync_channel_cache_write")?;
-                    Ok(())
-                }
-                Err(err) => {
-                    let _ = self.conn.execute_batch(
-                        "ROLLBACK TO SAVEPOINT _warpsync_channel_cache_write;
-                         RELEASE SAVEPOINT _warpsync_channel_cache_write;",
-                    );
-                    Err(err)
-                }
-            }
-        }
+        self.run_in_channel_cache_tx("_warpsync_channel_cache_write", |tx| {
+            self.write_channel_cache_in_tx(tx, channel, generation, state)
+        })
     }
 
     fn write_channel_cache_in_tx(
@@ -2729,8 +3010,10 @@ impl SqliteClientStore {
         let max_bytes = self.channel_cache_max_bytes;
         let entry_bytes = state.len() as u64;
         if entry_bytes > max_bytes {
-            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
-            stmt.execute(params![channel])?;
+            let mut del_cache = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+            del_cache.execute(params![channel])?;
+            let mut del_slices = tx.prepare_cached(SQL_CHANNEL_SLICES_DELETE_CHANNEL)?;
+            del_slices.execute(params![channel])?;
             return Ok(());
         }
 
@@ -2742,55 +3025,162 @@ impl SqliteClientStore {
         })?;
         let used_at = self.next_cache_used_at();
         {
-            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_UPSERT)?;
+            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_UPSERT_PRESERVE_SEQ)?;
             stmt.execute(params![channel, generation, bytes_i64, used_at, state])?;
         }
 
-        let total_bytes: i64 = {
-            let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_TOTAL_BYTES)?;
-            stmt.query_row([], |row| row.get(0))?
-        };
-        let total_u64 = u64::try_from(total_bytes.max(0)).unwrap_or(0);
-        if total_u64 > max_bytes {
-            let mut excess = total_u64 - max_bytes;
-            let mut victims: Vec<String> = Vec::new();
-            {
-                let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_EVICT_CANDIDATES)?;
-                let mut rows = stmt.query(params![channel])?;
-                while excess > 0 {
-                    let Some(row) = rows.next()? else {
-                        break;
-                    };
-                    let victim_channel: String = row.get(0)?;
-                    let victim_bytes: i64 = row.get(1)?;
-                    let victim_u64 = u64::try_from(victim_bytes.max(0)).unwrap_or(0);
-                    victims.push(victim_channel);
-                    excess = excess.saturating_sub(victim_u64);
-                }
-            }
-            if !victims.is_empty() {
-                let mut del_stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
-                for victim in victims {
-                    del_stmt.execute(params![victim])?;
-                }
-            }
+        self.enforce_channel_cache_lru_in_tx(tx, channel)
+    }
+
+    /// Writes a slice-synced channel payload with explicit `seq` and optional `owner_slice` tag,
+    /// enforcing the configured `channel_cache_max_bytes` LRU budget.
+    ///
+    /// Returns `Ok(false)` if caching is disabled (`channel_cache_max_bytes == 0`) or `state`
+    /// exceeds `channel_cache_max_bytes`.
+    pub fn write_synced_channel_cache(
+        &self,
+        channel: &str,
+        owner_slice: Option<&str>,
+        generation: &str,
+        seq: i64,
+        state: &[u8],
+    ) -> Result<bool, SqliteError> {
+        Ok(self.write_synced_channel_cache_checked(
+            channel,
+            owner_slice,
+            generation,
+            seq,
+            state,
+            None,
+        )? == SyncedChannelCacheWrite::Written)
+    }
+
+    /// Writes a slice-synced channel payload with optional optimistic concurrency check on
+    /// `expected_used_at`: when `Some(expected)` is supplied, checks inside the `IMMEDIATE`
+    /// transaction that the row's current `used_at` matches `expected` (`None` if row was absent)
+    /// and returns [`SyncedChannelCacheWrite::Conflict`] without overwriting if a concurrent
+    /// local write modified the row.
+    pub fn write_synced_channel_cache_checked(
+        &self,
+        channel: &str,
+        owner_slice: Option<&str>,
+        generation: &str,
+        seq: i64,
+        state: &[u8],
+        expected_used_at: Option<Option<i64>>,
+    ) -> Result<SyncedChannelCacheWrite, SqliteError> {
+        let max_bytes = self.channel_cache_max_bytes;
+        if max_bytes == 0 {
+            return Ok(SyncedChannelCacheWrite::Skipped);
         }
+        let entry_bytes = state.len() as u64;
+        if entry_bytes > max_bytes {
+            return Ok(SyncedChannelCacheWrite::Skipped);
+        }
+        let bytes_i64 = i64::try_from(entry_bytes).map_err(|_| {
+            SqliteError::InvalidSchema(format!(
+                "channel cache entry size {} exceeds SQLite i64 range",
+                entry_bytes
+            ))
+        })?;
 
-        Ok(())
+        self.run_in_channel_cache_tx("_warpsync_channel_cache_synced_write", |tx| {
+            if let Some(expected) = expected_used_at {
+                let current: Option<i64> = {
+                    let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_SELECT_USED_AT)?;
+                    stmt.query_row(params![channel], |row| row.get(0))
+                        .optional()?
+                };
+                if current != expected {
+                    return Ok(SyncedChannelCacheWrite::Conflict);
+                }
+            }
+            let used_at = self.next_cache_used_at();
+            {
+                let mut stmt = tx.prepare_cached(SQL_CHANNEL_CACHE_UPSERT_SYNCED)?;
+                stmt.execute(params![channel, generation, seq, bytes_i64, used_at, state])?;
+            }
+            if let Some(slice) = owner_slice {
+                let mut tag_stmt = tx.prepare_cached(SQL_CHANNEL_SLICES_INSERT)?;
+                tag_stmt.execute(params![channel, slice])?;
+            }
+            self.enforce_channel_cache_lru_in_tx(tx, channel)?;
+            Ok(SyncedChannelCacheWrite::Written)
+        })
     }
 
-    /// Removes the cached entry for `channel`, if present.
+    /// Atomically removes `slice` ownership from `__warpsync_channel_slices` and deletes from
+    /// `__warpsync_channel_cache` every channel that no longer has any owning slice.
+    ///
+    /// Returns the list of channel names whose cache rows were actually deleted.
+    pub fn remove_channels_for_slice(&self, slice: &str) -> Result<Vec<String>, SqliteError> {
+        self.run_in_channel_cache_tx("_warpsync_channel_slices_remove", |tx| {
+            let candidates: Vec<String> = {
+                let mut stmt = tx.prepare_cached(SQL_CHANNEL_SLICES_SELECT_BY_SLICE)?;
+                let rows = stmt.query_map(params![slice], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            if candidates.is_empty() {
+                return Ok(Vec::new());
+            }
+            {
+                let mut del_slice = tx.prepare_cached(SQL_CHANNEL_SLICES_DELETE_BY_SLICE)?;
+                del_slice.execute(params![slice])?;
+            }
+            let mut has_any = tx.prepare_cached(SQL_CHANNEL_SLICES_HAS_ANY)?;
+            let mut del_cache = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+            let mut removed = Vec::new();
+            for channel in candidates {
+                let still_owned: Option<i64> =
+                    has_any.query_row(params![&channel], |row| row.get(0)).optional()?;
+                if still_owned.is_none() {
+                    let deleted = del_cache.execute(params![&channel])?;
+                    if deleted > 0 {
+                        removed.push(channel);
+                    }
+                }
+            }
+            Ok(removed)
+        })
+    }
+
+    /// Removes the cached entry and slice ownership rows for `channel`, if present.
     pub fn remove_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
-        let mut stmt = self.conn.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
-        stmt.execute(params![channel])?;
-        Ok(())
+        self.run_in_channel_cache_tx("_warpsync_channel_cache_remove", |tx| {
+            let mut del_cache = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+            del_cache.execute(params![channel])?;
+            let mut del_slices = tx.prepare_cached(SQL_CHANNEL_SLICES_DELETE_CHANNEL)?;
+            del_slices.execute(params![channel])?;
+            Ok(())
+        })
     }
 
-    /// Removes all entries from the channel disk cache.
+    /// Atomically removes the cached entries and slice ownership rows for all `channels` in one
+    /// transaction.
+    pub fn remove_channel_caches(&self, channels: &[String]) -> Result<(), SqliteError> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.run_in_channel_cache_tx("_warpsync_channel_cache_remove_batch", |tx| {
+            let mut del_cache = tx.prepare_cached(SQL_CHANNEL_CACHE_DELETE)?;
+            let mut del_slices = tx.prepare_cached(SQL_CHANNEL_SLICES_DELETE_CHANNEL)?;
+            for channel in channels {
+                del_cache.execute(params![channel])?;
+                del_slices.execute(params![channel])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes all entries and slice ownership rows from the channel disk cache.
     pub fn clear_channel_cache(&self) -> Result<(), SqliteError> {
-        let mut stmt = self.conn.prepare_cached(SQL_CHANNEL_CACHE_CLEAR)?;
-        stmt.execute([])?;
-        Ok(())
+        self.run_in_channel_cache_tx("_warpsync_channel_cache_clear", |tx| {
+            let mut clear_cache = tx.prepare_cached(SQL_CHANNEL_CACHE_CLEAR)?;
+            clear_cache.execute([])?;
+            let mut clear_slices = tx.prepare_cached(SQL_CHANNEL_SLICES_CLEAR)?;
+            clear_slices.execute([])?;
+            Ok(())
+        })
     }
 
     /// Reads all currently visible rows across every table in the schema.

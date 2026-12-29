@@ -181,6 +181,15 @@ impl ClientSender {
         }
     }
 
+    fn try_send_binary(&self, frame: Bytes) -> Result<(), SendFailure> {
+        match self {
+            ClientSender::Raw(tx) => tx
+                .try_send(OutboundFrame::Binary(frame))
+                .map_err(SendFailure::from),
+            ClientSender::Typed(_) => Err(SendFailure::Closed),
+        }
+    }
+
     async fn send_frame(&self, frame: ServerFrame) -> Result<(), SendFailure> {
         let sent = match self {
             ClientSender::Raw(tx) => tx.send(OutboundFrame::Frame(frame)).await.is_ok(),
@@ -301,8 +310,8 @@ impl HubState {
         let Some(handle) = self.clients.get_mut(client_id) else {
             return;
         };
+        let client_key = Arc::clone(&handle.id);
         if handle.subscribed.insert(slice.clone()) {
-            let client_key = Arc::clone(&handle.id);
             self.slice_subscribers
                 .entry(slice.clone())
                 .or_default()
@@ -344,14 +353,14 @@ impl HubState {
         self.send_caught_up(counters, client_id, slice, self.watermark);
     }
 
-    /// Sends `CaughtUp` to clients that know the frame.
+    /// Sends `CaughtUp` to clients that know the frame. Returns whether the client is still alive.
     fn send_caught_up(
         &mut self,
         counters: &HubCounters,
         client_id: &str,
         slice: &SliceId,
         cursor: Cursor,
-    ) {
+    ) -> bool {
         let understands = self
             .clients
             .get(client_id)
@@ -364,7 +373,9 @@ impl HubState {
                     slice: slice.clone(),
                     cursor,
                 },
-            );
+            )
+        } else {
+            self.clients.contains_key(client_id)
         }
     }
 
@@ -572,6 +583,90 @@ impl AsyncSyncHub {
             state: RwLock::new(HubState::new(history)),
             counters: HubCounters::default(),
         }
+    }
+
+    /// Sends a structured [`ServerFrame`] to `client_id` only if its active `connection_id` matches.
+    pub fn send_frame_to_connection(
+        &self,
+        client_id: &str,
+        connection_id: u64,
+        frame: ServerFrame,
+    ) -> bool {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let matches = state
+            .clients
+            .get(client_id)
+            .is_some_and(|h| h.connection_id == connection_id);
+        if !matches {
+            return false;
+        }
+        state.try_send(&self.counters, client_id, frame)
+    }
+
+    /// Sends a zero-copy binary WebSocket frame to `client_id` only if its active `connection_id`
+    /// matches.
+    pub fn send_binary_to_connection(
+        &self,
+        client_id: &str,
+        connection_id: u64,
+        frame: Bytes,
+    ) -> bool {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let result = match state.clients.get(client_id) {
+            Some(handle) if handle.connection_id == connection_id => handle.tx.try_send_binary(frame),
+            _ => return false,
+        };
+        state.settle_send(&self.counters, client_id, result)
+    }
+
+    /// Atomically sends a structured [`ServerFrame`] to `client_id` only if `revocation_epoch`
+    /// still equals `expected_epoch` under the hub write lock and its active `connection_id`
+    /// matches. Returns `None` if a concurrent revocation changed the epoch, `Some(true)` if
+    /// queued, or `Some(false)` if the connection is gone or its outbound queue is full.
+    pub fn send_frame_to_connection_if_epoch(
+        &self,
+        client_id: &str,
+        connection_id: u64,
+        frame: ServerFrame,
+        expected_epoch: u64,
+    ) -> Option<bool> {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if self.counters.revocation_epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        let matches = state
+            .clients
+            .get(client_id)
+            .is_some_and(|h| h.connection_id == connection_id);
+        if !matches {
+            return Some(false);
+        }
+        Some(state.try_send(&self.counters, client_id, frame))
+    }
+
+    /// Atomically sends a zero-copy binary WebSocket frame to `client_id` only if
+    /// `revocation_epoch` still equals `expected_epoch` under the hub write lock and its active
+    /// `connection_id` matches. Returns `None` if a concurrent revocation changed the epoch,
+    /// `Some(true)` if queued, or `Some(false)` if the connection is gone or its outbound queue
+    /// is full.
+    pub fn send_binary_to_connection_if_epoch(
+        &self,
+        client_id: &str,
+        connection_id: u64,
+        frame: Bytes,
+        expected_epoch: u64,
+    ) -> Option<bool> {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if self.counters.revocation_epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        let result = match state.clients.get(client_id) {
+            Some(handle) if handle.connection_id == connection_id => {
+                handle.tx.try_send_binary(frame)
+            }
+            _ => return Some(false),
+        };
+        Some(state.settle_send(&self.counters, client_id, result))
     }
 
     /// Seeds the hub's starting watermark (e.g. from `sync_outbox_meta.last_published_seq`) so a
@@ -1109,8 +1204,12 @@ impl AsyncSyncHub {
             };
 
             let Some(cursor) = sub.cursor else {
-                self.subscribe_with_snapshot(&client, &sub.slice, SnapshotStart::Requested(sub.snapshot_position))
-                    .await;
+                self.subscribe_with_snapshot(
+                    &client,
+                    &sub.slice,
+                    SnapshotStart::Requested(sub.snapshot_position),
+                )
+                .await;
                 continue;
             };
             let cursor = if unchanged.contains(&sub.slice) {

@@ -65,6 +65,8 @@ pub struct MobileConnectOptions {
     pub slice_tables: Option<HashMap<String, Vec<String>>>,
     #[uniffi(default = None)]
     pub channel_cache_max_bytes: Option<u64>,
+    #[uniffi(default = None)]
+    pub max_synced_channel_bytes: Option<u64>,
 }
 
 /// Configuration for opening an offline-first local SQLite database via
@@ -104,6 +106,8 @@ pub struct MobileSyncSessionOptions {
     pub pong_timeout_ms: Option<u32>,
     #[uniffi(default = None)]
     pub connect_timeout_ms: Option<u32>,
+    #[uniffi(default = None)]
+    pub max_synced_channel_bytes: Option<u64>,
 }
 
 /// Options controlling sync priority and post-unsubscribe TTL retention for
@@ -701,6 +705,9 @@ impl WarpSyncMobileClient {
             config.slice_tables = Some(slice_tables.into_iter().collect());
         }
         config.channel_cache_max_bytes = options.channel_cache_max_bytes;
+        if let Some(max_bytes) = options.max_synced_channel_bytes {
+            config.max_synced_channel_bytes = max_bytes;
+        }
 
         if let Some(ms) = options.initial_backoff_ms {
             config.initial_backoff = Duration::from_millis(u64::from(ms));
@@ -805,6 +812,9 @@ impl WarpSyncMobileClient {
         let mut sync_config =
             SyncSessionConfig::new(options.ws_url, options.client_id, token_provider.clone());
         sync_config.initial_slices = slice_ids;
+        if let Some(max_bytes) = options.max_synced_channel_bytes {
+            sync_config.max_synced_channel_bytes = max_bytes;
+        }
         if let Some(ms) = options.initial_backoff_ms {
             sync_config.initial_backoff = Duration::from_millis(u64::from(ms));
         }
@@ -998,6 +1008,20 @@ impl WarpSyncMobileClient {
     pub fn clear_channel_cache(&self) -> Result<(), MobileSyncError> {
         self.block_on(self.client.clear_channel_cache())
             .map_err(client_err)
+    }
+
+    /// Requests background Yjs channel sync for `channels`, optionally associating ownership with
+    /// `slice` in `__warpsync_channel_slices`.
+    pub fn sync_channels(
+        &self,
+        channels: Vec<String>,
+        slice: Option<String>,
+    ) -> Result<(), MobileSyncError> {
+        self.block_on(
+            self.client
+                .sync_channels(channels, slice.map(SliceId::new)),
+        )
+        .map_err(client_err)
     }
 
     /// Subscribes to sync status changes and pushes JSON-serialized [`SyncStatus`] updates to
@@ -1804,6 +1828,7 @@ mod tests {
             connect_timeout_ms: None,
             slice_tables: None,
             channel_cache_max_bytes: None,
+            max_synced_channel_bytes: None,
         });
         assert!(matches!(bad, Err(MobileSyncError::InvalidInput { .. })));
 
@@ -1822,6 +1847,7 @@ mod tests {
             connect_timeout_ms: Some(250),
             slice_tables: None,
             channel_cache_max_bytes: None,
+            max_synced_channel_bytes: None,
         })
         .expect("connect should succeed locally");
 
@@ -2000,6 +2026,7 @@ mod tests {
             connect_timeout_ms: Some(250),
             slice_tables: Some(slice_tables),
             channel_cache_max_bytes: None,
+            max_synced_channel_bytes: Some(512 * 1024),
         })
         .expect("connect with source_name and slice_tables");
 
@@ -2626,6 +2653,7 @@ mod tests {
                 ping_interval_ms: None,
                 pong_timeout_ms: None,
                 connect_timeout_ms: Some(250),
+                max_synced_channel_bytes: Some(1024 * 1024),
             })
             .expect("connect_sync");
 

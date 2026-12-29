@@ -8,8 +8,10 @@ use thiserror::Error;
 /// Current WarpSync wire protocol version.
 ///
 /// Version 2 added [`ServerFrame::CaughtUp`]. Version 3 added [`ServerFrame::SnapshotPart`], which
-/// lets an interrupted snapshot continue where it stopped.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// lets an interrupted snapshot continue where it stopped. Version 4 added client-driven
+/// background channel sync ([`ClientFrame::ChannelSyncCheck`], [`ServerFrame::ChannelSyncDigests`],
+/// [`ClientFrame::ChannelSyncPull`], and [`ChannelSyncBinaryFrame`]).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Oldest client version servers still accept, so a server can be upgraded before its clients.
 /// Clients need a server at least as new as they are.
@@ -238,6 +240,15 @@ impl SliceSubscription {
     }
 }
 
+/// Compact version digest of a channel returned in [`ServerFrame::ChannelSyncDigests`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelDigest {
+    pub channel: String,
+    pub generation: String,
+    pub seq: i64,
+    pub bytes: u64,
+}
+
 /// Server-assigned numeric identifier for an active multiplexed binary channel.
 ///
 /// IDs are assigned canonically per active channel/room on the server so a single encoded
@@ -267,15 +278,159 @@ pub mod channel_frame_kind {
     pub const YJS_AWARENESS: u8 = 0x13;
     /// Yjs stateless message on a document channel (UTF-8 JSON or binary).
     pub const YJS_STATELESS: u8 = 0x14;
+    /// Background channel sync payload (carried on reserved `channel_id = 0`).
+    pub const CHANNEL_SYNC_PAYLOAD: u8 = 0x20;
 }
 
-/// Errors decoding a [`BinaryChannelFrame`].
+/// Flag bit 0 in [`ChannelSyncBinaryFrame`]: payload is a full document snapshot rather than a delta.
+pub const CHANNEL_SYNC_FLAG_FULL_SNAPSHOT: u8 = 0x01;
+
+/// Minimum length of a [`ChannelSyncBinaryFrame`] with empty strings and payload:
+/// `[0u32 LE (4)][0x20 (1)][request_id (4)][seq (8)][flags (1)][channel_len (2)][gen_len (2)]`.
+pub const CHANNEL_SYNC_FRAME_MIN_LEN: usize = 22;
+
+/// Errors decoding a [`BinaryChannelFrame`] or [`ChannelSyncBinaryFrame`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum BinaryFrameError {
     #[error("binary channel frame too short: got {len} bytes, need at least {CHANNEL_FRAME_HEADER_LEN}")]
     TooShort { len: usize },
     #[error("reserved channel_id 0 in binary frame")]
     InvalidChannelId,
+    #[error("unexpected binary frame kind 0x{kind:02x}")]
+    InvalidKind { kind: u8 },
+    #[error("truncated field {field:?} in binary frame")]
+    TruncatedField { field: &'static str },
+    #[error("invalid UTF-8 in field {field:?} of binary frame")]
+    InvalidUtf8 { field: &'static str },
+    #[error("field {field:?} length {len} exceeds u16::MAX")]
+    FieldTooLong { field: &'static str, len: usize },
+}
+
+/// Returns `true` if `buf` begins with the reserved header `[0u32 LE][CHANNEL_SYNC_PAYLOAD]`.
+pub fn is_channel_sync_binary_frame(buf: &[u8]) -> bool {
+    buf.len() >= CHANNEL_FRAME_HEADER_LEN
+        && buf[0] == 0
+        && buf[1] == 0
+        && buf[2] == 0
+        && buf[3] == 0
+        && buf[4] == channel_frame_kind::CHANNEL_SYNC_PAYLOAD
+}
+
+/// Zero-copy binary response to [`ClientFrame::ChannelSyncPull`] carried on reserved `channel_id = 0`.
+///
+/// Wire layout:
+/// `[0u32 LE][0x20u8][request_id: u32 LE][seq: i64 LE][flags: u8]`
+/// `[channel_len: u16 LE][channel UTF-8][generation_len: u16 LE][generation UTF-8]`
+/// `[payload: raw Yjs v1 bytes]`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelSyncBinaryFrame {
+    pub request_id: u32,
+    pub seq: i64,
+    pub is_full_snapshot: bool,
+    pub channel: String,
+    pub generation: String,
+    pub payload: Bytes,
+}
+
+impl ChannelSyncBinaryFrame {
+    /// Encodes this frame into a single contiguous `Bytes` buffer.
+    pub fn encode(&self) -> Result<Bytes, BinaryFrameError> {
+        let channel_bytes = self.channel.as_bytes();
+        let gen_bytes = self.generation.as_bytes();
+
+        let channel_len = u16::try_from(channel_bytes.len()).map_err(|_| {
+            BinaryFrameError::FieldTooLong {
+                field: "channel",
+                len: channel_bytes.len(),
+            }
+        })?;
+        let gen_len = u16::try_from(gen_bytes.len()).map_err(|_| {
+            BinaryFrameError::FieldTooLong {
+                field: "generation",
+                len: gen_bytes.len(),
+            }
+        })?;
+
+        let total_len =
+            CHANNEL_SYNC_FRAME_MIN_LEN + channel_bytes.len() + gen_bytes.len() + self.payload.len();
+        let mut out = BytesMut::with_capacity(total_len);
+        out.put_u32_le(0);
+        out.put_u8(channel_frame_kind::CHANNEL_SYNC_PAYLOAD);
+        out.put_u32_le(self.request_id);
+        out.put_i64_le(self.seq);
+        out.put_u8(if self.is_full_snapshot {
+            CHANNEL_SYNC_FLAG_FULL_SNAPSHOT
+        } else {
+            0
+        });
+        out.put_u16_le(channel_len);
+        out.put_slice(channel_bytes);
+        out.put_u16_le(gen_len);
+        out.put_slice(gen_bytes);
+        out.put_slice(&self.payload);
+        Ok(out.freeze())
+    }
+
+    /// Decodes a binary WebSocket message without copying the trailing payload bytes.
+    pub fn decode(buf: Bytes) -> Result<Self, BinaryFrameError> {
+        if buf.len() < CHANNEL_FRAME_HEADER_LEN {
+            return Err(BinaryFrameError::TooShort { len: buf.len() });
+        }
+        let channel_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if channel_id != 0 {
+            return Err(BinaryFrameError::InvalidChannelId);
+        }
+        let kind = buf[4];
+        if kind != channel_frame_kind::CHANNEL_SYNC_PAYLOAD {
+            return Err(BinaryFrameError::InvalidKind { kind });
+        }
+        if buf.len() < CHANNEL_SYNC_FRAME_MIN_LEN {
+            return Err(BinaryFrameError::TooShort { len: buf.len() });
+        }
+
+        let request_id = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
+        let seq = i64::from_le_bytes([
+            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
+        ]);
+        let flags = buf[17];
+        let is_full_snapshot = (flags & CHANNEL_SYNC_FLAG_FULL_SNAPSHOT) != 0;
+
+        let mut pos = 18usize;
+        let read_str = |pos: &mut usize, field: &'static str| -> Result<String, BinaryFrameError> {
+            let len_end = pos
+                .checked_add(2)
+                .ok_or(BinaryFrameError::TruncatedField { field })?;
+            if len_end > buf.len() {
+                return Err(BinaryFrameError::TruncatedField { field });
+            }
+            let len = u16::from_le_bytes([buf[*pos], buf[*pos + 1]]) as usize;
+            *pos = len_end;
+            let str_end = pos
+                .checked_add(len)
+                .ok_or(BinaryFrameError::TruncatedField { field })?;
+            if str_end > buf.len() {
+                return Err(BinaryFrameError::TruncatedField { field });
+            }
+            let s = std::str::from_utf8(&buf[*pos..str_end])
+                .map_err(|_| BinaryFrameError::InvalidUtf8 { field })?
+                .to_string();
+            *pos = str_end;
+            Ok(s)
+        };
+
+        let channel = read_str(&mut pos, "channel")?;
+        let generation = read_str(&mut pos, "generation")?;
+        let payload = buf.slice(pos..);
+
+        Ok(Self {
+            request_id,
+            seq,
+            is_full_snapshot,
+            channel,
+            generation,
+            payload,
+        })
+    }
 }
 
 /// Zero-copy multiplexed binary frame carried inside WebSocket `Message::Binary`.
@@ -344,6 +499,18 @@ pub enum ClientFrame {
     },
     ChannelLeave {
         channel_id: ChannelId,
+    },
+    ChannelSyncCheck {
+        request_id: u32,
+        channels: Vec<String>,
+    },
+    ChannelSyncPull {
+        request_id: u32,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<i64>,
     },
 }
 
@@ -414,6 +581,12 @@ pub enum ServerFrame {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<serde_json::Value>,
+    },
+    ChannelSyncDigests {
+        request_id: u32,
+        channels: Vec<ChannelDigest>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        denied: Vec<String>,
     },
     Error {
         code: String,
@@ -504,6 +677,14 @@ struct ChannelErrorWire {
     message: String,
     #[serde(default)]
     meta: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ChannelSyncDigestsWire {
+    request_id: u32,
+    channels: Vec<ChannelDigest>,
+    #[serde(default)]
+    denied: Vec<String>,
 }
 
 /// Scans the leading JSON object key when `"type"` is first, returning its plain ASCII
@@ -648,6 +829,14 @@ pub fn deserialize_server_frame(text: &str) -> Result<ServerFrame, serde_json::E
                 code: w.code,
                 message: w.message,
                 meta: w.meta,
+            })
+        }
+        Some("channel_sync_digests") => {
+            let w: ChannelSyncDigestsWire = serde_json::from_str(text)?;
+            Ok(ServerFrame::ChannelSyncDigests {
+                request_id: w.request_id,
+                channels: w.channels,
+                denied: w.denied,
             })
         }
         Some("error") => {
@@ -877,6 +1066,29 @@ mod tests {
                 message: "cache generation mismatch".into(),
                 meta: Some(json!({"generation": "gen-2"})),
             },
+            ServerFrame::ChannelSyncDigests {
+                request_id: 9,
+                channels: vec![
+                    ChannelDigest {
+                        channel: "doc:d1".into(),
+                        generation: "gen-1".into(),
+                        seq: 12,
+                        bytes: 4096,
+                    },
+                    ChannelDigest {
+                        channel: "canvas:c2".into(),
+                        generation: "gen-2".into(),
+                        seq: 1,
+                        bytes: 0,
+                    },
+                ],
+                denied: vec!["doc:forbidden".into()],
+            },
+            ServerFrame::ChannelSyncDigests {
+                request_id: 10,
+                channels: vec![],
+                denied: vec![],
+            },
             ServerFrame::Error {
                 code: "forbidden_slice".into(),
                 message: "slice not granted".into(),
@@ -903,6 +1115,170 @@ mod tests {
         assert_eq!(
             BinaryChannelFrame::decode(zero_id),
             Err(BinaryFrameError::InvalidChannelId)
+        );
+    }
+
+    #[test]
+    fn channel_sync_binary_frame_roundtrip_and_validation() {
+        let frame = ChannelSyncBinaryFrame {
+            request_id: 77,
+            seq: 123456789,
+            is_full_snapshot: true,
+            channel: "doc:d-é".into(),
+            generation: "gen-uuid-1".into(),
+            payload: Bytes::from_static(b"\x01\x02\x03yjs-bytes"),
+        };
+        let encoded = frame.encode().unwrap();
+        assert!(is_channel_sync_binary_frame(&encoded));
+        // BinaryChannelFrame::decode must continue rejecting channel_id == 0.
+        assert_eq!(
+            BinaryChannelFrame::decode(encoded.clone()),
+            Err(BinaryFrameError::InvalidChannelId)
+        );
+        let decoded = ChannelSyncBinaryFrame::decode(encoded.clone()).unwrap();
+        assert_eq!(decoded, frame);
+
+        // Delta frame (flags = 0) with empty payload.
+        let delta = ChannelSyncBinaryFrame {
+            request_id: 78,
+            seq: 5,
+            is_full_snapshot: false,
+            channel: "doc:d2".into(),
+            generation: "gen-2".into(),
+            payload: Bytes::new(),
+        };
+        let enc_delta = delta.encode().unwrap();
+        assert!(is_channel_sync_binary_frame(&enc_delta));
+        assert_eq!(ChannelSyncBinaryFrame::decode(enc_delta).unwrap(), delta);
+
+        // Non-zero channel_id is not a channel sync frame.
+        let regular = encode_channel_frame(1, channel_frame_kind::CHANNEL_SYNC_PAYLOAD, b"abc");
+        assert!(!is_channel_sync_binary_frame(&regular));
+        assert_eq!(
+            ChannelSyncBinaryFrame::decode(regular),
+            Err(BinaryFrameError::InvalidChannelId)
+        );
+
+        // Wrong kind on channel_id == 0.
+        let wrong_kind = encode_channel_frame(0, channel_frame_kind::YJS_UPDATE, &[0u8; 32]);
+        assert!(!is_channel_sync_binary_frame(&wrong_kind));
+        assert_eq!(
+            ChannelSyncBinaryFrame::decode(wrong_kind),
+            Err(BinaryFrameError::InvalidKind {
+                kind: channel_frame_kind::YJS_UPDATE
+            })
+        );
+
+        // Truncated header / field bounds.
+        assert_eq!(
+            ChannelSyncBinaryFrame::decode(Bytes::from_static(&[0, 0, 0, 0, 0x20, 1, 2])),
+            Err(BinaryFrameError::TooShort { len: 7 })
+        );
+        assert!(matches!(
+            ChannelSyncBinaryFrame::decode(encoded.slice(0..24)),
+            Err(BinaryFrameError::TruncatedField { .. })
+        ));
+
+        // Invalid UTF-8 in channel field.
+        let mut bad_utf8 = BytesMut::new();
+        bad_utf8.put_u32_le(0);
+        bad_utf8.put_u8(channel_frame_kind::CHANNEL_SYNC_PAYLOAD);
+        bad_utf8.put_u32_le(1);
+        bad_utf8.put_i64_le(1);
+        bad_utf8.put_u8(0);
+        bad_utf8.put_u16_le(2);
+        bad_utf8.put_slice(&[0xff, 0xfe]);
+        bad_utf8.put_u16_le(0);
+        assert_eq!(
+            ChannelSyncBinaryFrame::decode(bad_utf8.freeze()),
+            Err(BinaryFrameError::InvalidUtf8 { field: "channel" })
+        );
+    }
+
+    #[test]
+    fn protocol_v4_json_roundtrip_and_unknown_subscribe_fields_compat() {
+        // Subscribe tolerates unknown fields (e.g. legacy sync_channels) without error.
+        let compat_sub: ClientFrame = serde_json::from_str(
+            r#"{"type":"subscribe","slices":[{"slice":"space:s1","sync_channels":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            compat_sub,
+            ClientFrame::Subscribe {
+                slices: vec![SliceSubscription::new(SliceId::new("space:s1"), None)]
+            }
+        );
+
+        // ChannelSyncCheck round-trip.
+        let check = ClientFrame::ChannelSyncCheck {
+            request_id: 7,
+            channels: vec!["doc:d1".into(), "canvas:c2".into()],
+        };
+        let check_json = serde_json::to_string(&check).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClientFrame>(&check_json).unwrap(),
+            check
+        );
+
+        // ChannelSyncPull round-trip (with and without optional generation / since_seq).
+        let pull_full = ClientFrame::ChannelSyncPull {
+            request_id: 1,
+            channel: "doc:d1".into(),
+            generation: None,
+            since_seq: None,
+        };
+        let pull_full_json = serde_json::to_string(&pull_full).unwrap();
+        assert!(!pull_full_json.contains("generation"));
+        assert!(!pull_full_json.contains("since_seq"));
+        assert_eq!(
+            serde_json::from_str::<ClientFrame>(&pull_full_json).unwrap(),
+            pull_full
+        );
+
+        let pull_delta = ClientFrame::ChannelSyncPull {
+            request_id: 2,
+            channel: "doc:d1".into(),
+            generation: Some("gen-1".into()),
+            since_seq: Some(42),
+        };
+        let pull_delta_json = serde_json::to_string(&pull_delta).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClientFrame>(&pull_delta_json).unwrap(),
+            pull_delta
+        );
+
+        // ChannelSyncDigests omits empty denied vector when serialized and handles reordered keys.
+        let empty_denied = ServerFrame::ChannelSyncDigests {
+            request_id: 3,
+            channels: vec![ChannelDigest {
+                channel: "doc:d1".into(),
+                generation: "g1".into(),
+                seq: 3,
+                bytes: 10,
+            }],
+            denied: vec![],
+        };
+        let empty_denied_json = serde_json::to_string(&empty_denied).unwrap();
+        assert!(!empty_denied_json.contains("denied"));
+        assert_eq!(
+            deserialize_server_frame(&empty_denied_json).unwrap(),
+            empty_denied
+        );
+
+        let reordered = r#"{"channels":[{"bytes":10,"channel":"doc:d1","generation":"g1","seq":3}],"denied":["doc:x"],"request_id":3,"type":"channel_sync_digests"}"#;
+        assert_eq!(peek_leading_type_tag(reordered), None);
+        assert_eq!(
+            deserialize_server_frame(reordered).unwrap(),
+            ServerFrame::ChannelSyncDigests {
+                request_id: 3,
+                channels: vec![ChannelDigest {
+                    channel: "doc:d1".into(),
+                    generation: "g1".into(),
+                    seq: 3,
+                    bytes: 10,
+                }],
+                denied: vec!["doc:x".into()],
+            }
         );
     }
 

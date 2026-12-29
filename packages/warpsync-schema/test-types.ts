@@ -155,6 +155,8 @@ const serverCfg = sync.toServerConfig({
     prefixes: ['doc'],
     flush_interval_ms: 300,
     compact_after_updates: 64,
+    channel_sync_max_bytes: 2 * 1024 * 1024,
+    channel_sync_max_check_channels: 64,
   },
 });
 const sub = sync.subset(['tasks']);

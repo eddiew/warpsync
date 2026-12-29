@@ -381,6 +381,7 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
         CREATE TABLE IF NOT EXISTS __warpsync_channel_cache (
             channel TEXT PRIMARY KEY,
             generation TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0,
             bytes INTEGER NOT NULL,
             used_at INTEGER NOT NULL,
             state BLOB NOT NULL
@@ -388,9 +389,36 @@ pub(crate) fn ensure_internal_tables(conn: &Connection) -> Result<(), SqliteErro
 
         CREATE INDEX IF NOT EXISTS idx_warpsync_channel_cache_used_at
             ON __warpsync_channel_cache (used_at, channel, bytes);
+
+        CREATE TABLE IF NOT EXISTS __warpsync_channel_slices (
+            channel TEXT NOT NULL,
+            slice TEXT NOT NULL,
+            PRIMARY KEY (channel, slice)
+        );
+
+        DROP INDEX IF EXISTS idx_warpsync_channel_slices_slice;
+        CREATE INDEX IF NOT EXISTS idx_warpsync_channel_slices_slice_channel
+            ON __warpsync_channel_slices (slice, channel);
         "#,
     )?;
     add_missing_pending_columns(conn)?;
+    add_missing_channel_cache_columns(conn)?;
+    Ok(())
+}
+
+/// Databases created before protocol v4 lack the `seq` column on `__warpsync_channel_cache`.
+/// Add it in place with default `0` so existing cached entries migrate cleanly.
+fn add_missing_channel_cache_columns(conn: &Connection) -> Result<(), SqliteError> {
+    let existing: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('__warpsync_channel_cache')")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        names.collect::<Result<_, _>>()?
+    };
+    if !existing.iter().any(|c| c == "seq") {
+        conn.execute_batch(
+            "ALTER TABLE __warpsync_channel_cache ADD COLUMN seq INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     Ok(())
 }
 

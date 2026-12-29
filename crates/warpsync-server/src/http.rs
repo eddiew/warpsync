@@ -14,6 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::future::join_all;
+#[cfg(feature = "yjs")]
+use futures_util::stream;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -21,9 +23,19 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "channels")]
 use tokio::sync::mpsc;
+#[cfg(feature = "yjs")]
+use tokio::sync::Semaphore;
+#[cfg(feature = "yjs")]
+use tokio::task::AbortHandle;
 #[cfg(feature = "channels")]
 use warpsync_channels::{ChannelHub, PeerSink};
-use warpsync_protocol::{ClientFrame, ServerFrame, SliceId, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use warpsync_protocol::{
+    ClientFrame, ServerFrame, SliceId, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+};
+#[cfg(feature = "yjs")]
+use warpsync_protocol::{ChannelDigest, ChannelSyncBinaryFrame};
+#[cfg(feature = "yjs")]
+use warpsync_yjs::{YjsModule, YjsSyncRead};
 
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,6 +74,51 @@ pub struct ServerConfig {
     pub internal_secret: Option<String>,
 }
 
+/// Protocol version that added client-driven background channel sync.
+const CHANNEL_SYNC_PROTOCOL_VERSION: u32 = 4;
+#[cfg(feature = "yjs")]
+const MAX_CONCURRENT_CHECKS_PER_CONNECTION: usize = 2;
+#[cfg(feature = "yjs")]
+const MAX_CONCURRENT_SERVER_CHECKS: usize = 64;
+#[cfg(feature = "yjs")]
+const MAX_CONCURRENT_SERVER_CHECK_AUTHS: usize = 16;
+#[cfg(feature = "yjs")]
+const MAX_CONCURRENT_PULLS_PER_CONNECTION: usize = 2;
+#[cfg(feature = "yjs")]
+const MAX_CONCURRENT_SERVER_PULLS: usize = 64;
+#[cfg(feature = "yjs")]
+const CHECK_AUTH_CONCURRENCY: usize = 8;
+#[cfg(feature = "yjs")]
+const MAX_CHANNEL_NAME_BYTES: usize = 1024;
+
+#[cfg(feature = "yjs")]
+struct ChannelSyncTasksDropGuard {
+    handles: Vec<AbortHandle>,
+}
+
+#[cfg(feature = "yjs")]
+impl ChannelSyncTasksDropGuard {
+    fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, handle: AbortHandle) {
+        self.handles.retain(|h| !h.is_finished());
+        self.handles.push(handle);
+    }
+}
+
+#[cfg(feature = "yjs")]
+impl Drop for ChannelSyncTasksDropGuard {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     hub: Arc<AsyncSyncHub>,
@@ -73,6 +130,14 @@ struct AppState {
     cluster_wakeup: Option<ClusterWakeupHook>,
     #[cfg(feature = "channels")]
     channels: Option<Arc<ChannelHub>>,
+    #[cfg(feature = "yjs")]
+    yjs: Option<Arc<YjsModule>>,
+    #[cfg(feature = "yjs")]
+    server_check_semaphore: Arc<Semaphore>,
+    #[cfg(feature = "yjs")]
+    server_check_auth_semaphore: Arc<Semaphore>,
+    #[cfg(feature = "yjs")]
+    server_pull_semaphore: Arc<Semaphore>,
 }
 
 #[cfg(feature = "channels")]
@@ -117,6 +182,8 @@ pub struct ServerBuilder {
     cluster_wakeup: Option<ClusterWakeupHook>,
     #[cfg(feature = "channels")]
     channels: Option<Arc<ChannelHub>>,
+    #[cfg(feature = "yjs")]
+    yjs: Option<Arc<YjsModule>>,
 }
 
 impl ServerBuilder {
@@ -135,6 +202,8 @@ impl ServerBuilder {
             cluster_wakeup: None,
             #[cfg(feature = "channels")]
             channels: None,
+            #[cfg(feature = "yjs")]
+            yjs: None,
         }
     }
 
@@ -164,6 +233,12 @@ impl ServerBuilder {
     #[cfg(feature = "channels")]
     pub fn with_channels(mut self, channels: Option<Arc<ChannelHub>>) -> Self {
         self.channels = channels;
+        self
+    }
+
+    #[cfg(feature = "yjs")]
+    pub fn with_yjs(mut self, yjs: Option<Arc<YjsModule>>) -> Self {
+        self.yjs = yjs;
         self
     }
 
@@ -202,6 +277,16 @@ impl ServerBuilder {
             cluster_wakeup: self.cluster_wakeup,
             #[cfg(feature = "channels")]
             channels: self.channels,
+            #[cfg(feature = "yjs")]
+            yjs: self.yjs,
+            #[cfg(feature = "yjs")]
+            server_check_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SERVER_CHECKS)),
+            #[cfg(feature = "yjs")]
+            server_check_auth_semaphore: Arc::new(Semaphore::new(
+                MAX_CONCURRENT_SERVER_CHECK_AUTHS,
+            )),
+            #[cfg(feature = "yjs")]
+            server_pull_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SERVER_PULLS)),
         };
 
         #[allow(unused_mut)]
@@ -515,6 +600,45 @@ async fn authorize_and_grant_guarded(
     outcomes
 }
 
+/// Authorizes a deduplicated set of auth slices with bounded per-request concurrency and a
+/// server-wide semaphore so concurrent `ChannelSyncCheck` bursts cannot exhaust the shared
+/// authorizer / Postgres connection pool.
+#[cfg(feature = "yjs")]
+async fn authorize_unique_slices_bounded(
+    authorizer: &Arc<dyn SliceAuthorizer>,
+    subject: &str,
+    unique_slices: Vec<SliceId>,
+    server_check_auth_semaphore: &Arc<Semaphore>,
+) -> Result<HashMap<SliceId, bool>, AuthError> {
+    let results: Vec<(SliceId, Result<bool, AuthError>)> = stream::iter(unique_slices)
+        .map(|auth_slice| {
+            let authz = Arc::clone(authorizer);
+            let subject = subject.to_string();
+            let sem = Arc::clone(server_check_auth_semaphore);
+            async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return (
+                        auth_slice,
+                        Err(AuthError::AuthorizerFailed(
+                            "server check auth semaphore closed".into(),
+                        )),
+                    );
+                };
+                let res = authz.authorize(&subject, &auth_slice).await;
+                (auth_slice, res)
+            }
+        })
+        .buffer_unordered(CHECK_AUTH_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut outcomes = HashMap::with_capacity(results.len());
+    for (slice, res) in results {
+        outcomes.insert(slice, res?);
+    }
+    Ok(outcomes)
+}
+
 fn check_internal_auth(headers: &HeaderMap, expected_secret: Option<&str>) -> bool {
     let Some(expected) = expected_secret else {
         return true;
@@ -659,6 +783,12 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         client_id: client_id.clone(),
         connection_id: conn.connection_id,
     };
+    #[cfg(feature = "yjs")]
+    let check_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CHECKS_PER_CONNECTION));
+    #[cfg(feature = "yjs")]
+    let pull_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PULLS_PER_CONNECTION));
+    #[cfg(feature = "yjs")]
+    let mut active_sync_tasks = ChannelSyncTasksDropGuard::new();
 
     #[cfg(feature = "channels")]
     let mut conn_channels = state.channels.as_ref().map(|ch| {
@@ -986,6 +1116,685 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 let _ = channel_id;
                             }
                         }
+                        Ok(ClientFrame::ChannelSyncCheck {
+                            request_id,
+                            channels,
+                        }) => {
+                            let send_check_err = |code: &str, message: String| {
+                                state.hub.send_frame_to_connection(
+                                    &client_id,
+                                    conn.connection_id,
+                                    ServerFrame::ChannelError {
+                                        channel: None,
+                                        channel_id: None,
+                                        code: code.to_string(),
+                                        message,
+                                        meta: Some(serde_json::json!({ "request_id": request_id })),
+                                    },
+                                );
+                            };
+                            if protocol_version < CHANNEL_SYNC_PROTOCOL_VERSION {
+                                send_check_err(
+                                    "unsupported_protocol",
+                                    "channel_sync_check requires protocol version 4 or newer"
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            #[cfg(feature = "yjs")]
+                            {
+                                let Some(ref yjs) = state.yjs else {
+                                    send_check_err(
+                                        "channels_disabled",
+                                        "yjs channel sync is not enabled on this server".into(),
+                                    );
+                                    continue;
+                                };
+                                let max_check = yjs.config().channel_sync_max_check_channels;
+                                if channels.is_empty() {
+                                    state.hub.send_frame_to_connection(
+                                        &client_id,
+                                        conn.connection_id,
+                                        ServerFrame::ChannelSyncDigests {
+                                            request_id,
+                                            channels: Vec::new(),
+                                            denied: Vec::new(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                if channels.len() > max_check {
+                                    send_check_err(
+                                        "invalid_request",
+                                        format!(
+                                            "channel_sync_check received {} channels, exceeding max {max_check}",
+                                            channels.len()
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                if let Some(bad) = channels
+                                    .iter()
+                                    .find(|ch| ch.is_empty() || ch.len() > MAX_CHANNEL_NAME_BYTES)
+                                {
+                                    send_check_err(
+                                        "invalid_request",
+                                        format!(
+                                            "channel name length ({} bytes) must be in 1..={MAX_CHANNEL_NAME_BYTES}",
+                                            bad.len()
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let mut unique_channels = Vec::with_capacity(channels.len());
+                                let mut seen = HashSet::with_capacity(channels.len());
+                                for ch in channels {
+                                    if seen.insert(ch.clone()) {
+                                        unique_channels.push(ch);
+                                    }
+                                }
+                                let Ok(conn_permit) = check_semaphore.clone().try_acquire_owned()
+                                else {
+                                    send_check_err(
+                                        "rate_limited",
+                                        "too many concurrent channel_sync_check requests".into(),
+                                    );
+                                    continue;
+                                };
+                                let Ok(server_permit) =
+                                    state.server_check_semaphore.clone().try_acquire_owned()
+                                else {
+                                    send_check_err(
+                                        "rate_limited",
+                                        "server channel_sync_check capacity reached".into(),
+                                    );
+                                    continue;
+                                };
+
+                                let hub = Arc::clone(&state.hub);
+                                let yjs = Arc::clone(yjs);
+                                let channels_hub = state.channels.clone();
+                                let authorizer = state.slice_authorizer.clone();
+                                let auth_semaphore = Arc::clone(&state.server_check_auth_semaphore);
+                                let subject = claims.subject.clone();
+                                let cid = client_id.clone();
+                                let conn_id = conn.connection_id;
+                                let handle = tokio::spawn(async move {
+                                    let _conn_permit = conn_permit;
+                                    let _server_permit = server_permit;
+                                    let reply_err = |code: &str, message: String| {
+                                        hub.send_frame_to_connection(
+                                            &cid,
+                                            conn_id,
+                                            ServerFrame::ChannelError {
+                                                channel: None,
+                                                channel_id: None,
+                                                code: code.to_string(),
+                                                message,
+                                                meta: Some(
+                                                    serde_json::json!({ "request_id": request_id }),
+                                                ),
+                                            },
+                                        );
+                                    };
+
+                                    let mut auth_epoch = hub.revocation_epoch();
+
+                                    // Fail-closed authorization matching `ChannelJoin`:
+                                    // non-Yjs channels and unauthorized channels both land in
+                                    // `denied` uniformly (no existence oracle).
+                                    let mut authorized_channels: Vec<String> = Vec::new();
+                                    let mut denied: Vec<String> = Vec::new();
+
+                                    if let Some(ref authz) = authorizer {
+                                        let mut pending_auth: Vec<(String, Option<SliceId>)> =
+                                            Vec::with_capacity(unique_channels.len());
+                                        let mut unique_slices: Vec<SliceId> = Vec::new();
+                                        let mut seen_slices: HashSet<SliceId> = HashSet::new();
+
+                                        for ch in unique_channels {
+                                            if !yjs.owns_channel(&ch) {
+                                                pending_auth.push((ch, None));
+                                                continue;
+                                            }
+                                            let auth_slice = channels_hub
+                                                .as_ref()
+                                                .map(|ch_hub| ch_hub.auth_slice_for(&ch))
+                                                .unwrap_or_else(|| SliceId::new(ch.clone()));
+                                            if seen_slices.insert(auth_slice.clone()) {
+                                                unique_slices.push(auth_slice.clone());
+                                            }
+                                            pending_auth.push((ch, Some(auth_slice)));
+                                        }
+
+                                        let outcomes = if unique_slices.is_empty() {
+                                            HashMap::new()
+                                        } else {
+                                            match authorize_unique_slices_bounded(
+                                                authz,
+                                                &subject,
+                                                unique_slices,
+                                                &auth_semaphore,
+                                            )
+                                            .await
+                                            {
+                                                Ok(outcomes) => outcomes,
+                                                Err(err) => {
+                                                    reply_err("auth_error", err.to_string());
+                                                    return;
+                                                }
+                                            }
+                                        };
+                                        for (ch, auth_slice) in pending_auth {
+                                            let allowed = auth_slice
+                                                .as_ref()
+                                                .and_then(|s| outcomes.get(s).copied())
+                                                .unwrap_or(false);
+                                            if allowed {
+                                                authorized_channels.push(ch);
+                                            } else {
+                                                denied.push(ch);
+                                            }
+                                        }
+                                    } else {
+                                        for ch in unique_channels {
+                                            if !yjs.owns_channel(&ch) {
+                                                denied.push(ch);
+                                                continue;
+                                            }
+                                            let auth_slice = channels_hub
+                                                .as_ref()
+                                                .map(|ch_hub| ch_hub.auth_slice_for(&ch))
+                                                .unwrap_or_else(|| SliceId::new(ch.clone()));
+                                            let channel_slice = SliceId::new(ch.clone());
+                                            if hub.is_slice_granted(&cid, &auth_slice)
+                                                || hub.is_slice_granted(&cid, &channel_slice)
+                                            {
+                                                authorized_channels.push(ch);
+                                            } else {
+                                                denied.push(ch);
+                                            }
+                                        }
+                                    }
+
+                                    let mut metas = if authorized_channels.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        match yjs.store().metadata_batch(&authorized_channels).await
+                                        {
+                                            Ok(metas) => metas,
+                                            Err(err) => {
+                                                reply_err("internal_error", err.to_string());
+                                                return;
+                                            }
+                                        }
+                                    };
+
+                                    if authorized_channels.is_empty() {
+                                        hub.send_frame_to_connection(
+                                            &cid,
+                                            conn_id,
+                                            ServerFrame::ChannelSyncDigests {
+                                                request_id,
+                                                channels: Vec::new(),
+                                                denied,
+                                            },
+                                        );
+                                        return;
+                                    }
+
+                                    // Atomically send `ChannelSyncDigests` only while
+                                    // `revocation_epoch` still equals `auth_epoch`. If any
+                                    // revocation landed concurrently, re-authorize all surviving
+                                    // `authorized_channels` (including empty docs with no Postgres
+                                    // row yet) before retrying (fail-closed).
+                                    for attempt in 0..MAX_AUTH_REVOKE_RETRIES {
+                                        let digests: Vec<ChannelDigest> = metas
+                                            .iter()
+                                            .map(|m| ChannelDigest {
+                                                channel: m.document_name.clone(),
+                                                generation: m.generation.clone(),
+                                                seq: m.seq,
+                                                bytes: m.bytes,
+                                            })
+                                            .collect();
+                                        let frame = ServerFrame::ChannelSyncDigests {
+                                            request_id,
+                                            channels: digests,
+                                            denied: denied.clone(),
+                                        };
+                                        if authorized_channels.is_empty() {
+                                            hub.send_frame_to_connection(&cid, conn_id, frame);
+                                            return;
+                                        }
+                                        match hub.send_frame_to_connection_if_epoch(
+                                            &cid, conn_id, frame, auth_epoch,
+                                        ) {
+                                            Some(_) => return,
+                                            None if attempt + 1 >= MAX_AUTH_REVOKE_RETRIES => {
+                                                reply_err(
+                                                    "auth_error",
+                                                    "concurrent revocation during channel_sync_check"
+                                                        .into(),
+                                                );
+                                                return;
+                                            }
+                                            None => {
+                                                auth_epoch = hub.revocation_epoch();
+                                                let mut still_authorized_set: HashSet<String> =
+                                                    HashSet::with_capacity(
+                                                        authorized_channels.len(),
+                                                    );
+                                                let mut next_authorized =
+                                                    Vec::with_capacity(authorized_channels.len());
+                                                if let Some(ref authz) = authorizer {
+                                                    let mut pending_recheck: Vec<(String, SliceId)> =
+                                                        Vec::with_capacity(
+                                                            authorized_channels.len(),
+                                                        );
+                                                    let mut unique_slices: Vec<SliceId> =
+                                                        Vec::new();
+                                                    let mut seen_slices: HashSet<SliceId> =
+                                                        HashSet::new();
+                                                    for ch in authorized_channels.drain(..) {
+                                                        let auth_slice = channels_hub
+                                                            .as_ref()
+                                                            .map(|ch_hub| {
+                                                                ch_hub.auth_slice_for(&ch)
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                SliceId::new(ch.clone())
+                                                            });
+                                                        if seen_slices.insert(auth_slice.clone()) {
+                                                            unique_slices.push(auth_slice.clone());
+                                                        }
+                                                        pending_recheck.push((ch, auth_slice));
+                                                    }
+                                                    let outcomes =
+                                                        match authorize_unique_slices_bounded(
+                                                            authz,
+                                                            &subject,
+                                                            unique_slices,
+                                                            &auth_semaphore,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(outcomes) => outcomes,
+                                                            Err(err) => {
+                                                                reply_err(
+                                                                    "auth_error",
+                                                                    err.to_string(),
+                                                                );
+                                                                return;
+                                                            }
+                                                        };
+                                                    for (ch, auth_slice) in pending_recheck {
+                                                        if outcomes
+                                                            .get(&auth_slice)
+                                                            .copied()
+                                                            .unwrap_or(false)
+                                                        {
+                                                            still_authorized_set.insert(ch.clone());
+                                                            next_authorized.push(ch);
+                                                        } else {
+                                                            denied.push(ch);
+                                                        }
+                                                    }
+                                                } else {
+                                                    for ch in authorized_channels.drain(..) {
+                                                        let auth_slice = channels_hub
+                                                            .as_ref()
+                                                            .map(|ch_hub| {
+                                                                ch_hub.auth_slice_for(&ch)
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                SliceId::new(ch.clone())
+                                                            });
+                                                        let channel_slice =
+                                                            SliceId::new(ch.clone());
+                                                        if hub.is_slice_granted(&cid, &auth_slice)
+                                                            || hub.is_slice_granted(
+                                                                &cid,
+                                                                &channel_slice,
+                                                            )
+                                                        {
+                                                            still_authorized_set.insert(ch.clone());
+                                                            next_authorized.push(ch);
+                                                        } else {
+                                                            denied.push(ch);
+                                                        }
+                                                    }
+                                                }
+                                                authorized_channels = next_authorized;
+                                                metas.retain(|m| {
+                                                    still_authorized_set.contains(&m.document_name)
+                                                });
+                                            }
+                                        }
+                                    }
+                                });
+                                active_sync_tasks.track(handle.abort_handle());
+                            }
+                            #[cfg(not(feature = "yjs"))]
+                            {
+                                let _ = channels;
+                                send_check_err(
+                                    "channels_disabled",
+                                    "yjs feature is not compiled into this server".into(),
+                                );
+                            }
+                        }
+                        Ok(ClientFrame::ChannelSyncPull {
+                            request_id,
+                            channel,
+                            generation,
+                            since_seq,
+                        }) => {
+                            let send_pull_err = |code: &str, message: String, ch: String| {
+                                state.hub.send_frame_to_connection(
+                                    &client_id,
+                                    conn.connection_id,
+                                    ServerFrame::ChannelError {
+                                        channel: Some(ch),
+                                        channel_id: None,
+                                        code: code.to_string(),
+                                        message,
+                                        meta: Some(serde_json::json!({ "request_id": request_id })),
+                                    },
+                                );
+                            };
+                            if protocol_version < CHANNEL_SYNC_PROTOCOL_VERSION {
+                                send_pull_err(
+                                    "unsupported_protocol",
+                                    "channel_sync_pull requires protocol version 4 or newer".into(),
+                                    channel,
+                                );
+                                continue;
+                            }
+                            #[cfg(feature = "yjs")]
+                            {
+                                let Some(ref yjs) = state.yjs else {
+                                    send_pull_err(
+                                        "channels_disabled",
+                                        "yjs channel sync is not enabled on this server".into(),
+                                        channel,
+                                    );
+                                    continue;
+                                };
+                                if channel.is_empty() || channel.len() > MAX_CHANNEL_NAME_BYTES {
+                                    let len = channel.len();
+                                    send_pull_err(
+                                        "invalid_request",
+                                        format!(
+                                            "channel name length ({len} bytes) must be in 1..={MAX_CHANNEL_NAME_BYTES}"
+                                        ),
+                                        channel,
+                                    );
+                                    continue;
+                                }
+                                if !yjs.owns_channel(&channel) {
+                                    send_pull_err(
+                                        "unknown_channel",
+                                        format!("channel {channel:?} is not owned by yjs module"),
+                                        channel,
+                                    );
+                                    continue;
+                                }
+                                let Ok(conn_permit) = pull_semaphore.clone().try_acquire_owned()
+                                else {
+                                    send_pull_err(
+                                        "rate_limited",
+                                        "too many concurrent channel_sync_pull requests".into(),
+                                        channel,
+                                    );
+                                    continue;
+                                };
+                                let Ok(server_permit) =
+                                    state.server_pull_semaphore.clone().try_acquire_owned()
+                                else {
+                                    send_pull_err(
+                                        "rate_limited",
+                                        "server channel_sync_pull capacity reached".into(),
+                                        channel,
+                                    );
+                                    continue;
+                                };
+
+                                let hub = Arc::clone(&state.hub);
+                                let yjs = Arc::clone(yjs);
+                                let channels_hub = state.channels.clone();
+                                let authorizer = state.slice_authorizer.clone();
+                                let subject = claims.subject.clone();
+                                let cid = client_id.clone();
+                                let conn_id = conn.connection_id;
+                                let handle = tokio::spawn(async move {
+                                    let _conn_permit = conn_permit;
+                                    let _server_permit = server_permit;
+                                    let reply_err = |code: &str,
+                                                     message: String,
+                                                     extra: Option<(&str, serde_json::Value)>,
+                                                     ch: String| {
+                                        let mut meta_map = serde_json::Map::new();
+                                        meta_map.insert(
+                                            "request_id".into(),
+                                            serde_json::json!(request_id),
+                                        );
+                                        if let Some((k, v)) = extra {
+                                            meta_map.insert(k.into(), v);
+                                        }
+                                        hub.send_frame_to_connection(
+                                            &cid,
+                                            conn_id,
+                                            ServerFrame::ChannelError {
+                                                channel: Some(ch),
+                                                channel_id: None,
+                                                code: code.to_string(),
+                                                message,
+                                                meta: Some(serde_json::Value::Object(meta_map)),
+                                            },
+                                        );
+                                    };
+
+                                    let mut auth_epoch = hub.revocation_epoch();
+
+                                    // Fail-closed authorization mirroring `ChannelJoin`:
+                                    // - Dynamic `SliceAuthorizer`: authorize `auth_slice_for(&channel)`.
+                                    // - Capability-JWT (`SliceAuthorizer == None`): require
+                                    //   `auth_slice` or `channel` slice granted.
+                                    let auth_slice = channels_hub
+                                        .as_ref()
+                                        .map(|ch| ch.auth_slice_for(&channel))
+                                        .unwrap_or_else(|| SliceId::new(channel.clone()));
+                                    let channel_slice = SliceId::new(channel.clone());
+
+                                    if let Some(ref authz) = authorizer {
+                                        match authz.authorize(&subject, &auth_slice).await {
+                                            Ok(true) => {}
+                                            Ok(false) => {
+                                                reply_err(
+                                                    "forbidden",
+                                                    "channel access denied".into(),
+                                                    None,
+                                                    channel,
+                                                );
+                                                return;
+                                            }
+                                            Err(err) => {
+                                                reply_err(
+                                                    "auth_error",
+                                                    err.to_string(),
+                                                    None,
+                                                    channel,
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    } else {
+                                        let allowed = hub.is_slice_granted(&cid, &auth_slice)
+                                            || hub.is_slice_granted(&cid, &channel_slice);
+                                        if !allowed {
+                                            reply_err(
+                                                "forbidden",
+                                                "channel access denied".into(),
+                                                None,
+                                                channel,
+                                            );
+                                            return;
+                                        }
+                                    }
+
+                                    let max_bytes = yjs.config().channel_sync_max_bytes;
+                                    match yjs
+                                        .store()
+                                        .read_since(
+                                            &channel,
+                                            generation.as_deref(),
+                                            since_seq,
+                                            max_bytes,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some(
+                                            read @ (YjsSyncRead::Data { .. }
+                                            | YjsSyncRead::UpToDate { .. }),
+                                        )) => {
+                                            let (generation, seq, is_full_snapshot, payload) =
+                                                match read {
+                                                    YjsSyncRead::Data {
+                                                        generation,
+                                                        seq,
+                                                        is_full_snapshot,
+                                                        payload,
+                                                    } => (generation, seq, is_full_snapshot, payload),
+                                                    YjsSyncRead::UpToDate { generation, seq } => {
+                                                        (generation, seq, false, Bytes::new())
+                                                    }
+                                                    YjsSyncRead::TooLarge { .. } => unreachable!(),
+                                                };
+                                            let frame = ChannelSyncBinaryFrame {
+                                                request_id,
+                                                seq,
+                                                is_full_snapshot,
+                                                channel: channel.clone(),
+                                                generation,
+                                                payload,
+                                            };
+                                            let encoded = match frame.encode() {
+                                                Ok(bytes) => bytes,
+                                                Err(err) => {
+                                                    reply_err(
+                                                        "internal_error",
+                                                        err.to_string(),
+                                                        None,
+                                                        channel,
+                                                    );
+                                                    return;
+                                                }
+                                            };
+                                            // Atomically enqueue the binary frame only while
+                                            // `revocation_epoch` still equals `auth_epoch`. If any
+                                            // revocation landed concurrently, re-verify
+                                            // authorization before retrying (fail-closed).
+                                            for attempt in 0..MAX_AUTH_REVOKE_RETRIES {
+                                                match hub.send_binary_to_connection_if_epoch(
+                                                    &cid,
+                                                    conn_id,
+                                                    encoded.clone(),
+                                                    auth_epoch,
+                                                ) {
+                                                    Some(_) => break,
+                                                    None if attempt + 1
+                                                        >= MAX_AUTH_REVOKE_RETRIES =>
+                                                    {
+                                                        reply_err(
+                                                            "auth_error",
+                                                            "concurrent revocation during channel_sync_pull"
+                                                                .into(),
+                                                            None,
+                                                            channel,
+                                                        );
+                                                        return;
+                                                    }
+                                                    None => {
+                                                        auth_epoch = hub.revocation_epoch();
+                                                        let still_auth = if let Some(ref authz) =
+                                                            authorizer
+                                                        {
+                                                            match authz
+                                                                .authorize(&subject, &auth_slice)
+                                                                .await
+                                                            {
+                                                                Ok(allowed) => allowed,
+                                                                Err(err) => {
+                                                                    reply_err(
+                                                                        "auth_error",
+                                                                        err.to_string(),
+                                                                        None,
+                                                                        channel,
+                                                                    );
+                                                                    return;
+                                                                }
+                                                            }
+                                                        } else {
+                                                            hub.is_slice_granted(&cid, &auth_slice)
+                                                                || hub.is_slice_granted(
+                                                                    &cid,
+                                                                    &channel_slice,
+                                                                )
+                                                        };
+                                                        if !still_auth {
+                                                            reply_err(
+                                                                "forbidden",
+                                                                "channel access revoked".into(),
+                                                                None,
+                                                                channel,
+                                                            );
+                                                            return;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(YjsSyncRead::TooLarge { bytes })) => {
+                                            reply_err(
+                                                "too_large",
+                                                format!(
+                                                    "channel payload ({bytes} bytes) exceeds max limit ({max_bytes} bytes)"
+                                                ),
+                                                Some(("bytes", serde_json::json!(bytes))),
+                                                channel,
+                                            );
+                                        }
+                                        Ok(None) => {
+                                            reply_err(
+                                                "not_found",
+                                                "channel document not found".into(),
+                                                None,
+                                                channel,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            reply_err(
+                                                "internal_error",
+                                                err.to_string(),
+                                                None,
+                                                channel,
+                                            );
+                                        }
+                                    }
+                                });
+                                active_sync_tasks.track(handle.abort_handle());
+                            }
+                            #[cfg(not(feature = "yjs"))]
+                            {
+                                let _ = (generation, since_seq);
+                                send_pull_err(
+                                    "channels_disabled",
+                                    "yjs feature is not compiled into this server".into(),
+                                    channel,
+                                );
+                            }
+                        }
                         Ok(ClientFrame::Hello { .. }) => {
                             if send_ctrl_frame(
                                 &ctrl_tx,
@@ -1181,3 +1990,4 @@ fn next_expiry_sleep(expires_at_ms: u64) -> Duration {
     let remaining = expires_at_ms.saturating_sub(now_epoch_ms());
     Duration::from_millis(remaining.min(MAX_EXPIRY_SLEEP_CHUNK_MS))
 }
+

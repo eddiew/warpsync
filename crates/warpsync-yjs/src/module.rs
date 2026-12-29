@@ -337,6 +337,22 @@ impl YjsModule {
         }
     }
 
+    /// Returns a reference to the underlying [`YjsStore`].
+    pub fn store(&self) -> &Arc<dyn YjsStore> {
+        &self.inner.store
+    }
+
+    /// Returns the module's [`YjsConfig`].
+    pub fn config(&self) -> &YjsConfig {
+        &self.inner.config
+    }
+
+    /// Returns `true` if `channel`'s prefix before `:` is owned by this module.
+    pub fn owns_channel(&self, channel: &str) -> bool {
+        let prefix = channel.split_once(':').map(|(p, _)| p).unwrap_or(channel);
+        self.inner.config.prefixes.iter().any(|p| p == prefix)
+    }
+
     /// Runs schema migrations on the underlying [`YjsStore`] when `config.auto_migrate` is true.
     pub async fn migrate_if_configured(&self) -> Result<(), crate::store::YjsStoreError> {
         if self.inner.config.auto_migrate {
@@ -709,7 +725,8 @@ async fn load_room_from_store(
     };
 
     let doc = decode_stored_doc(&stored)?;
-    let last_persisted_seq = stored.updates.last().map(|(seq, _)| *seq).unwrap_or(0);
+    let max_update_seq = stored.updates.last().map(|(seq, _)| *seq).unwrap_or(0);
+    let last_persisted_seq = stored.compacted_seq.max(max_update_seq).max(1);
     let uncompacted_count = stored.updates.len();
     let uncompacted_bytes: usize = stored.updates.iter().map(|(_, u)| u.len()).sum();
 
@@ -914,6 +931,7 @@ async fn compact_if_needed(
 
         let mut guard = room.write();
         guard.generation = generation;
+        guard.last_persisted_seq = guard.last_persisted_seq.max(through_seq).max(1);
         if guard.last_persisted_seq == through_seq {
             guard.uncompacted_count = 0;
             guard.uncompacted_bytes = 0;
@@ -931,7 +949,7 @@ fn spawn_room_lifecycle_task(inner: Arc<YjsModuleInner>, room: Arc<YjsRoom>) {
 
         loop {
             // Mirroring and unloading wait until every edit is stored, so while some are unsaved
-            // only the flush sets the deadline.
+            // only the flush sets the wakeup.
             let next_sleep = {
                 let guard = room.read();
                 if guard.is_unloaded() {
@@ -1296,7 +1314,7 @@ impl ChannelModule for YjsModule {
                 .map(str::to_string);
 
             let active = Arc::new(AtomicBool::new(true));
-            let (room, generation, server_sv) = loop {
+            let (room, generation, seq, server_sv) = loop {
                 let room = self.load_or_get_room(&ctx.channel).await?;
                 let mut guard = room.write();
                 if guard.is_unloaded() {
@@ -1328,8 +1346,9 @@ impl ChannelModule for YjsModule {
                 });
                 let sv = guard.doc.transact().state_vector().encode_v1();
                 let gen = guard.generation.clone();
+                let seq = guard.last_persisted_seq.max(1);
                 drop(guard);
-                break (room, gen, sv);
+                break (room, gen, seq, sv);
             };
 
             let session: Arc<dyn ChannelSession> = Arc::new(YjsSession {
@@ -1349,7 +1368,7 @@ impl ChannelModule for YjsModule {
 
             Ok(JoinAccepted {
                 session,
-                meta: Some(serde_json::json!({ "generation": generation })),
+                meta: Some(serde_json::json!({ "generation": generation, "seq": seq })),
                 initial_frames: vec![initial_sync1],
             })
         })
@@ -1436,7 +1455,7 @@ impl ChannelModule for YjsModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{InMemoryYjsStore, UncompactedSize, YjsStoreError};
+    use crate::store::{InMemoryYjsStore, UncompactedSize, YjsDocMeta, YjsStoreError};
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use warpsync_channels::{ChannelHub, ChannelHubConfig};
@@ -1721,6 +1740,24 @@ mod tests {
         fn delete<'a>(&'a self, doc_name: &'a str) -> BoxFuture<'a, Result<(), YjsStoreError>> {
             self.inner.delete(doc_name)
         }
+
+        fn metadata_batch<'a>(
+            &'a self,
+            doc_names: &'a [String],
+        ) -> BoxFuture<'a, Result<Vec<YjsDocMeta>, YjsStoreError>> {
+            self.inner.metadata_batch(doc_names)
+        }
+
+        fn read_since<'a>(
+            &'a self,
+            doc_name: &'a str,
+            generation: Option<&'a str>,
+            since_seq: Option<i64>,
+            max_bytes: usize,
+        ) -> BoxFuture<'a, Result<Option<crate::store::YjsSyncRead>, YjsStoreError>> {
+            self.inner
+                .read_since(doc_name, generation, since_seq, max_bytes)
+        }
     }
 
     /// Types into a document, one update per call.
@@ -1913,5 +1950,141 @@ mod tests {
         flushing.await.unwrap().unwrap();
 
         assert!(store.inner.load("doc:gone").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_metadata_batch_and_read_since_paths() {
+        use crate::store::YjsSyncRead;
+
+        let store = InMemoryYjsStore::new();
+        let doc = Doc::with_client_id(10);
+        let txt = doc.get_or_insert_text("body");
+        let seed = {
+            let mut txn = doc.transact_mut();
+            txt.insert(&mut txn, 0, "Hello");
+            txn.encode_update_v1()
+        };
+        let created = store.create_if_absent("doc:a", &seed).await.unwrap();
+        let gen = created.generation.clone();
+
+        // Missing doc omitted, ordering preserved.
+        let batch = store
+            .metadata_batch(&["doc:missing".into(), "doc:a".into(), "doc:a".into()])
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].document_name, "doc:a");
+        assert_eq!(batch[0].generation, gen);
+        assert_eq!(batch[0].seq, 1);
+        assert_eq!(batch[0].bytes, seed.len() as u64);
+
+        // Cold doc returns None.
+        assert_eq!(
+            store.read_since("doc:missing", None, None, 1024).await.unwrap(),
+            None
+        );
+
+        // Append two deltas.
+        let d1 = {
+            let mut txn = doc.transact_mut();
+            txt.insert(&mut txn, 5, " world");
+            txn.encode_update_v1()
+        };
+        let d2 = {
+            let mut txn = doc.transact_mut();
+            txt.insert(&mut txn, 11, "!");
+            txn.encode_update_v1()
+        };
+        let (seq1, _) = store.append_update("doc:a", &d1).await.unwrap();
+        let (seq2, _) = store.append_update("doc:a", &d2).await.unwrap();
+        assert!(seq2 > seq1);
+
+        // Delta-only fast path since seq1 returns only d2 (not full snapshot).
+        let read_delta = store
+            .read_since("doc:a", Some(&gen), Some(seq1), 65_536)
+            .await
+            .unwrap()
+            .unwrap();
+        match read_delta {
+            YjsSyncRead::Data {
+                generation,
+                seq,
+                is_full_snapshot,
+                payload,
+            } => {
+                assert_eq!(generation, gen);
+                assert_eq!(seq, seq2);
+                assert!(!is_full_snapshot);
+                assert_eq!(payload.as_ref(), d2.as_slice());
+            }
+            other => panic!("expected delta Data, got {other:?}"),
+        }
+
+        // Up-to-date delta read returns UpToDate.
+        let read_noop = store
+            .read_since("doc:a", Some(&gen), Some(seq2), 65_536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            read_noop,
+            YjsSyncRead::UpToDate {
+                generation: gen.clone(),
+                seq: seq2,
+            }
+        );
+
+        // TooLarge check.
+        assert!(matches!(
+            store.read_since("doc:a", None, None, 2).await.unwrap(),
+            Some(YjsSyncRead::TooLarge { .. })
+        ));
+
+        // Wrong generation falls back to full snapshot.
+        let read_full = store
+            .read_since("doc:a", Some("wrong-gen"), Some(seq2), 65_536)
+            .await
+            .unwrap()
+            .unwrap();
+        match read_full {
+            YjsSyncRead::Data {
+                generation,
+                seq,
+                is_full_snapshot,
+                payload,
+            } => {
+                assert_eq!(generation, gen);
+                assert_eq!(seq, seq2);
+                assert!(is_full_snapshot);
+                let check = Doc::new();
+                check
+                    .transact_mut()
+                    .apply_update(Update::decode_v1(&payload).unwrap())
+                    .unwrap();
+                assert_eq!(
+                    check.get_or_insert_text("body").get_string(&check.transact()),
+                    "Hello world!"
+                );
+            }
+            other => panic!("expected full Data, got {other:?}"),
+        }
+
+        // Compact through seq2 -> since_seq < compacted_seq falls back to full snapshot.
+        let full_snap = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        store.compact("doc:a", &full_snap, seq2).await.unwrap();
+        let after_compact = store
+            .read_since("doc:a", Some(&gen), Some(seq1), 65_536)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            after_compact,
+            YjsSyncRead::Data {
+                is_full_snapshot: true,
+                ..
+            }
+        ));
     }
 }

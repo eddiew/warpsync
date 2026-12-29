@@ -49,6 +49,12 @@ pub struct YjsConfig {
     /// HTTP timeout for seed/mirror webhooks in milliseconds (default `10000`).
     #[serde(default = "default_webhook_timeout_ms")]
     pub webhook_timeout_ms: u64,
+    /// Maximum byte size of a single channel payload served to `ChannelSyncPull` (default `2 MiB`).
+    #[serde(default = "default_channel_sync_max_bytes")]
+    pub channel_sync_max_bytes: usize,
+    /// Maximum number of channels accepted in a single `ChannelSyncCheck` request (default `64`).
+    #[serde(default = "default_channel_sync_max_check_channels")]
+    pub channel_sync_max_check_channels: usize,
 }
 
 fn default_auto_migrate() -> bool {
@@ -87,6 +93,14 @@ fn default_webhook_timeout_ms() -> u64 {
     10_000
 }
 
+fn default_channel_sync_max_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
+fn default_channel_sync_max_check_channels() -> usize {
+    64
+}
+
 impl Default for YjsConfig {
     fn default() -> Self {
         Self {
@@ -103,6 +117,8 @@ impl Default for YjsConfig {
             mirror_debounce_ms: default_mirror_debounce_ms(),
             mirror_max_wait_ms: default_mirror_max_wait_ms(),
             webhook_timeout_ms: default_webhook_timeout_ms(),
+            channel_sync_max_bytes: default_channel_sync_max_bytes(),
+            channel_sync_max_check_channels: default_channel_sync_max_check_channels(),
         }
     }
 }

@@ -48,6 +48,7 @@ pub struct ConnectOptions {
     pub pong_timeout_ms: Option<u32>,
     pub connect_timeout_ms: Option<u32>,
     pub channel_cache_max_bytes: Option<f64>,
+    pub max_synced_channel_bytes: Option<f64>,
 }
 
 /// Offline-first local SQLite options passed to [`NativeWarpSyncClient::open_local`].
@@ -73,6 +74,7 @@ pub struct SyncSessionOptions {
     pub ping_interval_ms: Option<u32>,
     pub pong_timeout_ms: Option<u32>,
     pub connect_timeout_ms: Option<u32>,
+    pub max_synced_channel_bytes: Option<f64>,
 }
 
 /// Options for [`NativeWarpSyncClient::subscribe_slice`].
@@ -99,13 +101,13 @@ pub struct ChannelCacheEntryJs {
 
 const MAX_SAFE_JS_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-fn parse_channel_cache_max_bytes(val: Option<f64>) -> napi::Result<Option<u64>> {
+fn parse_optional_safe_u64(val: Option<f64>, field: &str) -> napi::Result<Option<u64>> {
     match val {
         None => Ok(None),
         Some(n) => {
             if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > MAX_SAFE_JS_INTEGER {
                 return Err(napi::Error::from_reason(format!(
-                    "channelCacheMaxBytes must be a non-negative safe integer, got {n}"
+                    "{field} must be a non-negative safe integer, got {n}"
                 )));
             }
             Ok(Some(n as u64))
@@ -715,7 +717,12 @@ impl NativeWarpSyncClient {
             .map(PathBuf::from);
         config.db_path = options.db_path.map(PathBuf::from);
         config.channel_cache_max_bytes =
-            parse_channel_cache_max_bytes(options.channel_cache_max_bytes)?;
+            parse_optional_safe_u64(options.channel_cache_max_bytes, "channelCacheMaxBytes")?;
+        if let Some(max_bytes) =
+            parse_optional_safe_u64(options.max_synced_channel_bytes, "maxSyncedChannelBytes")?
+        {
+            config.max_synced_channel_bytes = max_bytes;
+        }
 
         if let Some(slice_tables) = options.slice_tables {
             let map: BTreeMap<String, Vec<String>> = slice_tables.into_iter().collect();
@@ -789,7 +796,7 @@ impl NativeWarpSyncClient {
             .map(PathBuf::from);
 
         let channel_cache_max_bytes =
-            parse_channel_cache_max_bytes(options.channel_cache_max_bytes)?;
+            parse_optional_safe_u64(options.channel_cache_max_bytes, "channelCacheMaxBytes")?;
         let config = LocalClientConfig {
             db_path: options.db_path.map(PathBuf::from),
             schema,
@@ -841,6 +848,11 @@ impl NativeWarpSyncClient {
         let mut sync_config =
             SyncSessionConfig::new(options.ws_url, options.client_id, token_provider.clone());
         sync_config.initial_slices = slice_ids;
+        if let Some(max_bytes) =
+            parse_optional_safe_u64(options.max_synced_channel_bytes, "maxSyncedChannelBytes")?
+        {
+            sync_config.max_synced_channel_bytes = max_bytes;
+        }
         if let Some(ms) = options.initial_backoff_ms {
             sync_config.initial_backoff = Duration::from_millis(u64::from(ms));
         }
@@ -1571,6 +1583,20 @@ impl NativeWarpSyncClient {
     #[napi]
     pub async fn clear_channel_cache(&self) -> napi::Result<()> {
         self.client.clear_channel_cache().await.map_err(client_err)
+    }
+
+    /// Requests background Yjs channel sync for `channels`, optionally associating ownership with
+    /// `slice` in `__warpsync_channel_slices`.
+    #[napi]
+    pub async fn sync_channels(
+        &self,
+        channels: Vec<String>,
+        slice: Option<String>,
+    ) -> napi::Result<()> {
+        self.client
+            .sync_channels(channels, slice.map(SliceId::new))
+            .await
+            .map_err(client_err)
     }
 
     /// Executes a parameterized SQL statement against co-located local (non-synced) tables

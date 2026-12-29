@@ -972,6 +972,8 @@ internal open class UniffiVTableCallbackInterfaceTableChangeObserver(
 
 
 
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -1143,6 +1145,8 @@ internal interface UniffiLib : Library {
     ): Pointer
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_subscribe_tables(`ptr`: Pointer,`tables`: RustBuffer.ByValue,`observer`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Pointer
+    fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_sync_channels(`ptr`: Pointer,`channels`: RustBuffer.ByValue,`slice`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_unsubscribe_query(`ptr`: Pointer,`subscriptionId`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     fun uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_update_token(`ptr`: Pointer,`token`: RustBuffer.ByValue,`slices`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1393,6 +1397,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_tables(
     ): Short
+    fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_sync_channels(
+    ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_unsubscribe_query(
     ): Short
     fun uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_update_token(
@@ -1616,6 +1622,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_tables() != 8353.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_sync_channels() != 12898.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_unsubscribe_query() != 63914.toShort()) {
@@ -4099,6 +4108,12 @@ public interface WarpSyncMobileClientInterface {
     fun `subscribeTables`(`tables`: List<kotlin.String>?, `observer`: TableChangeObserver): MobileTableSubscription
     
     /**
+     * Requests background Yjs channel sync for `channels`, optionally associating ownership with
+     * `slice` in `__warpsync_channel_slices`.
+     */
+    fun `syncChannels`(`channels`: List<kotlin.String>, `slice`: kotlin.String?)
+    
+    /**
      * Unsubscribes an active reactive query subscription by ID and stops its forwarder task.
      */
     fun `unsubscribeQuery`(`subscriptionId`: kotlin.ULong): kotlin.Boolean
@@ -4828,6 +4843,22 @@ open class WarpSyncMobileClient: Disposable, AutoCloseable, WarpSyncMobileClient
 
     
     /**
+     * Requests background Yjs channel sync for `channels`, optionally associating ownership with
+     * `slice` in `__warpsync_channel_slices`.
+     */
+    @Throws(MobileSyncException::class)override fun `syncChannels`(`channels`: List<kotlin.String>, `slice`: kotlin.String?)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(MobileSyncException) { _status ->
+    UniffiLib.INSTANCE.uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_sync_channels(
+        it, FfiConverterSequenceString.lower(`channels`),FfiConverterOptionalString.lower(`slice`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Unsubscribes an active reactive query subscription by ID and stops its forwarder task.
      */override fun `unsubscribeQuery`(`subscriptionId`: kotlin.ULong): kotlin.Boolean {
             return FfiConverterBoolean.lift(
@@ -5059,7 +5090,8 @@ data class MobileConnectOptions (
     var `pongTimeoutMs`: kotlin.UInt?, 
     var `connectTimeoutMs`: kotlin.UInt?, 
     var `sliceTables`: Map<kotlin.String, List<kotlin.String>>? = null, 
-    var `channelCacheMaxBytes`: kotlin.ULong? = null
+    var `channelCacheMaxBytes`: kotlin.ULong? = null, 
+    var `maxSyncedChannelBytes`: kotlin.ULong? = null
 ) {
     
     companion object
@@ -5085,6 +5117,7 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalMapStringSequenceString.read(buf),
             FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -5102,7 +5135,8 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
             FfiConverterOptionalUInt.allocationSize(value.`pongTimeoutMs`) +
             FfiConverterOptionalUInt.allocationSize(value.`connectTimeoutMs`) +
             FfiConverterOptionalMapStringSequenceString.allocationSize(value.`sliceTables`) +
-            FfiConverterOptionalULong.allocationSize(value.`channelCacheMaxBytes`)
+            FfiConverterOptionalULong.allocationSize(value.`channelCacheMaxBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`maxSyncedChannelBytes`)
     )
 
     override fun write(value: MobileConnectOptions, buf: ByteBuffer) {
@@ -5120,6 +5154,7 @@ public object FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer<Mobil
             FfiConverterOptionalUInt.write(value.`connectTimeoutMs`, buf)
             FfiConverterOptionalMapStringSequenceString.write(value.`sliceTables`, buf)
             FfiConverterOptionalULong.write(value.`channelCacheMaxBytes`, buf)
+            FfiConverterOptionalULong.write(value.`maxSyncedChannelBytes`, buf)
     }
 }
 
@@ -5261,7 +5296,8 @@ data class MobileSyncSessionOptions (
     var `refreshBeforeExpiryMs`: kotlin.UInt? = null, 
     var `pingIntervalMs`: kotlin.UInt? = null, 
     var `pongTimeoutMs`: kotlin.UInt? = null, 
-    var `connectTimeoutMs`: kotlin.UInt? = null
+    var `connectTimeoutMs`: kotlin.UInt? = null, 
+    var `maxSyncedChannelBytes`: kotlin.ULong? = null
 ) {
     
     companion object
@@ -5283,6 +5319,7 @@ public object FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer<M
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -5296,7 +5333,8 @@ public object FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer<M
             FfiConverterOptionalUInt.allocationSize(value.`refreshBeforeExpiryMs`) +
             FfiConverterOptionalUInt.allocationSize(value.`pingIntervalMs`) +
             FfiConverterOptionalUInt.allocationSize(value.`pongTimeoutMs`) +
-            FfiConverterOptionalUInt.allocationSize(value.`connectTimeoutMs`)
+            FfiConverterOptionalUInt.allocationSize(value.`connectTimeoutMs`) +
+            FfiConverterOptionalULong.allocationSize(value.`maxSyncedChannelBytes`)
     )
 
     override fun write(value: MobileSyncSessionOptions, buf: ByteBuffer) {
@@ -5310,6 +5348,7 @@ public object FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer<M
             FfiConverterOptionalUInt.write(value.`pingIntervalMs`, buf)
             FfiConverterOptionalUInt.write(value.`pongTimeoutMs`, buf)
             FfiConverterOptionalUInt.write(value.`connectTimeoutMs`, buf)
+            FfiConverterOptionalULong.write(value.`maxSyncedChannelBytes`, buf)
     }
 }
 

@@ -21,6 +21,7 @@ tokio-tungstenite.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util.workspace = true
 tracing.workspace = true
+yrs = "0.28"
 
 [dev-dependencies]
 warpsync-core = { path = "../warpsync-core" }

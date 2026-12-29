@@ -43,6 +43,7 @@ deadpool-postgres = "0.14"
 [dev-dependencies]
 warpsync-client = { path = "../warpsync-client" }
 warpsync-sqlite = { path = "../warpsync-sqlite" }
+tokio = { workspace = true, features = ["test-util"] }
 yrs = "0.28"
 tempfile = "3"
 tokio-tungstenite.workspace = true

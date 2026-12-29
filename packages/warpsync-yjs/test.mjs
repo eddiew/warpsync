@@ -325,3 +325,62 @@ test('WarpSyncYjsProvider defaults to native channel cache and skips flush on re
   assert.equal(customDb.rows.has('doc:custom'), true);
   assert.equal(nativeStore.has('doc:custom'), false);
 });
+
+test('WarpSyncYjsProvider accepts additive seq in ChannelJoined meta without disturbing generation cache', async () => {
+  const Y = createMockYjs();
+  const nativeStore = new Map();
+  let activeCallback = null;
+  let lastJoinMeta = null;
+
+  const mockNativeClient = {
+    joinChannel(channel, meta, cb) {
+      lastJoinMeta = meta;
+      activeCallback = cb;
+      return {
+        channel,
+        channelId: () => 99,
+        sendBinary() {},
+        leave() {},
+      };
+    },
+    async readChannelCache(channel) {
+      return nativeStore.get(channel) ?? null;
+    },
+    async writeChannelCache(channel, generation, state) {
+      nativeStore.set(channel, { generation, state: Uint8Array.from(state) });
+    },
+    async removeChannelCache(channel) {
+      nativeStore.delete(channel);
+    },
+  };
+
+  // Pre-seed as if populated by Protocol v4 slice-bound background channel sync.
+  nativeStore.set('doc:synced', {
+    generation: 'gen-v4',
+    state: Uint8Array.from([1, 2, 3]),
+  });
+
+  const doc = new Y.Doc();
+  const provider = new WarpSyncYjsProvider({
+    client: mockNativeClient,
+    channel: 'doc:synced',
+    document: doc,
+    yjs: Y,
+    cacheWriteDelayMs: 20,
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(provider.cached, true);
+  assert.deepEqual(lastJoinMeta, { generation: 'gen-v4' });
+
+  // Server sends Protocol v4 ChannelJoined with both `generation` and additive `seq`.
+  activeCallback({
+    type: 'joined',
+    channel: 'doc:synced',
+    channelId: 99,
+    meta: { generation: 'gen-v4', seq: 17 },
+  });
+  assert.equal(provider.generation, 'gen-v4');
+
+  provider.destroy();
+});

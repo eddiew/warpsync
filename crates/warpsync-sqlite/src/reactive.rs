@@ -2,12 +2,13 @@ use crate::codec::SqlValue;
 use crate::error::SqliteError;
 use crate::schema::{SchemaDef, SchemaDiffReport};
 use crate::store::{
-    ApplyOutcome, ChannelCacheEntry, LocalWriteResult, OutgoingMutation, PendingMutation, RawCell,
-    RawQueryResult, SqliteClientStore,
+    ApplyOutcome, ChannelCacheEntry, ChannelCacheRecord, ChannelCacheVersion, LocalWriteResult,
+    OutgoingMutation, PendingMutation, RawCell, RawQueryResult, SqliteClientStore,
+    SyncedChannelCacheWrite,
 };
 use rusqlite::Transaction;
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{self, Receiver};
 use warpsync_protocol::{
     Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
@@ -480,6 +481,32 @@ impl ReactiveSqliteClient {
         self.store.read_channel_cache(channel)
     }
 
+    pub fn read_channel_cache_record(
+        &self,
+        channel: &str,
+    ) -> Result<Option<ChannelCacheRecord>, SqliteError> {
+        self.store.read_channel_cache_record(channel)
+    }
+
+    pub fn channel_cache_versions(
+        &self,
+        channels: &[String],
+    ) -> Result<HashMap<String, ChannelCacheVersion>, SqliteError> {
+        self.store.channel_cache_versions(channels)
+    }
+
+    pub fn prepare_channel_sync_digests(
+        &self,
+        slice: Option<&str>,
+        digests: &[(String, String, i64)],
+    ) -> Result<HashMap<String, ChannelCacheVersion>, SqliteError> {
+        self.store.prepare_channel_sync_digests(slice, digests)
+    }
+
+    pub fn tag_channel_slice(&self, channel: &str, slice: &str) -> Result<(), SqliteError> {
+        self.store.tag_channel_slice(channel, slice)
+    }
+
     pub fn touch_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
         self.store.touch_channel_cache(channel)
     }
@@ -493,8 +520,47 @@ impl ReactiveSqliteClient {
         self.store.write_channel_cache(channel, generation, state)
     }
 
+    pub fn write_synced_channel_cache(
+        &self,
+        channel: &str,
+        owner_slice: Option<&str>,
+        generation: &str,
+        seq: i64,
+        state: &[u8],
+    ) -> Result<bool, SqliteError> {
+        self.store
+            .write_synced_channel_cache(channel, owner_slice, generation, seq, state)
+    }
+
+    pub fn write_synced_channel_cache_checked(
+        &self,
+        channel: &str,
+        owner_slice: Option<&str>,
+        generation: &str,
+        seq: i64,
+        state: &[u8],
+        expected_used_at: Option<Option<i64>>,
+    ) -> Result<SyncedChannelCacheWrite, SqliteError> {
+        self.store.write_synced_channel_cache_checked(
+            channel,
+            owner_slice,
+            generation,
+            seq,
+            state,
+            expected_used_at,
+        )
+    }
+
+    pub fn remove_channels_for_slice(&self, slice: &str) -> Result<Vec<String>, SqliteError> {
+        self.store.remove_channels_for_slice(slice)
+    }
+
     pub fn remove_channel_cache(&self, channel: &str) -> Result<(), SqliteError> {
         self.store.remove_channel_cache(channel)
+    }
+
+    pub fn remove_channel_caches(&self, channels: &[String]) -> Result<(), SqliteError> {
+        self.store.remove_channel_caches(channels)
     }
 
     pub fn clear_channel_cache(&self) -> Result<(), SqliteError> {

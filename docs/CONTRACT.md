@@ -30,9 +30,11 @@ A local-first, database-agnostic sync engine in Rust verified with deterministic
 All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
 
 **Client → Server:**
-- `Hello { token, client_id, protocol_version }` — the server accepts `1` to `3`. It leaves `CaughtUp` out for version `1`, and `SnapshotPart` out for `1` and `2`. For any other version it answers `Error { code: "unsupported_protocol" }`.
+- `Hello { token, client_id, protocol_version }` — the server accepts `1` to `4`. It leaves `CaughtUp` out for version `1`, `SnapshotPart` out for `1` and `2`, and client-driven background channel sync (`ChannelSyncCheck` / `ChannelSyncDigests` / `ChannelSyncPull` / `ChannelSyncBinaryFrame`) out for `1` to `3`. For any other version it answers `Error { code: "unsupported_protocol" }`.
 - `Subscribe { slices: [{ slice, cursor?, snapshot_position?, priority? }] }` — requests live sync (and catch-up or snapshot) for one or more slices. `snapshot_position` continues an interrupted snapshot after the last part the client stored. Lower `priority` syncs first (`0` is highest). No per-slice `grant_token` is passed on the wire.
 - `Unsubscribe { slices }` — stops live delivery for the listed slices.
+- `ChannelSyncCheck { request_id, channels }` (protocol v4+) — requests compact `(generation, seq, bytes)` digests for up to `channel_sync_max_check_channels` (default `64`) channels. The server authorizes every channel fail-closed via the same path as `ChannelJoin`, returning unauthorized or non-Yjs channels uniformly in `denied` and omitting authorized docs with no stored row yet.
+- `ChannelSyncPull { request_id, channel, generation?, since_seq? }` (protocol v4+) — requests a delta (when `generation` matches and `since_seq >= compacted_seq`) or full Yjs snapshot for an authorized channel into the local channel disk cache.
 
 **Server → Client:**
 - `Ready { slices_granted, expires_at_ms }`
@@ -40,7 +42,9 @@ All frames flow over `/sync/ws` as tagged JSON (`"type"` field, `snake_case`):
 - `SnapshotPart { slice, position }` — everything sent so far for this snapshot is complete up to `position`. Only snapshots larger than `snapshot_part_bytes` have parts. Parts are read at different moments and all carry the first one's cursor, so the slice is consistent once the changes after that cursor have been applied. The client keeps parts apart from its tables until `SnapshotEnd`.
 - `Tx { slice, cursor, tx_id, request_id?, ops }`
 - `CaughtUp { slice, cursor }` — sent once per subscribe, after the snapshot or the backlog of missed `Tx` frames: everything the server had for `slice` when the client subscribed has now been sent. Only then does the client count the slice as synced. Later frames for `slice` are live.
-- `SliceRevoked { slice }` — access lost; the client drops local rows, cursor, and pending optimistic ops for `slice` (keeping any row still owned by another active slice).
+- `ChannelSyncDigests { request_id, channels: [{ channel, generation, seq, bytes }], denied? }` (protocol v4+) — reply to `ChannelSyncCheck`. Clients wipe `denied` channels from local SQLite, inspect cached `(generation, seq)` for `channels` in a single read-only pass (0 write transactions on warm steady-state checks), and pull only missing or stale channels (at most 1 check and 1 pull in flight at a time).
+- Binary frame `[0u32 LE][0x20][request_id: u32 LE][seq: i64 LE][flags: u8][channel_len: u16 LE][channel][generation_len: u16 LE][generation][payload]` (protocol v4+) — zero-copy response to `ChannelSyncPull` carrying raw Yjs v1 delta or full-snapshot bytes (`flags & 0x01` = full snapshot; empty delta payload for up-to-date responses). Check and pull errors use `ChannelError` with `meta.request_id`.
+- `SliceRevoked { slice }` — access lost; the client drops local rows, cursor, pending optimistic ops, and slice-owned cached channels (via `__warpsync_channel_slices`, keeping any row or channel still owned by another active slice).
 - `ResyncRequired { slice }` — client cursor fell behind outbox retention; the client requests a fresh snapshot.
 - `Error { code, message }`
 
@@ -93,7 +97,7 @@ WarpSync splits projection cleanly between server and client so each side does o
 - **Raw typed tables:** Synced rows live directly in declared typed SQLite tables (`TEXT`, `INTEGER`, `REAL`, `BOOLEAN`, `JSON_TEXT`, `BLOB`) with secondary indexes. `apply_schema_sliced` migrates schemas safely without losing unaffected slices.
 - **Column aliasing:** Columns accept an optional `source_name` so local SQLite column names can differ from wire names while table names match the server's `target_table` 1:1.
 - **Co-located local tables & FTS5:** `execute_local` runs caller SQL inside the same SQLite database behind a SQLite authorizer that blocks direct writes to synced tables, `_sync_*` metadata, and `__warpsync_*` internal tables (plus `idx_sync_*` / `idx_warpsync_*` reserved indexes) while allowing local tables, caches, and FTS5 indexes.
-- **Native channel disk cache:** Binary channel snapshots (such as Yjs document states) are stored in the internal `__warpsync_channel_cache` table with a configurable LRU byte budget (`channel_cache_max_bytes`, default 128 MiB; `0` disables caching), `PRAGMA secure_delete = FAST` for overflow page zeroing, and automatic removal on channel/slice revocation or terminal access errors.
+- **Native channel disk cache & client-driven Yjs channel sync:** Binary channel snapshots (such as Yjs document states) are stored in `__warpsync_channel_cache` (with `seq` tracking) and optional multi-slice ownership in `__warpsync_channel_slices`, under a configurable LRU byte budget (`channel_cache_max_bytes`, default 128 MiB; `0` disables caching) and `PRAGMA secure_delete = FAST`. Protocol v4 clients call `sync_channels(channels, slice?)` to check digests and pull missing/stale Yjs docs into SQLite off the WebSocket loop, merge via `yrs` (preserving offline edits across both delta and full-snapshot pulls), skip unchanged docs with 0 write transactions on warm checks, wipe denied channels immediately, and atomically purge slice-owned channels on `SliceRevoked`, `evict_slice`, or terminal access errors.
 - **Reactive updates:** Applications can watch specific queries or subscribe to batched dirty-table notifications via `subscribe_tables`.
 
 ## 9. Optimistic Overlay (Zero-Style)

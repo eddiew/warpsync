@@ -591,6 +591,18 @@ class WarpSyncClient {
   }
 
   /**
+   * Requests background Yjs channel sync for `channels`, optionally tagging ownership under
+   * `slice` so `SliceRevoked` or `evictSlice` atomically reclaims slice-exclusive cached channels.
+   *
+   * @param {string[]} channels
+   * @param {string} [slice]
+   * @returns {Promise<void>}
+   */
+  syncChannels(channels, slice) {
+    return this._native.syncChannels(channels, slice ?? null);
+  }
+
+  /**
    * Executes a parameterized SQL statement against co-located local (non-synced) tables
    * with authorizer protection against writes to synced or `_sync_*` tables.
    * @param {string} sql

@@ -1825,6 +1825,12 @@ public protocol WarpSyncMobileClientProtocol : AnyObject {
     func subscribeTables(tables: [String]?, observer: TableChangeObserver) throws  -> MobileTableSubscription
     
     /**
+     * Requests background Yjs channel sync for `channels`, optionally associating ownership with
+     * `slice` in `__warpsync_channel_slices`.
+     */
+    func syncChannels(channels: [String], slice: String?) throws 
+    
+    /**
      * Unsubscribes an active reactive query subscription by ID and stops its forwarder task.
      */
     func unsubscribeQuery(subscriptionId: UInt64)  -> Bool
@@ -2375,6 +2381,18 @@ open func subscribeTables(tables: [String]?, observer: TableChangeObserver)throw
 }
     
     /**
+     * Requests background Yjs channel sync for `channels`, optionally associating ownership with
+     * `slice` in `__warpsync_channel_slices`.
+     */
+open func syncChannels(channels: [String], slice: String?)throws  {try rustCallWithError(FfiConverterTypeMobileSyncError.lift) {
+    uniffi_warpsync_uniffi_fn_method_warpsyncmobileclient_sync_channels(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(channels),
+        FfiConverterOptionString.lower(slice),$0
+    )
+}
+}
+    
+    /**
      * Unsubscribes an active reactive query subscription by ID and stops its forwarder task.
      */
 open func unsubscribeQuery(subscriptionId: UInt64) -> Bool {
@@ -2599,10 +2617,11 @@ public struct MobileConnectOptions {
     public var connectTimeoutMs: UInt32?
     public var sliceTables: [String: [String]]?
     public var channelCacheMaxBytes: UInt64?
+    public var maxSyncedChannelBytes: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(wsUrl: String, clientId: String, dbPath: String?, token: String, slices: [String], schemaJson: String, initialBackoffMs: UInt32?, maxBackoffMs: UInt32?, refreshBeforeExpiryMs: UInt32?, pingIntervalMs: UInt32?, pongTimeoutMs: UInt32?, connectTimeoutMs: UInt32?, sliceTables: [String: [String]]? = nil, channelCacheMaxBytes: UInt64? = nil) {
+    public init(wsUrl: String, clientId: String, dbPath: String?, token: String, slices: [String], schemaJson: String, initialBackoffMs: UInt32?, maxBackoffMs: UInt32?, refreshBeforeExpiryMs: UInt32?, pingIntervalMs: UInt32?, pongTimeoutMs: UInt32?, connectTimeoutMs: UInt32?, sliceTables: [String: [String]]? = nil, channelCacheMaxBytes: UInt64? = nil, maxSyncedChannelBytes: UInt64? = nil) {
         self.wsUrl = wsUrl
         self.clientId = clientId
         self.dbPath = dbPath
@@ -2617,6 +2636,7 @@ public struct MobileConnectOptions {
         self.connectTimeoutMs = connectTimeoutMs
         self.sliceTables = sliceTables
         self.channelCacheMaxBytes = channelCacheMaxBytes
+        self.maxSyncedChannelBytes = maxSyncedChannelBytes
     }
 }
 
@@ -2666,6 +2686,9 @@ extension MobileConnectOptions: Equatable, Hashable {
         if lhs.channelCacheMaxBytes != rhs.channelCacheMaxBytes {
             return false
         }
+        if lhs.maxSyncedChannelBytes != rhs.maxSyncedChannelBytes {
+            return false
+        }
         return true
     }
 
@@ -2684,6 +2707,7 @@ extension MobileConnectOptions: Equatable, Hashable {
         hasher.combine(connectTimeoutMs)
         hasher.combine(sliceTables)
         hasher.combine(channelCacheMaxBytes)
+        hasher.combine(maxSyncedChannelBytes)
     }
 }
 
@@ -2708,7 +2732,8 @@ public struct FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer {
                 pongTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
                 connectTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
                 sliceTables: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf), 
-                channelCacheMaxBytes: FfiConverterOptionUInt64.read(from: &buf)
+                channelCacheMaxBytes: FfiConverterOptionUInt64.read(from: &buf), 
+                maxSyncedChannelBytes: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -2727,6 +2752,7 @@ public struct FfiConverterTypeMobileConnectOptions: FfiConverterRustBuffer {
         FfiConverterOptionUInt32.write(value.connectTimeoutMs, into: &buf)
         FfiConverterOptionDictionaryStringSequenceString.write(value.sliceTables, into: &buf)
         FfiConverterOptionUInt64.write(value.channelCacheMaxBytes, into: &buf)
+        FfiConverterOptionUInt64.write(value.maxSyncedChannelBytes, into: &buf)
     }
 }
 
@@ -2997,10 +3023,11 @@ public struct MobileSyncSessionOptions {
     public var pingIntervalMs: UInt32?
     public var pongTimeoutMs: UInt32?
     public var connectTimeoutMs: UInt32?
+    public var maxSyncedChannelBytes: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(wsUrl: String, clientId: String, token: String, slices: [String], initialBackoffMs: UInt32? = nil, maxBackoffMs: UInt32? = nil, refreshBeforeExpiryMs: UInt32? = nil, pingIntervalMs: UInt32? = nil, pongTimeoutMs: UInt32? = nil, connectTimeoutMs: UInt32? = nil) {
+    public init(wsUrl: String, clientId: String, token: String, slices: [String], initialBackoffMs: UInt32? = nil, maxBackoffMs: UInt32? = nil, refreshBeforeExpiryMs: UInt32? = nil, pingIntervalMs: UInt32? = nil, pongTimeoutMs: UInt32? = nil, connectTimeoutMs: UInt32? = nil, maxSyncedChannelBytes: UInt64? = nil) {
         self.wsUrl = wsUrl
         self.clientId = clientId
         self.token = token
@@ -3011,6 +3038,7 @@ public struct MobileSyncSessionOptions {
         self.pingIntervalMs = pingIntervalMs
         self.pongTimeoutMs = pongTimeoutMs
         self.connectTimeoutMs = connectTimeoutMs
+        self.maxSyncedChannelBytes = maxSyncedChannelBytes
     }
 }
 
@@ -3048,6 +3076,9 @@ extension MobileSyncSessionOptions: Equatable, Hashable {
         if lhs.connectTimeoutMs != rhs.connectTimeoutMs {
             return false
         }
+        if lhs.maxSyncedChannelBytes != rhs.maxSyncedChannelBytes {
+            return false
+        }
         return true
     }
 
@@ -3062,6 +3093,7 @@ extension MobileSyncSessionOptions: Equatable, Hashable {
         hasher.combine(pingIntervalMs)
         hasher.combine(pongTimeoutMs)
         hasher.combine(connectTimeoutMs)
+        hasher.combine(maxSyncedChannelBytes)
     }
 }
 
@@ -3082,7 +3114,8 @@ public struct FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer {
                 refreshBeforeExpiryMs: FfiConverterOptionUInt32.read(from: &buf), 
                 pingIntervalMs: FfiConverterOptionUInt32.read(from: &buf), 
                 pongTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
-                connectTimeoutMs: FfiConverterOptionUInt32.read(from: &buf)
+                connectTimeoutMs: FfiConverterOptionUInt32.read(from: &buf), 
+                maxSyncedChannelBytes: FfiConverterOptionUInt64.read(from: &buf)
         )
     }
 
@@ -3097,6 +3130,7 @@ public struct FfiConverterTypeMobileSyncSessionOptions: FfiConverterRustBuffer {
         FfiConverterOptionUInt32.write(value.pingIntervalMs, into: &buf)
         FfiConverterOptionUInt32.write(value.pongTimeoutMs, into: &buf)
         FfiConverterOptionUInt32.write(value.connectTimeoutMs, into: &buf)
+        FfiConverterOptionUInt64.write(value.maxSyncedChannelBytes, into: &buf)
     }
 }
 
@@ -4192,6 +4226,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_subscribe_tables() != 8353) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_sync_channels() != 12898) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_warpsync_uniffi_checksum_method_warpsyncmobileclient_unsubscribe_query() != 63914) {

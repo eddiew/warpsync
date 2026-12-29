@@ -332,6 +332,8 @@ export interface YjsServerConfig {
   mirror_debounce_ms?: number;
   mirror_max_wait_ms?: number;
   webhook_timeout_ms?: number;
+  channel_sync_max_bytes?: number;
+  channel_sync_max_check_channels?: number;
 }
 
 export interface ServerConfigOptions {

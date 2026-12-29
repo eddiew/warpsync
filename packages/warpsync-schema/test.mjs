@@ -303,12 +303,20 @@ test('defineWarpSync derives SchemaDef, sliceTables, warpsync.json, sliceId, and
   });
   const subCfg = sub.toServerConfig({
     channels: { enabled: true, auth_aliases: { doc: 'item' }, ephemeral_prefixes: ['presence'] },
-    yjs: { enabled: true, prefixes: ['doc'], flush_interval_ms: 300 },
+    yjs: {
+      enabled: true,
+      prefixes: ['doc'],
+      flush_interval_ms: 300,
+      channel_sync_max_bytes: 2 * 1024 * 1024,
+      channel_sync_max_check_channels: 64,
+    },
   });
   assert.deepEqual(Object.keys(subCfg.prefix_slices).sort(), ['item', 'workspace']);
   assert.equal(subCfg.exact_slices, undefined);
   assert.equal(subCfg.channels.auth_aliases.doc, 'item');
   assert.deepEqual(subCfg.yjs.prefixes, ['doc']);
+  assert.equal(subCfg.yjs.channel_sync_max_bytes, 2 * 1024 * 1024);
+  assert.equal(subCfg.yjs.channel_sync_max_check_channels, 64);
   assert.throws(() => sub.del('releases', 'r1'), /Unknown WarpSync table key/);
   assert.throws(() => sync.subset([]), /non-empty array/);
   assert.throws(() => sync.subset(['nonexistent']), /Unknown WarpSync table key/);

@@ -31,13 +31,16 @@ Enable `channels` and `yjs` in `warpsync.json`:
     "flush_batch_bytes": 65536,
     "compact_after_updates": 64,
     "compact_after_bytes": 262144,
-    "idle_unload_secs": 30
+    "idle_unload_secs": 30,
+    "channel_sync_max_bytes": 2097152,
+    "channel_sync_max_check_channels": 64
   }
 }
 ```
 
 - `channels.auth_aliases` maps `doc:<id>` to `slice_auth_sql["item"]` and links it to `/internal/revoke` for `item:<id>`.
-- `auto_migrate` creates `warpsync.yjs_documents` and `warpsync.yjs_updates`.
+- `auto_migrate` creates `warpsync.yjs_documents` (with `compacted_seq` and `state_bytes` for zero-TOAST metadata queries) and `warpsync.yjs_updates`.
+- `channel_sync_max_bytes` caps each `ChannelSyncPull` response (default `2 MiB`), and `channel_sync_max_check_channels` caps each `ChannelSyncCheck` batch (default `64`). Both reuse `channels.auth_aliases` and `slice_auth_sql` (or capability JWT grants) fail-closed.
 - Env overrides: `WARPSYNC_CHANNELS_ENABLED`, `WARPSYNC_YJS_ENABLED`, `WARPSYNC_YJS_SEED_URL`, `WARPSYNC_YJS_MIRROR_URL`, `WARPSYNC_YJS_WEBHOOK_SECRET`, `WARPSYNC_CHANNELS_INBOUND_URL`.
 
 ## 2. Client (`@warpsync/yjs` + TipTap)
@@ -103,9 +106,9 @@ export function openDoc(
 }
 ```
 
-- **Native SQLite channel cache:** Desktop (N-API) and mobile (UniFFI) clients share the built-in `__warpsync_channel_cache` table (`readChannelCache` / `writeChannelCache` / `removeChannelCache` / `clearChannelCache`, configurable via `channelCacheMaxBytes`, default 128 MiB LRU). `WarpSyncYjsProvider` uses it automatically when available (`SqliteYjsCache` remains as a fallback for older clients or custom `tableName`).
+- **Native SQLite channel cache & client-driven background sync (Protocol v4):** Desktop (N-API) and mobile (UniFFI) clients share the built-in `__warpsync_channel_cache` and `__warpsync_channel_slices` tables (`readChannelCache` / `writeChannelCache` / `removeChannelCache` / `clearChannelCache`, configurable via `channelCacheMaxBytes` default 128 MiB LRU and `maxSyncedChannelBytes` default 2 MiB). Call `client.syncChannels(['doc:1', 'doc:2'], 'space:s1')` (or omit the slice for slice-less channels) whenever your app wants to warm or refresh documents in the background—including while offline, as pending batches run automatically once connected. The client checks digests in batches of up to 64, skips unchanged docs with 0 SQLite write transactions, wipes `denied` docs from disk immediately, pulls only missing or stale docs 1-at-a-time (delta-only when `generation` matches and `seq >= compacted_seq`), merges incoming bytes via Rust `yrs` (preserving offline edits across both delta and full-snapshot pulls), and cancels any background pull immediately if you open the channel live via `joinChannel`. `WarpSyncYjsProvider` uses the native cache automatically when available (`SqliteYjsCache` remains as a fallback for older clients or custom `tableName`).
 - **Offline:** Opens from SQLite (`'cached'`), persists offline edits on a 1s debounce, and merges diffs via `SyncStep1`/`SyncStep2` on reconnect.
-- **Revocation & reset:** Channel/slice revocations and terminal access errors (`forbidden`, `unknown_channel`) immediately delete the cached entry on disk and block stale flushes; `'staleGeneration'` clears the stale cache row so the client can resync cleanly. Clear everything on sign-out via `client.clearChannelCache()`.
+- **Revocation & reset:** Channel/slice revocations (`SliceRevoked`, `ChannelRevoked`), `evictSlice`, and terminal access errors (`forbidden`, `unknown_channel`) atomically delete slice-owned cached entries on disk (keeping channels still owned by another active slice) and block stale flushes; `'staleGeneration'` clears the stale cache row so the client can resync cleanly. Clear everything on sign-out via `client.clearChannelCache()`.
 
 ## 3. Server HTTP API & Webhooks
 

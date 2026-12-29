@@ -1,3 +1,8 @@
+use crate::channel_sync::{
+    effective_max_synced_channel_bytes, merge_channel_sync_payload, ChannelSyncCoordinator,
+    MergeOutcome, PendingChannelSyncQueue, PendingPull, DEFAULT_MAX_SYNCED_CHANNEL_BYTES,
+    MAX_CHANNEL_SYNC_CHECK_BATCH, MAX_PENDING_CHANNEL_SYNC_PULLS,
+};
 use crate::error::ClientError;
 use crate::send_queue::{Begin, Gate, MutationOutcome, SendQueue};
 use crate::status::{ConnectionState, SyncStatus};
@@ -7,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{
@@ -17,18 +22,198 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use warpsync_protocol::{
-    deserialize_server_frame, encode_channel_frame, BinaryChannelFrame, ChannelId, ClientFrame,
-    Cursor, RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription,
-    PROTOCOL_VERSION,
+    deserialize_server_frame, encode_channel_frame, is_channel_sync_binary_frame,
+    BinaryChannelFrame, ChannelDigest, ChannelId, ChannelSyncBinaryFrame, ClientFrame, Cursor,
+    RequestId, RowKey, RowMap, RowOp, ServerFrame, SliceId, SliceSubscription, PROTOCOL_VERSION,
 };
 use warpsync_sqlite::rusqlite::Connection as SqliteConnection;
 use warpsync_sqlite::{
     open_readonly_connection, query_raw_on_conn, query_rows_on_conn, query_rows_sql_on_conn,
-    read_channel_cache_on_conn, ChannelCacheEntry, LocalWriteResult, OutgoingMutation,
-    PendingMutation, RawQueryResult, ReactiveSqliteClient, SchemaDef, SchemaDiffReport, SqlValue,
-    SqliteClientStore, SubscriptionId, TableChangeEvent, TableSubscriptionId,
-    DEFAULT_CHANNEL_CACHE_MAX_BYTES,
+    read_channel_cache_on_conn, ChannelCacheEntry, ChannelCacheRecord, ChannelCacheVersion,
+    LocalWriteResult, OutgoingMutation, PendingMutation, RawQueryResult, ReactiveSqliteClient,
+    SchemaDef, SchemaDiffReport, SqlValue, SqliteClientStore, SubscriptionId,
+    SyncedChannelCacheWrite, TableChangeEvent, TableSubscriptionId, DEFAULT_CHANNEL_CACHE_MAX_BYTES,
 };
+
+/// Maximum number of per-slice epoch entries tracked before rolling over via `bump_global()`.
+const MAX_TRACKED_SLICE_EPOCHS: usize = 1_024;
+
+/// Monotonic epochs preventing stale background channel-sync workers from resurrecting data
+/// after `clear_channel_cache`, session disconnect, `evict_slice`, `Unsubscribe`, or `SliceRevoked`.
+#[derive(Default)]
+struct ChannelSyncEpochs {
+    global: AtomicU64,
+    per_slice: StdMutex<HashMap<SliceId, u64>>,
+}
+
+impl ChannelSyncEpochs {
+    fn snapshot(&self, slice: &SliceId) -> (u64, u64) {
+        let guard = self.per_slice.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.global.load(Ordering::Acquire);
+        let s = guard.get(slice).copied().unwrap_or(0);
+        (g, s)
+    }
+
+    fn snapshot_opt(&self, slice: Option<&SliceId>) -> (u64, u64) {
+        match slice {
+            Some(s) => self.snapshot(s),
+            None => (self.global.load(Ordering::Acquire), 0),
+        }
+    }
+
+    fn matches(&self, slice: &SliceId, expected_global: u64, expected_slice: u64) -> bool {
+        let guard = self.per_slice.lock().unwrap_or_else(|p| p.into_inner());
+        if self.global.load(Ordering::Acquire) != expected_global {
+            return false;
+        }
+        let current_slice = guard.get(slice).copied().unwrap_or(0);
+        current_slice == expected_slice
+    }
+
+    fn matches_opt(
+        &self,
+        slice: Option<&SliceId>,
+        expected_global: u64,
+        expected_slice: u64,
+    ) -> bool {
+        match slice {
+            Some(s) => self.matches(s, expected_global, expected_slice),
+            None => self.global.load(Ordering::Acquire) == expected_global,
+        }
+    }
+
+    fn bump_global(&self) {
+        self.global.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn bump_slice(&self, slice: &SliceId) {
+        let mut guard = self.per_slice.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard.contains_key(slice) && guard.len() >= MAX_TRACKED_SLICE_EPOCHS {
+            self.bump_global();
+            guard.clear();
+        }
+        let entry = guard.entry(slice.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+}
+
+/// Tracks active-session revoked channels while separating slice-scoped revocations (cleared when
+/// the slice is re-granted/re-subscribed) from direct channel revocations/denials (cleared on
+/// `ChannelJoined`, reconnect, or a newer authoritative `ChannelSyncDigests` confirmation).
+#[derive(Default)]
+struct RevokedChannelsState {
+    revocation_seq: u64,
+    channels: HashSet<String>,
+    channel_revoked_at: HashMap<String, u64>,
+    by_slice: HashMap<SliceId, HashSet<String>>,
+}
+
+impl RevokedChannelsState {
+    fn current_seq(&self) -> u64 {
+        self.revocation_seq
+    }
+
+    fn contains(&self, channel: &str) -> bool {
+        self.channels.contains(channel)
+    }
+
+    fn insert_channel(&mut self, channel: String) {
+        self.revocation_seq = self.revocation_seq.wrapping_add(1);
+        let seq = self.revocation_seq;
+        self.channels.insert(channel.clone());
+        self.channel_revoked_at.insert(channel, seq);
+    }
+
+    fn insert_slice_revoked(&mut self, slice: &SliceId, removed_channels: Vec<String>) {
+        self.revocation_seq = self.revocation_seq.wrapping_add(1);
+        let seq = self.revocation_seq;
+        self.channels.insert(slice.0.clone());
+        self.channel_revoked_at.insert(slice.0.clone(), seq);
+        if !removed_channels.is_empty() {
+            let entry = self.by_slice.entry(slice.clone()).or_default();
+            for ch in removed_channels {
+                self.channels.insert(ch.clone());
+                self.channel_revoked_at.insert(ch.clone(), seq);
+                entry.insert(ch);
+            }
+        }
+    }
+
+    fn remove_channel(&mut self, channel: &str) {
+        self.channels.remove(channel);
+        self.channel_revoked_at.remove(channel);
+        self.by_slice.retain(|_, set| {
+            set.remove(channel);
+            !set.is_empty()
+        });
+    }
+
+    /// Clears a prior revocation tombstone for `channel` only if no newer revocation for `channel`
+    /// landed after `check_revocation_seq` (the `revocation_seq` captured when the confirming
+    /// `ChannelSyncCheck` started).
+    fn remove_channel_if_not_revoked_since(
+        &mut self,
+        channel: &str,
+        check_revocation_seq: u64,
+    ) -> bool {
+        if let Some(&revoked_at) = self.channel_revoked_at.get(channel) {
+            if revoked_at > check_revocation_seq {
+                return false;
+            }
+        }
+        self.remove_channel(channel);
+        true
+    }
+
+    fn clear_for_slice(&mut self, slice: &SliceId) {
+        self.channels.remove(&slice.0);
+        self.channel_revoked_at.remove(&slice.0);
+        if let Some(removed) = self.by_slice.remove(slice) {
+            for ch in removed {
+                let still_revoked_elsewhere =
+                    self.by_slice.values().any(|set| set.contains(&ch));
+                if !still_revoked_elsewhere {
+                    self.channels.remove(&ch);
+                    self.channel_revoked_at.remove(&ch);
+                }
+            }
+        }
+    }
+
+    fn clear_all(&mut self) {
+        self.channels.clear();
+        self.channel_revoked_at.clear();
+        self.by_slice.clear();
+    }
+}
+
+struct SessionWorkersGuard {
+    epochs: Arc<ChannelSyncEpochs>,
+    handles: Vec<AbortHandle>,
+}
+
+impl SessionWorkersGuard {
+    fn new(epochs: Arc<ChannelSyncEpochs>) -> Self {
+        Self {
+            epochs,
+            handles: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, handle: AbortHandle) {
+        self.handles.retain(|h| !h.is_finished());
+        self.handles.push(handle);
+    }
+}
+
+impl Drop for SessionWorkersGuard {
+    fn drop(&mut self) {
+        self.epochs.bump_global();
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
 
 const MAX_TIMER_CHUNK_MS: u64 = 86_400_000; // 24h chunk to avoid Instant overflow
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -138,6 +323,9 @@ pub struct WarpSyncClientConfig {
     /// Optional maximum byte budget for the SQLite channel disk cache (`None` defaults to 128 MiB;
     /// `Some(0)` disables writes and evicts all cached entries).
     pub channel_cache_max_bytes: Option<u64>,
+    /// Maximum byte size of a single channel payload pulled by background channel sync
+    /// (default `2 MiB`).
+    pub max_synced_channel_bytes: u64,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub refresh_before_expiry: Duration,
@@ -154,6 +342,7 @@ impl Default for WarpSyncClientConfig {
             db_path: None,
             slice_tables: None,
             channel_cache_max_bytes: None,
+            max_synced_channel_bytes: DEFAULT_MAX_SYNCED_CHANNEL_BYTES,
             initial_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(15),
             refresh_before_expiry: Duration::from_secs(30),
@@ -182,6 +371,12 @@ impl WarpSyncClientConfig {
     /// Configures the byte budget for the SQLite channel disk cache (`0` disables caching).
     pub fn with_channel_cache_max_bytes(mut self, max_bytes: u64) -> Self {
         self.channel_cache_max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Configures the maximum byte size of a single background-synced channel payload.
+    pub fn with_max_synced_channel_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_synced_channel_bytes = max_bytes;
         self
     }
 }
@@ -222,6 +417,9 @@ pub struct SyncSessionConfig {
     pub client_id: String,
     pub token_provider: Arc<dyn TokenProvider>,
     pub initial_slices: Vec<SliceId>,
+    /// Maximum byte size of a single channel payload pulled by background channel sync
+    /// (default `2 MiB`).
+    pub max_synced_channel_bytes: u64,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
     pub refresh_before_expiry: Duration,
@@ -236,6 +434,7 @@ impl std::fmt::Debug for SyncSessionConfig {
             .field("ws_url", &self.ws_url)
             .field("client_id", &self.client_id)
             .field("initial_slices", &self.initial_slices)
+            .field("max_synced_channel_bytes", &self.max_synced_channel_bytes)
             .field("initial_backoff", &self.initial_backoff)
             .field("max_backoff", &self.max_backoff)
             .field("refresh_before_expiry", &self.refresh_before_expiry)
@@ -258,6 +457,7 @@ impl SyncSessionConfig {
             client_id: client_id.into(),
             token_provider,
             initial_slices: Vec::new(),
+            max_synced_channel_bytes: defaults.max_synced_channel_bytes,
             initial_backoff: defaults.initial_backoff,
             max_backoff: defaults.max_backoff,
             refresh_before_expiry: defaults.refresh_before_expiry,
@@ -265,6 +465,11 @@ impl SyncSessionConfig {
             pong_timeout: defaults.pong_timeout,
             connect_timeout: defaults.connect_timeout,
         }
+    }
+
+    pub fn with_max_synced_channel_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_synced_channel_bytes = max_bytes;
+        self
     }
 }
 
@@ -1054,6 +1259,17 @@ enum ActorCmd {
         channel: String,
         reply: oneshot::Sender<Result<Option<ChannelCacheEntry>, ClientError>>,
     },
+    ReadChannelCacheRecord {
+        channel: String,
+        reply: oneshot::Sender<Result<Option<ChannelCacheRecord>, ClientError>>,
+    },
+    InspectChannelSyncDigests {
+        slice: Option<SliceId>,
+        digests: Vec<(String, String, i64)>,
+        expected_global_epoch: u64,
+        expected_slice_epoch: u64,
+        reply: oneshot::Sender<Result<Option<HashMap<String, ChannelCacheVersion>>, ClientError>>,
+    },
     TouchChannelCache {
         channel: String,
     },
@@ -1063,8 +1279,28 @@ enum ActorCmd {
         state: Vec<u8>,
         reply: oneshot::Sender<Result<(), ClientError>>,
     },
+    WriteSyncedChannelCache {
+        channel: String,
+        owner_slice: Option<SliceId>,
+        generation: String,
+        seq: i64,
+        state: Vec<u8>,
+        expected_used_at: Option<Option<i64>>,
+        expected_global_epoch: u64,
+        expected_slice_epoch: u64,
+        reply: oneshot::Sender<Result<SyncedChannelCacheWrite, ClientError>>,
+    },
+    RemoveChannelsForSlice {
+        slice: SliceId,
+        record_revoked: bool,
+        reply: oneshot::Sender<Result<Vec<String>, ClientError>>,
+    },
     RemoveChannelCache {
         channel: String,
+        reply: oneshot::Sender<Result<(), ClientError>>,
+    },
+    RemoveChannelCaches {
+        channels: Vec<String>,
         reply: oneshot::Sender<Result<(), ClientError>>,
     },
     ClearChannelCache {
@@ -1078,6 +1314,8 @@ enum ActorCmd {
 enum SupervisorControl {
     SlicesChanged(Option<oneshot::Sender<()>>),
     ForceResubscribe(Option<oneshot::Sender<()>>),
+    ChannelSyncRequested,
+    ChannelCacheCleared,
     ChannelJoin {
         channel: String,
         meta: Option<JsonValue>,
@@ -1211,6 +1449,10 @@ impl ChannelManager {
             ClientChannelState::Joined(id) => Some(id),
             ClientChannelState::PendingJoin => None,
         }
+    }
+
+    fn is_active(&self, channel: &str) -> bool {
+        self.by_name.contains_key(channel)
     }
 
     fn desired_joins(&self) -> Vec<(String, Option<JsonValue>)> {
@@ -1440,19 +1682,25 @@ fn release_channel_handle(inner: &ClientInner, channel: &str, handle_id: u64) {
 struct SqliteActor {
     reactive: ReactiveSqliteClient,
     settled_requests: Arc<SettledRequestTracker>,
-    revoked_channels: Arc<StdMutex<HashSet<String>>>,
+    revoked_channels: Arc<StdMutex<RevokedChannelsState>>,
+    channel_manager: Arc<StdMutex<ChannelManager>>,
+    sync_epochs: Arc<ChannelSyncEpochs>,
 }
 
 impl SqliteActor {
     fn new(
         reactive: ReactiveSqliteClient,
         settled_requests: Arc<SettledRequestTracker>,
-        revoked_channels: Arc<StdMutex<HashSet<String>>>,
+        revoked_channels: Arc<StdMutex<RevokedChannelsState>>,
+        channel_manager: Arc<StdMutex<ChannelManager>>,
+        sync_epochs: Arc<ChannelSyncEpochs>,
     ) -> Self {
         Self {
             reactive,
             settled_requests,
             revoked_channels,
+            channel_manager,
+            sync_epochs,
         }
     }
 
@@ -1461,6 +1709,20 @@ impl SqliteActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains(channel)
+    }
+
+    fn is_channel_active(&self, channel: &str) -> bool {
+        self.channel_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_active(channel)
+    }
+
+    fn mark_slice_channels_revoked(&self, slice: &SliceId, channels: Vec<String>) {
+        self.revoked_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert_slice_revoked(slice, channels);
     }
 
     fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
@@ -1793,10 +2055,15 @@ impl SqliteActor {
                     let _ = reply.send(res);
                 }
                 ActorCmd::EvictSlice { slice, reply } => {
+                    self.sync_epochs.bump_slice(&slice);
                     let res = self
                         .reactive
                         .evict_slice(&slice)
-                        .and_then(|_| self.reactive.pending_count())
+                        .and_then(|_| {
+                            let _ = self.reactive.remove_channels_for_slice(&slice.0)?;
+                            self.reactive.remove_channel_cache(&slice.0)?;
+                            self.reactive.pending_count()
+                        })
                         .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
@@ -1841,6 +2108,44 @@ impl SqliteActor {
                     };
                     let _ = reply.send(res);
                 }
+                ActorCmd::ReadChannelCacheRecord { channel, reply } => {
+                    let res = if self.is_channel_revoked(&channel) {
+                        Ok(None)
+                    } else {
+                        self.reactive
+                            .read_channel_cache_record(&channel)
+                            .map_err(ClientError::from)
+                    };
+                    let _ = reply.send(res);
+                }
+                ActorCmd::InspectChannelSyncDigests {
+                    slice,
+                    digests,
+                    expected_global_epoch,
+                    expected_slice_epoch,
+                    reply,
+                } => {
+                    let res = if !self.sync_epochs.matches_opt(
+                        slice.as_ref(),
+                        expected_global_epoch,
+                        expected_slice_epoch,
+                    ) {
+                        Ok(None)
+                    } else {
+                        let allowed: Vec<(String, String, i64)> = digests
+                            .into_iter()
+                            .filter(|(ch, _, _)| !self.is_channel_revoked(ch))
+                            .collect();
+                        self.reactive
+                            .prepare_channel_sync_digests(
+                                slice.as_ref().map(|s| s.0.as_str()),
+                                &allowed,
+                            )
+                            .map(Some)
+                            .map_err(ClientError::from)
+                    };
+                    let _ = reply.send(res);
+                }
                 ActorCmd::TouchChannelCache { channel } => {
                     if !self.is_channel_revoked(&channel) {
                         let _ = self.reactive.touch_channel_cache(&channel);
@@ -1861,6 +2166,56 @@ impl SqliteActor {
                     };
                     let _ = reply.send(res);
                 }
+                ActorCmd::WriteSyncedChannelCache {
+                    channel,
+                    owner_slice,
+                    generation,
+                    seq,
+                    state,
+                    expected_used_at,
+                    expected_global_epoch,
+                    expected_slice_epoch,
+                    reply,
+                } => {
+                    let res = if !self.sync_epochs.matches_opt(
+                        owner_slice.as_ref(),
+                        expected_global_epoch,
+                        expected_slice_epoch,
+                    ) || self.is_channel_revoked(&channel)
+                        || self.is_channel_active(&channel)
+                    {
+                        Ok(SyncedChannelCacheWrite::Skipped)
+                    } else {
+                        self.reactive
+                            .write_synced_channel_cache_checked(
+                                &channel,
+                                owner_slice.as_ref().map(|s| s.0.as_str()),
+                                &generation,
+                                seq,
+                                &state,
+                                expected_used_at,
+                            )
+                            .map_err(ClientError::from)
+                    };
+                    let _ = reply.send(res);
+                }
+                ActorCmd::RemoveChannelsForSlice {
+                    slice,
+                    record_revoked,
+                    reply,
+                } => {
+                    self.sync_epochs.bump_slice(&slice);
+                    let res = self
+                        .reactive
+                        .remove_channels_for_slice(&slice.0)
+                        .inspect(|removed| {
+                            if record_revoked {
+                                self.mark_slice_channels_revoked(&slice, removed.clone());
+                            }
+                        })
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
                 ActorCmd::RemoveChannelCache { channel, reply } => {
                     let res = self
                         .reactive
@@ -1868,7 +2223,15 @@ impl SqliteActor {
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
                 }
+                ActorCmd::RemoveChannelCaches { channels, reply } => {
+                    let res = self
+                        .reactive
+                        .remove_channel_caches(&channels)
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
                 ActorCmd::ClearChannelCache { reply } => {
+                    self.sync_epochs.bump_global();
                     let res = self
                         .reactive
                         .clear_channel_cache()
@@ -2485,7 +2848,10 @@ struct ClientInner {
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     read_pool: Option<Arc<ReadPool>>,
     channel_cache_max_bytes: u64,
-    revoked_channels: Arc<StdMutex<HashSet<String>>>,
+    max_synced_channel_bytes: AtomicU64,
+    pending_channel_sync: Arc<StdMutex<PendingChannelSyncQueue>>,
+    revoked_channels: Arc<StdMutex<RevokedChannelsState>>,
+    sync_epochs: Arc<ChannelSyncEpochs>,
     state: StdMutex<ClientState>,
     lifecycle_lock: AsyncMutex<()>,
     slice_manager: Arc<StdMutex<SliceManager>>,
@@ -2570,8 +2936,12 @@ impl WarpSyncClient {
     pub async fn open_local(config: LocalClientConfig) -> Result<Self, ClientError> {
         let settled_requests = Arc::new(SettledRequestTracker::new());
         let actor_settled_requests = Arc::clone(&settled_requests);
-        let revoked_channels = Arc::new(StdMutex::new(HashSet::new()));
+        let revoked_channels = Arc::new(StdMutex::new(RevokedChannelsState::default()));
         let actor_revoked_channels = Arc::clone(&revoked_channels);
+        let sync_epochs = Arc::new(ChannelSyncEpochs::default());
+        let actor_sync_epochs = Arc::clone(&sync_epochs);
+        let channel_manager = Arc::new(StdMutex::new(ChannelManager::default()));
+        let actor_channel_manager = Arc::clone(&channel_manager);
         let (actor_tx, actor_rx) = mpsc::unbounded_channel::<ActorCmd>();
         let (init_tx, init_rx) = oneshot::channel::<Result<usize, ClientError>>();
 
@@ -2624,8 +2994,14 @@ impl WarpSyncClient {
                 };
                 let reactive = ReactiveSqliteClient::new(store);
                 let _ = init_tx.send(Ok(initial_pending));
-                SqliteActor::new(reactive, actor_settled_requests, actor_revoked_channels)
-                    .run(actor_rx);
+                SqliteActor::new(
+                    reactive,
+                    actor_settled_requests,
+                    actor_revoked_channels,
+                    actor_channel_manager,
+                    actor_sync_epochs,
+                )
+                .run(actor_rx);
             })
             .map_err(|err| {
                 ClientError::Transport(format!("failed to spawn sqlite actor thread: {err}"))
@@ -2692,7 +3068,6 @@ impl WarpSyncClient {
         let (status_tx, _status_rx) = watch::channel(initial_status);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
-        let channel_manager = Arc::new(StdMutex::new(ChannelManager::default()));
         let runtime_handle = tokio::runtime::Handle::current();
 
         Ok(Self {
@@ -2700,7 +3075,10 @@ impl WarpSyncClient {
                 actor_tx,
                 read_pool,
                 channel_cache_max_bytes,
+                max_synced_channel_bytes: AtomicU64::new(DEFAULT_MAX_SYNCED_CHANNEL_BYTES),
+                pending_channel_sync: Arc::new(StdMutex::new(PendingChannelSyncQueue::default())),
                 revoked_channels,
+                sync_epochs,
                 state: StdMutex::new(ClientState::LocalOnly),
                 lifecycle_lock: AsyncMutex::new(()),
                 slice_manager,
@@ -2735,6 +3113,10 @@ impl WarpSyncClient {
             return Err(ClientError::Closed);
         }
 
+        self.inner
+            .max_synced_channel_bytes
+            .store(config.max_synced_channel_bytes, Ordering::Release);
+
         if !config.initial_slices.is_empty() {
             let mut mgr = self
                 .inner
@@ -2749,10 +3131,13 @@ impl WarpSyncClient {
 
         let supervisor_ctx = SupervisorContext {
             config,
+            channel_cache_max_bytes: self.inner.channel_cache_max_bytes,
+            pending_channel_sync: Arc::clone(&self.inner.pending_channel_sync),
             actor_tx: self.inner.actor_tx.clone(),
             slice_manager: Arc::clone(&self.inner.slice_manager),
             channel_manager: Arc::clone(&self.inner.channel_manager),
             revoked_channels: Arc::clone(&self.inner.revoked_channels),
+            sync_epochs: Arc::clone(&self.inner.sync_epochs),
             status_tx: self.inner.status_tx.clone(),
             stop: StopSignal {
                 session_stop: stop_rx,
@@ -2833,6 +3218,7 @@ impl WarpSyncClient {
             client_id: config.client_id,
             token_provider,
             initial_slices: Vec::new(),
+            max_synced_channel_bytes: config.max_synced_channel_bytes,
             initial_backoff: config.initial_backoff,
             max_backoff: config.max_backoff,
             refresh_before_expiry: config.refresh_before_expiry,
@@ -3427,6 +3813,15 @@ impl WarpSyncClient {
             return Err(ClientError::Closed);
         }
 
+        // Bump per-slice epoch and purge pending checks immediately so any in-flight or queued
+        // background channel sync work for `slice` cannot write after eviction begins.
+        self.inner.sync_epochs.bump_slice(slice);
+        self.inner
+            .pending_channel_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .purge_slice(slice);
+
         {
             let mut mgr = self
                 .inner
@@ -3615,11 +4010,64 @@ impl WarpSyncClient {
         rx.await.map_err(|_| ClientError::Closed)?
     }
 
-    /// Removes all entries from the SQLite channel disk cache.
+    /// Removes all entries from the SQLite channel disk cache and cancels any pending or
+    /// in-flight background channel sync checks/pulls.
     pub async fn clear_channel_cache(&self) -> Result<(), ClientError> {
+        self.inner.sync_epochs.bump_global();
+        self.inner
+            .pending_channel_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        if let Ok(Some(ctrl_tx)) = self.inner.active_control_tx() {
+            let _ = ctrl_tx.send(SupervisorControl::ChannelCacheCleared);
+        }
         let (reply, rx) = oneshot::channel();
         self.send_actor(ActorCmd::ClearChannelCache { reply })?;
         rx.await.map_err(|_| ClientError::Closed)?
+    }
+
+    /// Requests background Yjs channel sync for `channels`, optionally tagging ownership under
+    /// `slice` in `__warpsync_channel_slices` so `SliceRevoked` or `evict_slice` atomically
+    /// reclaims cached channels owned exclusively by that slice.
+    ///
+    /// - Returns `Ok(())` immediately if caching or background sync is disabled
+    ///   (`channel_cache_max_bytes == 0` or `max_synced_channel_bytes == 0`) or if `channels` is
+    ///   empty after filtering/deduplicating.
+    /// - Coalesces batches per `slice` and chunks into batches of up to 64 channels on the wire.
+    /// - Safe to call while offline or connecting: queued batches are retained and automatically
+    ///   executed once the WebSocket connects.
+    pub async fn sync_channels(
+        &self,
+        channels: Vec<String>,
+        slice: Option<SliceId>,
+    ) -> Result<(), ClientError> {
+        if self.inner.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        let max_bytes = self.inner.max_synced_channel_bytes.load(Ordering::Acquire);
+        if effective_max_synced_channel_bytes(max_bytes, self.inner.channel_cache_max_bytes) == 0 {
+            return Ok(());
+        }
+        let mut deduped = Vec::with_capacity(channels.len());
+        let mut seen = HashSet::with_capacity(channels.len());
+        for ch in channels {
+            if !ch.is_empty() && seen.insert(ch.clone()) {
+                deduped.push(ch);
+            }
+        }
+        if deduped.is_empty() {
+            return Ok(());
+        }
+        self.inner
+            .pending_channel_sync
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .enqueue(slice, deduped);
+        if let Some(ctrl_tx) = self.inner.active_control_tx()? {
+            let _ = ctrl_tx.send(SupervisorControl::ChannelSyncRequested);
+        }
+        Ok(())
     }
 
     /// Returns a snapshot of the current [`SyncStatus`].
@@ -4074,13 +4522,735 @@ async fn release_slice_handle_async(
 
 struct SupervisorContext {
     config: SyncSessionConfig,
+    channel_cache_max_bytes: u64,
+    pending_channel_sync: Arc<StdMutex<PendingChannelSyncQueue>>,
     actor_tx: mpsc::UnboundedSender<ActorCmd>,
     slice_manager: Arc<StdMutex<SliceManager>>,
     channel_manager: Arc<StdMutex<ChannelManager>>,
-    revoked_channels: Arc<StdMutex<HashSet<String>>>,
+    revoked_channels: Arc<StdMutex<RevokedChannelsState>>,
+    sync_epochs: Arc<ChannelSyncEpochs>,
     status_tx: watch::Sender<SyncStatus>,
     stop: StopSignal,
     control_rx: mpsc::UnboundedReceiver<SupervisorControl>,
+}
+
+enum ChannelSyncBgEvent {
+    DigestEvaluated {
+        request_id: u32,
+        slice: Option<SliceId>,
+        global_epoch: u64,
+        slice_epoch: u64,
+        candidates: Vec<PendingPull>,
+    },
+    PullApplied {
+        request_id: u32,
+        retry_full: Option<(PendingPull, u64, u64)>,
+    },
+}
+
+struct InFlightDigestEval {
+    slice: Option<SliceId>,
+    channels: Vec<String>,
+    global_epoch: u64,
+    slice_epoch: u64,
+}
+
+/// Owns the session-local [`ChannelSyncCoordinator`] and automatically re-queues any unfinished
+/// checks, digest evaluations, retries, or pulls whose cache epochs remain valid if the WebSocket
+/// session ends for reconnect or token refresh (disarmed on explicit shutdown).
+struct SessionChannelSync {
+    coord: ChannelSyncCoordinator,
+    pending_queue: Arc<StdMutex<PendingChannelSyncQueue>>,
+    sync_epochs: Arc<ChannelSyncEpochs>,
+    in_flight_digest_evals: HashMap<u32, InFlightDigestEval>,
+    requeue_on_drop: bool,
+}
+
+impl SessionChannelSync {
+    fn new(
+        pending_queue: Arc<StdMutex<PendingChannelSyncQueue>>,
+        sync_epochs: Arc<ChannelSyncEpochs>,
+    ) -> Self {
+        Self {
+            coord: ChannelSyncCoordinator::default(),
+            pending_queue,
+            sync_epochs,
+            in_flight_digest_evals: HashMap::new(),
+            requeue_on_drop: true,
+        }
+    }
+
+    fn disarm_requeue(&mut self) {
+        self.requeue_on_drop = false;
+    }
+
+    fn in_flight_digest_eval_count(&self) -> usize {
+        self.in_flight_digest_evals.len()
+    }
+
+    fn track_digest_eval(&mut self, request_id: u32, eval: InFlightDigestEval) {
+        self.in_flight_digest_evals.insert(request_id, eval);
+    }
+
+    fn finish_digest_eval(&mut self, request_id: u32) {
+        self.in_flight_digest_evals.remove(&request_id);
+    }
+
+    fn purge_slice(&mut self, slice: &SliceId) {
+        self.coord.purge_slice(slice);
+        self.in_flight_digest_evals
+            .retain(|_, ev| ev.slice.as_ref() != Some(slice));
+    }
+
+    fn clear_all(&mut self) {
+        self.coord.clear_all();
+        self.in_flight_digest_evals.clear();
+    }
+}
+
+impl Drop for SessionChannelSync {
+    fn drop(&mut self) {
+        if !self.requeue_on_drop {
+            return;
+        }
+        let mut pending = self
+            .pending_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(check) = self.coord.take_in_flight_check() {
+            if self.sync_epochs.matches_opt(
+                check.slice.as_ref(),
+                check.global_epoch,
+                check.slice_epoch,
+            ) {
+                pending.requeue_front(check.slice, check.channels);
+            }
+        }
+        for retry_check in self.coord.drain_retry_checks() {
+            if self.sync_epochs.matches_opt(
+                retry_check.slice.as_ref(),
+                retry_check.global_epoch,
+                retry_check.slice_epoch,
+            ) {
+                pending.requeue_front(retry_check.slice, retry_check.channels);
+            }
+        }
+        if let Some(pull) = self.coord.take_in_flight_pull() {
+            if !pull.cancelled
+                && self.sync_epochs.matches_opt(
+                    pull.slice.as_ref(),
+                    pull.global_epoch,
+                    pull.slice_epoch,
+                )
+            {
+                pending.requeue_front(pull.slice, vec![pull.channel]);
+            }
+        }
+        if let Some(retry_pull) = self.coord.take_retry_pull() {
+            if self.sync_epochs.matches_opt(
+                retry_pull.pull.slice.as_ref(),
+                retry_pull.pull.global_epoch,
+                retry_pull.pull.slice_epoch,
+            ) {
+                pending.requeue_front(retry_pull.pull.slice, vec![retry_pull.pull.channel]);
+            }
+        }
+        for (_, eval) in self.in_flight_digest_evals.drain() {
+            if self.sync_epochs.matches_opt(
+                eval.slice.as_ref(),
+                eval.global_epoch,
+                eval.slice_epoch,
+            ) {
+                pending.requeue_front(eval.slice, eval.channels);
+            }
+        }
+        for pull in self.coord.drain_pending_pulls() {
+            if self.sync_epochs.matches_opt(
+                pull.slice.as_ref(),
+                pull.global_epoch,
+                pull.slice_epoch,
+            ) {
+                pending.enqueue(pull.slice, vec![pull.channel]);
+            }
+        }
+    }
+}
+
+async fn remove_channels_for_slice_from_actor(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    slice: &SliceId,
+    record_revoked: bool,
+    reason: &str,
+) {
+    let (reply, rx) = oneshot::channel();
+    if actor_tx
+        .send(ActorCmd::RemoveChannelsForSlice {
+            slice: slice.clone(),
+            record_revoked,
+            reply,
+        })
+        .is_err()
+    {
+        tracing::warn!(
+            slice = %slice.0,
+            reason = %reason,
+            "failed to dispatch slice channel cache removal: sqlite actor closed"
+        );
+        return;
+    }
+    match rx.await {
+        Ok(Ok(_removed)) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                slice = %slice.0,
+                reason = %reason,
+                error = %err,
+                "failed to remove slice-owned channel cache entries"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                slice = %slice.0,
+                reason = %reason,
+                "slice channel cache removal reply dropped"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_channel_sync_digests_worker(
+    request_id: u32,
+    actor_tx: mpsc::UnboundedSender<ActorCmd>,
+    channel_manager: Arc<StdMutex<ChannelManager>>,
+    revoked_channels: Arc<StdMutex<RevokedChannelsState>>,
+    sync_epochs: Arc<ChannelSyncEpochs>,
+    expected_global_epoch: u64,
+    expected_slice_epoch: u64,
+    bg_tx: mpsc::UnboundedSender<ChannelSyncBgEvent>,
+    slice: Option<SliceId>,
+    digests: Vec<ChannelDigest>,
+    effective_max_bytes: u64,
+) -> AbortHandle {
+    tokio::spawn(async move {
+        let finish = |candidates: Vec<PendingPull>, slice: Option<SliceId>| {
+            let _ = bg_tx.send(ChannelSyncBgEvent::DigestEvaluated {
+                request_id,
+                slice,
+                global_epoch: expected_global_epoch,
+                slice_epoch: expected_slice_epoch,
+                candidates,
+            });
+        };
+
+        if !sync_epochs.matches_opt(slice.as_ref(), expected_global_epoch, expected_slice_epoch) {
+            finish(Vec::new(), slice);
+            return;
+        }
+        let digest_keys: Vec<(String, String, i64)> = digests
+            .iter()
+            .map(|d| (d.channel.clone(), d.generation.clone(), d.seq))
+            .collect();
+        let (reply, rx) = oneshot::channel();
+        if actor_tx
+            .send(ActorCmd::InspectChannelSyncDigests {
+                slice: slice.clone(),
+                digests: digest_keys,
+                expected_global_epoch,
+                expected_slice_epoch,
+                reply,
+            })
+            .is_err()
+        {
+            finish(Vec::new(), slice);
+            return;
+        }
+        let versions = match rx.await {
+            Ok(Ok(Some(versions))) => versions,
+            Ok(Ok(None)) => {
+                finish(Vec::new(), slice);
+                return;
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    slice = ?slice.as_ref().map(|s| s.0.as_str()),
+                    error = %err,
+                    "failed to prepare channel cache digests for ChannelSyncDigests"
+                );
+                finish(Vec::new(), slice);
+                return;
+            }
+            Err(_) => {
+                finish(Vec::new(), slice);
+                return;
+            }
+        };
+
+        if !sync_epochs.matches_opt(slice.as_ref(), expected_global_epoch, expected_slice_epoch) {
+            finish(Vec::new(), slice);
+            return;
+        }
+
+        let mut candidates = Vec::new();
+        for digest in digests {
+            if digest.bytes > effective_max_bytes {
+                continue;
+            }
+            let is_revoked = revoked_channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&digest.channel);
+            if is_revoked {
+                continue;
+            }
+            let is_active = channel_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_active(&digest.channel);
+            if is_active {
+                continue;
+            }
+            let (cached_generation, cached_seq) = match versions.get(&digest.channel) {
+                Some(v) => {
+                    if v.generation == digest.generation && v.seq >= digest.seq {
+                        continue;
+                    }
+                    (Some(v.generation.clone()), Some(v.seq))
+                }
+                None => (None, None),
+            };
+            candidates.push(PendingPull {
+                slice: slice.clone(),
+                channel: digest.channel,
+                digest_generation: digest.generation,
+                digest_seq: digest.seq,
+                digest_bytes: digest.bytes,
+                cached_generation,
+                cached_seq,
+                global_epoch: expected_global_epoch,
+                slice_epoch: expected_slice_epoch,
+                retry_attempts: 0,
+            });
+        }
+
+        if sync_epochs.matches_opt(slice.as_ref(), expected_global_epoch, expected_slice_epoch) {
+            finish(candidates, slice);
+        } else {
+            finish(Vec::new(), slice);
+        }
+    })
+    .abort_handle()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_channel_sync_apply_worker(
+    actor_tx: mpsc::UnboundedSender<ActorCmd>,
+    channel_manager: Arc<StdMutex<ChannelManager>>,
+    revoked_channels: Arc<StdMutex<RevokedChannelsState>>,
+    sync_epochs: Arc<ChannelSyncEpochs>,
+    expected_global_epoch: u64,
+    expected_slice_epoch: u64,
+    bg_tx: mpsc::UnboundedSender<ChannelSyncBgEvent>,
+    owner_slice: Option<SliceId>,
+    frame: ChannelSyncBinaryFrame,
+    digest_bytes: u64,
+    effective_max_bytes: u64,
+) -> AbortHandle {
+    const MAX_MERGE_ATTEMPTS: usize = 3;
+
+    tokio::spawn(async move {
+        let request_id = frame.request_id;
+        let finish = |retry_full: Option<PendingPull>| {
+            let _ = bg_tx.send(ChannelSyncBgEvent::PullApplied {
+                request_id,
+                retry_full: retry_full
+                    .map(|p| (p, expected_global_epoch, expected_slice_epoch)),
+            });
+        };
+
+        // Guard against oversized payloads BEFORE reading SQLite or spawning a Yjs decode/merge.
+        if (frame.payload.len() as u64) > effective_max_bytes {
+            tracing::warn!(
+                channel = %frame.channel,
+                payload_bytes = frame.payload.len(),
+                effective_max_bytes,
+                "discarded oversized channel sync payload before decode"
+            );
+            finish(None);
+            return;
+        }
+
+        let is_revoked = || {
+            revoked_channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&frame.channel)
+        };
+        let is_active = || {
+            channel_manager
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_active(&frame.channel)
+        };
+
+        for attempt in 0..MAX_MERGE_ATTEMPTS {
+            if !sync_epochs.matches_opt(
+                owner_slice.as_ref(),
+                expected_global_epoch,
+                expected_slice_epoch,
+            ) || is_revoked()
+                || is_active()
+            {
+                finish(None);
+                return;
+            }
+
+            let (read_reply, read_rx) = oneshot::channel();
+            if actor_tx
+                .send(ActorCmd::ReadChannelCacheRecord {
+                    channel: frame.channel.clone(),
+                    reply: read_reply,
+                })
+                .is_err()
+            {
+                finish(None);
+                return;
+            }
+            let existing = match read_rx.await {
+                Ok(Ok(rec)) => rec,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        channel = %frame.channel,
+                        error = %err,
+                        "failed to read existing channel cache record before sync merge"
+                    );
+                    finish(None);
+                    return;
+                }
+                Err(_) => {
+                    finish(None);
+                    return;
+                }
+            };
+            let expected_used_at = existing.as_ref().map(|r| r.used_at);
+
+            let frame_for_merge = frame.clone();
+            let merged = match tokio::task::spawn_blocking(move || {
+                merge_channel_sync_payload(existing, &frame_for_merge)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    tracing::warn!(
+                        channel = %frame.channel,
+                        error = %err,
+                        "yjs channel sync merge task failed"
+                    );
+                    finish(None);
+                    return;
+                }
+            };
+
+            match merged {
+                MergeOutcome::Write { state, seq } => {
+                    if (state.len() as u64) > effective_max_bytes
+                        || !sync_epochs.matches_opt(
+                            owner_slice.as_ref(),
+                            expected_global_epoch,
+                            expected_slice_epoch,
+                        )
+                        || is_revoked()
+                        || is_active()
+                    {
+                        finish(None);
+                        return;
+                    }
+                    let (write_reply, write_rx) = oneshot::channel();
+                    if actor_tx
+                        .send(ActorCmd::WriteSyncedChannelCache {
+                            channel: frame.channel.clone(),
+                            owner_slice: owner_slice.clone(),
+                            generation: frame.generation.clone(),
+                            seq,
+                            state,
+                            expected_used_at: Some(expected_used_at),
+                            expected_global_epoch,
+                            expected_slice_epoch,
+                            reply: write_reply,
+                        })
+                        .is_err()
+                    {
+                        finish(None);
+                        return;
+                    }
+                    match write_rx.await {
+                        Ok(Ok(SyncedChannelCacheWrite::Conflict)) => {
+                            if attempt + 1 < MAX_MERGE_ATTEMPTS {
+                                tracing::debug!(
+                                    channel = %frame.channel,
+                                    attempt = attempt + 1,
+                                    "channel cache updated concurrently during sync merge; retrying"
+                                );
+                                continue;
+                            }
+                            tracing::warn!(
+                                channel = %frame.channel,
+                                "channel sync write exhausted optimistic retry attempts"
+                            );
+                            finish(None);
+                            return;
+                        }
+                        Ok(Ok(
+                            SyncedChannelCacheWrite::Written | SyncedChannelCacheWrite::Skipped,
+                        )) => {
+                            finish(None);
+                            return;
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                channel = %frame.channel,
+                                error = %err,
+                                "failed to persist synced channel cache"
+                            );
+                            finish(None);
+                            return;
+                        }
+                        Err(_) => {
+                            finish(None);
+                            return;
+                        }
+                    }
+                }
+                MergeOutcome::RetryFull => {
+                    finish(Some(PendingPull {
+                        slice: owner_slice,
+                        channel: frame.channel,
+                        digest_generation: frame.generation,
+                        digest_seq: frame.seq,
+                        digest_bytes,
+                        cached_generation: None,
+                        cached_seq: None,
+                        global_epoch: expected_global_epoch,
+                        slice_epoch: expected_slice_epoch,
+                        retry_attempts: 0,
+                    }));
+                    return;
+                }
+                MergeOutcome::InvalidPayload(msg) => {
+                    tracing::warn!(channel = %frame.channel, error = %msg, "discarded malformed channel sync payload");
+                    finish(None);
+                    return;
+                }
+            }
+        }
+    })
+    .abort_handle()
+}
+
+async fn pump_next_channel_sync_check<S>(
+    ws_tx: &mut S,
+    channel_sync: &mut SessionChannelSync,
+    revoked_channels: &StdMutex<RevokedChannelsState>,
+    effective_max_synced_bytes: u64,
+    timeout: Duration,
+) -> Result<(), ClientError>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let now = Instant::now();
+    // Always disarm a matured `retry_check` timer into `ready_retry_check` BEFORE any early
+    // return (especially `!has_headroom`) so the biased `next_deadline()` select arm never spins
+    // and starves `ws_rx.next()` while pulls are draining.
+    channel_sync.coord.promote_ready_retry_check(now);
+    if effective_max_synced_bytes == 0
+        || channel_sync.coord.has_in_flight_check()
+        || channel_sync.coord.has_pending_retry_check(now)
+    {
+        return Ok(());
+    }
+
+    // Backpressure: pause sending new check batches when queued pulls + worst-case in-flight
+    // digest evaluations would exceed `MAX_PENDING_CHANNEL_SYNC_PULLS` so batches beyond 256
+    // channels wait cleanly in `PendingChannelSyncQueue` instead of overflowing the pull queue.
+    let pending_pulls = channel_sync.coord.pending_pull_len();
+    let eval_batches = channel_sync.in_flight_digest_eval_count();
+    let reserved = pending_pulls
+        .saturating_add(eval_batches.saturating_mul(MAX_CHANNEL_SYNC_CHECK_BATCH));
+    let has_headroom = (pending_pulls == 0 && eval_batches == 0)
+        || reserved.saturating_add(MAX_CHANNEL_SYNC_CHECK_BATCH)
+            <= MAX_PENDING_CHANNEL_SYNC_PULLS;
+    if !has_headroom {
+        return Ok(());
+    }
+
+    let next_batch = loop {
+        if let Some(retry) = channel_sync.coord.take_ready_retry_check(now) {
+            if channel_sync.sync_epochs.matches_opt(
+                retry.slice.as_ref(),
+                retry.global_epoch,
+                retry.slice_epoch,
+            ) {
+                break Some((
+                    retry.slice,
+                    retry.channels,
+                    retry.global_epoch,
+                    retry.slice_epoch,
+                    retry.retry_attempts,
+                ));
+            }
+            continue;
+        }
+        let popped = {
+            let mut guard = channel_sync
+                .pending_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.pop_next_batch(MAX_CHANNEL_SYNC_CHECK_BATCH)
+        };
+        break popped.map(|(slice, channels)| {
+            let (global_epoch, slice_epoch) =
+                channel_sync.sync_epochs.snapshot_opt(slice.as_ref());
+            (slice, channels, global_epoch, slice_epoch, 0)
+        });
+    };
+
+    if let Some((slice, channels, global_epoch, slice_epoch, retry_attempts)) = next_batch {
+        let revocation_seq = revoked_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current_seq();
+        let request_id = channel_sync.coord.start_check(
+            slice,
+            channels.clone(),
+            global_epoch,
+            slice_epoch,
+            revocation_seq,
+            retry_attempts,
+        );
+        let frame = ClientFrame::ChannelSyncCheck {
+            request_id,
+            channels,
+        };
+        send_client_frame(ws_tx, &frame, timeout).await?;
+    }
+    Ok(())
+}
+
+async fn pump_next_channel_sync_pull<S>(
+    ws_tx: &mut S,
+    channel_sync: &mut SessionChannelSync,
+    channel_manager: &StdMutex<ChannelManager>,
+    revoked_channels: &StdMutex<RevokedChannelsState>,
+    effective_max_synced_bytes: u64,
+    timeout: Duration,
+) -> Result<(), ClientError>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let now = Instant::now();
+    channel_sync.coord.promote_ready_retry_pull(now);
+    if effective_max_synced_bytes == 0
+        || channel_sync.coord.has_in_flight_pull()
+        || channel_sync.coord.has_pending_retry_pull(now)
+    {
+        return Ok(());
+    }
+    let sync_epochs = &channel_sync.sync_epochs;
+    let next = channel_sync.coord.pop_next_pull(|item| {
+        if !sync_epochs.matches_opt(item.slice.as_ref(), item.global_epoch, item.slice_epoch) {
+            return false;
+        }
+        let is_revoked = revoked_channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&item.channel);
+        if is_revoked {
+            return false;
+        }
+        let is_active = channel_manager
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_active(&item.channel);
+        !is_active
+    });
+    if let Some(req) = next {
+        let frame = ClientFrame::ChannelSyncPull {
+            request_id: req.request_id,
+            channel: req.channel,
+            generation: req.generation,
+            since_seq: req.since_seq,
+        };
+        send_client_frame(ws_tx, &frame, timeout).await?;
+    }
+    Ok(())
+}
+
+async fn pump_channel_sync_queues<S>(
+    ws_tx: &mut S,
+    channel_sync: &mut SessionChannelSync,
+    channel_manager: &StdMutex<ChannelManager>,
+    revoked_channels: &StdMutex<RevokedChannelsState>,
+    effective_max_synced_bytes: u64,
+    timeout: Duration,
+) -> Result<(), ClientError>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    pump_next_channel_sync_pull(
+        ws_tx,
+        channel_sync,
+        channel_manager,
+        revoked_channels,
+        effective_max_synced_bytes,
+        timeout,
+    )
+    .await?;
+    pump_next_channel_sync_check(
+        ws_tx,
+        channel_sync,
+        revoked_channels,
+        effective_max_synced_bytes,
+        timeout,
+    )
+    .await
+}
+
+async fn remove_channel_caches_from_actor(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    channels: Vec<String>,
+    reason: &str,
+) {
+    if channels.is_empty() {
+        return;
+    }
+    let (reply, rx) = oneshot::channel();
+    if actor_tx
+        .send(ActorCmd::RemoveChannelCaches { channels, reply })
+        .is_err()
+    {
+        tracing::warn!(
+            reason = %reason,
+            "failed to dispatch batch channel cache removal: sqlite actor closed"
+        );
+        return;
+    }
+    match rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                reason = %reason,
+                error = %err,
+                "failed to remove denied channel cache entries"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                reason = %reason,
+                "batch channel cache removal reply dropped"
+            );
+        }
+    }
 }
 
 async fn remove_channel_cache_from_actor(
@@ -4299,8 +5469,13 @@ async fn run_session(
         }
     };
 
-    // Successful handshake resets reconnect backoff counter.
+    // Successful handshake resets reconnect backoff counter and prior-session revocation tombstones.
     *reconnect_attempts = 0;
+    ctx.revoked_channels
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear_all();
+    let mut session_workers = SessionWorkersGuard::new(Arc::clone(&ctx.sync_epochs));
 
     // 5. Inspect desired slices before applying Ready to SQLite.
     //    In identity-only JWT mode (`slices_granted.is_empty()`), skip applying an empty Ready
@@ -4346,9 +5521,23 @@ async fn run_session(
         .cloned()
         .collect();
 
+    let effective_max_synced_bytes = effective_max_synced_channel_bytes(
+        ctx.config.max_synced_channel_bytes,
+        ctx.channel_cache_max_bytes,
+    );
+    // Declared AFTER `session_workers` so it drops BEFORE `session_workers` bumps `global` epoch,
+    // allowing unfinished checks/pulls with valid epochs to be requeued cleanly on reconnect.
+    let mut channel_sync = SessionChannelSync::new(
+        Arc::clone(&ctx.pending_channel_sync),
+        Arc::clone(&ctx.sync_epochs),
+    );
+    let (channel_sync_bg_tx, mut channel_sync_bg_rx) =
+        mpsc::unbounded_channel::<ChannelSyncBgEvent>();
+
     let mut initial_subs = match actor_build_subscriptions(&ctx.actor_tx, to_subscribe).await {
         Ok(subs) => subs,
         Err(ClientError::Closed) => {
+            channel_sync.disarm_requeue();
             close_ws_cleanly(&mut ws_tx).await;
             return SessionOutcome::Shutdown;
         }
@@ -4398,6 +5587,21 @@ async fn run_session(
         true,
     );
 
+    // Flush any `sync_channels` batches queued while offline or connecting.
+    if let Err(err) = pump_channel_sync_queues(
+        &mut ws_tx,
+        &mut channel_sync,
+        &ctx.channel_manager,
+        &ctx.revoked_channels,
+        effective_max_synced_bytes,
+        ctx.config.connect_timeout,
+    )
+    .await
+    {
+        close_ws_cleanly(&mut ws_tx).await;
+        return SessionOutcome::Reconnect(err);
+    }
+
     // 6. Set up proactive token refresh timer and WebSocket ping/pong keepalive.
     let refresh_at_ms =
         compute_refresh_at_ms(expires_at_ms, now_epoch_ms(), ctx.config.refresh_before_expiry);
@@ -4417,6 +5621,7 @@ async fn run_session(
         tokio::select! {
             biased;
             _ = ctx.stop.wait() => {
+                channel_sync.disarm_requeue();
                 close_ws_cleanly(&mut ws_tx).await;
                 return SessionOutcome::Shutdown;
             }
@@ -4500,6 +5705,12 @@ async fn run_session(
                         let mut latest_pending: Option<usize> = None;
                         for s in evictions {
                             if !target.contains(&s) {
+                                ctx.sync_epochs.bump_slice(&s);
+                                ctx.pending_channel_sync
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .purge_slice(&s);
+                                channel_sync.purge_slice(&s);
                                 match actor_evict_slice(&ctx.actor_tx, s.clone()).await {
                                     Ok(summary) => {
                                         latest_pending = Some(summary.pending_mutations);
@@ -4507,6 +5718,7 @@ async fn run_session(
                                     }
                                     Err(ClientError::Closed) => {
                                         ack_control(ack);
+                                        channel_sync.disarm_requeue();
                                         close_ws_cleanly(&mut ws_tx).await;
                                         return SessionOutcome::Shutdown;
                                     }
@@ -4520,6 +5732,15 @@ async fn run_session(
                         }
 
                         if !to_add.is_empty() {
+                            {
+                                let mut revoked = ctx
+                                    .revoked_channels
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                for s in &to_add {
+                                    revoked.clear_for_slice(s);
+                                }
+                            }
                             if state.clear_evicted_for(&to_add) {
                                 let active_for_store = state.active_granted_for_store();
                                 match actor_apply_frame(
@@ -4536,6 +5757,7 @@ async fn run_session(
                                     }
                                     Err(ClientError::Closed) => {
                                         ack_control(ack);
+                                        channel_sync.disarm_requeue();
                                         close_ws_cleanly(&mut ws_tx).await;
                                         return SessionOutcome::Shutdown;
                                     }
@@ -4551,6 +5773,7 @@ async fn run_session(
                                 Ok(subs) => subs,
                                 Err(ClientError::Closed) => {
                                     ack_control(ack);
+                                    channel_sync.disarm_requeue();
                                     close_ws_cleanly(&mut ws_tx).await;
                                     return SessionOutcome::Shutdown;
                                 }
@@ -4583,6 +5806,20 @@ async fn run_session(
                             None,
                             false,
                         );
+                        if let Err(err) = pump_channel_sync_queues(
+                            &mut ws_tx,
+                            &mut channel_sync,
+                            &ctx.channel_manager,
+                            &ctx.revoked_channels,
+                            effective_max_synced_bytes,
+                            ctx.config.connect_timeout,
+                        )
+                        .await
+                        {
+                            ack_control(ack);
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
                         ack_control(ack);
                     }
                     Some(SupervisorControl::ForceResubscribe(ack)) => {
@@ -4599,6 +5836,7 @@ async fn run_session(
                                 Ok(subs) => subs,
                                 Err(ClientError::Closed) => {
                                     ack_control(ack);
+                                    channel_sync.disarm_requeue();
                                     close_ws_cleanly(&mut ws_tx).await;
                                     return SessionOutcome::Shutdown;
                                 }
@@ -4648,10 +5886,42 @@ async fn run_session(
                         }
                         ack_control(ack);
                     }
+                    Some(SupervisorControl::ChannelSyncRequested) => {
+                        if let Err(err) = pump_channel_sync_queues(
+                            &mut ws_tx,
+                            &mut channel_sync,
+                            &ctx.channel_manager,
+                            &ctx.revoked_channels,
+                            effective_max_synced_bytes,
+                            ctx.config.connect_timeout,
+                        )
+                        .await
+                        {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
+                    }
+                    Some(SupervisorControl::ChannelCacheCleared) => {
+                        channel_sync.clear_all();
+                    }
                     Some(SupervisorControl::ChannelJoin { channel, meta }) => {
+                        channel_sync.coord.cancel_channel(&channel);
                         let frame = ClientFrame::ChannelJoin { channel, meta };
                         if let Err(err) =
                             send_client_frame(&mut ws_tx, &frame, ctx.config.connect_timeout).await
+                        {
+                            close_ws_cleanly(&mut ws_tx).await;
+                            return SessionOutcome::Reconnect(err);
+                        }
+                        if let Err(err) = pump_channel_sync_queues(
+                            &mut ws_tx,
+                            &mut channel_sync,
+                            &ctx.channel_manager,
+                            &ctx.revoked_channels,
+                            effective_max_synced_bytes,
+                            ctx.config.connect_timeout,
+                        )
+                        .await
                         {
                             close_ws_cleanly(&mut ws_tx).await;
                             return SessionOutcome::Reconnect(err);
@@ -4679,9 +5949,90 @@ async fn run_session(
                         }
                     }
                     None => {
+                        channel_sync.disarm_requeue();
                         close_ws_cleanly(&mut ws_tx).await;
                         return SessionOutcome::Shutdown;
                     }
+                }
+            }
+            Some(bg_ev) = channel_sync_bg_rx.recv() => {
+                match bg_ev {
+                    ChannelSyncBgEvent::DigestEvaluated {
+                        request_id,
+                        slice,
+                        global_epoch,
+                        slice_epoch,
+                        candidates,
+                    } => {
+                        channel_sync.finish_digest_eval(request_id);
+                        if ctx.sync_epochs.matches_opt(slice.as_ref(), global_epoch, slice_epoch) {
+                            for candidate in candidates {
+                                channel_sync.coord.enqueue_pull(candidate);
+                            }
+                        }
+                    }
+                    ChannelSyncBgEvent::PullApplied {
+                        request_id,
+                        retry_full,
+                    } => {
+                        channel_sync.coord.finish_in_flight_pull(request_id);
+                        if let Some((retry, global_epoch, slice_epoch)) = retry_full {
+                            if ctx.sync_epochs.matches_opt(
+                                retry.slice.as_ref(),
+                                global_epoch,
+                                slice_epoch,
+                            ) {
+                                channel_sync.coord.enqueue_pull(retry);
+                            }
+                        }
+                    }
+                }
+                if let Err(err) = pump_channel_sync_queues(
+                    &mut ws_tx,
+                    &mut channel_sync,
+                    &ctx.channel_manager,
+                    &ctx.revoked_channels,
+                    effective_max_synced_bytes,
+                    ctx.config.connect_timeout,
+                )
+                .await
+                {
+                    close_ws_cleanly(&mut ws_tx).await;
+                    return SessionOutcome::Reconnect(err);
+                }
+            }
+            _ = wait_pong_deadline(channel_sync.coord.next_deadline()) => {
+                let now = Instant::now();
+                let (timed_out_check, timed_out_pull) =
+                    channel_sync.coord.expire_timed_out(now);
+                if let Some(check) = timed_out_check {
+                    tracing::warn!(
+                        request_id = check.request_id,
+                        slice = ?check.slice.as_ref().map(|s| s.0.as_str()),
+                        count = check.channels.len(),
+                        "channel_sync_check timed out; advancing check queue"
+                    );
+                }
+                if let Some(timed_out) = timed_out_pull {
+                    tracing::warn!(
+                        request_id = timed_out.request_id,
+                        channel = %timed_out.channel,
+                        slice = ?timed_out.slice.as_ref().map(|s| s.0.as_str()),
+                        "channel_sync_pull timed out; advancing pull queue"
+                    );
+                }
+                if let Err(err) = pump_channel_sync_queues(
+                    &mut ws_tx,
+                    &mut channel_sync,
+                    &ctx.channel_manager,
+                    &ctx.revoked_channels,
+                    effective_max_synced_bytes,
+                    ctx.config.connect_timeout,
+                )
+                .await
+                {
+                    close_ws_cleanly(&mut ws_tx).await;
+                    return SessionOutcome::Reconnect(err);
                 }
             }
             maybe_msg = ws_rx.next() => {
@@ -4709,7 +6060,7 @@ async fn run_session(
                                 ctx.revoked_channels
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
-                                    .remove(&channel);
+                                    .remove_channel(&channel);
                                 let reply = ctx
                                     .channel_manager
                                     .lock()
@@ -4735,10 +6086,11 @@ async fn run_session(
                                 channel_id,
                                 reason,
                             } => {
+                                channel_sync.coord.cancel_channel(&channel);
                                 ctx.revoked_channels
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
-                                    .insert(channel.clone());
+                                    .insert_channel(channel.clone());
                                 remove_channel_cache_from_actor(
                                     &ctx.actor_tx,
                                     &channel,
@@ -4749,6 +6101,19 @@ async fn run_session(
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
                                     .on_revoked(channel, channel_id, reason);
+                                if let Err(err) = pump_channel_sync_queues(
+                                    &mut ws_tx,
+                                    &mut channel_sync,
+                                    &ctx.channel_manager,
+                                    &ctx.revoked_channels,
+                                    effective_max_synced_bytes,
+                                    ctx.config.connect_timeout,
+                                )
+                                .await
+                                {
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
                                 continue;
                             }
                             ServerFrame::ChannelError {
@@ -4758,6 +6123,148 @@ async fn run_session(
                                 message,
                                 meta,
                             } => {
+                                let sync_request_id = meta
+                                    .as_ref()
+                                    .and_then(|m| m.get("request_id"))
+                                    .and_then(|v| v.as_u64())
+                                    .and_then(|v| u32::try_from(v).ok());
+
+                                if let Some(req_id) = sync_request_id {
+                                    if let Some(finished_check) =
+                                        channel_sync.coord.finish_in_flight_check(req_id)
+                                    {
+                                        if matches!(
+                                            code.as_str(),
+                                            "rate_limited" | "internal_error"
+                                        ) && ctx.sync_epochs.matches_opt(
+                                            finished_check.slice.as_ref(),
+                                            finished_check.global_epoch,
+                                            finished_check.slice_epoch,
+                                        ) {
+                                            if let Some(delay) = channel_sync
+                                                .coord
+                                                .schedule_check_retry(
+                                                    finished_check,
+                                                    Instant::now(),
+                                                )
+                                            {
+                                                tracing::debug!(
+                                                    request_id = req_id,
+                                                    code = %code,
+                                                    delay_ms = delay.as_millis(),
+                                                    "channel_sync_check hit transient error; scheduled backoff retry"
+                                                );
+                                            } else {
+                                                tracing::warn!(
+                                                    request_id = req_id,
+                                                    code = %code,
+                                                    message = %message,
+                                                    "channel_sync_check exhausted retries after transient error"
+                                                );
+                                            }
+                                        } else {
+                                            tracing::warn!(
+                                                request_id = req_id,
+                                                slice = ?finished_check.slice.as_ref().map(|s| s.0.as_str()),
+                                                code = %code,
+                                                message = %message,
+                                                "channel_sync_check returned error"
+                                            );
+                                        }
+                                        if let Err(err) = pump_channel_sync_queues(
+                                            &mut ws_tx,
+                                            &mut channel_sync,
+                                            &ctx.channel_manager,
+                                            &ctx.revoked_channels,
+                                            effective_max_synced_bytes,
+                                            ctx.config.connect_timeout,
+                                        )
+                                        .await
+                                        {
+                                            close_ws_cleanly(&mut ws_tx).await;
+                                            return SessionOutcome::Reconnect(err);
+                                        }
+                                        continue;
+                                    }
+                                    let Some(finished) =
+                                        channel_sync.coord.finish_in_flight_pull(req_id)
+                                    else {
+                                        // Stale error reply for a check/pull already cancelled,
+                                        // purged, or timed out; ignore so it never wipes warm
+                                        // cache or poisons `revoked_channels`.
+                                        continue;
+                                    };
+                                    let target_channel =
+                                        channel.unwrap_or_else(|| finished.channel.clone());
+                                    if matches!(code.as_str(), "forbidden" | "unknown_channel") {
+                                        channel_sync.coord.cancel_channel(&target_channel);
+                                        ctx.revoked_channels
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .insert_channel(target_channel.clone());
+                                        remove_channel_cache_from_actor(
+                                            &ctx.actor_tx,
+                                            &target_channel,
+                                            &code,
+                                        )
+                                        .await;
+                                    } else if matches!(
+                                        code.as_str(),
+                                        "rate_limited" | "internal_error"
+                                    ) && !finished.cancelled
+                                        && ctx.sync_epochs.matches_opt(
+                                            finished.slice.as_ref(),
+                                            finished.global_epoch,
+                                            finished.slice_epoch,
+                                        )
+                                        && !ctx
+                                            .revoked_channels
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .contains(&finished.channel)
+                                        && !ctx
+                                            .channel_manager
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .is_active(&finished.channel)
+                                    {
+                                        if let Some(delay) = channel_sync
+                                            .coord
+                                            .schedule_pull_retry(finished, Instant::now())
+                                        {
+                                            tracing::debug!(
+                                                request_id = req_id,
+                                                channel = %target_channel,
+                                                code = %code,
+                                                delay_ms = delay.as_millis(),
+                                                "channel_sync_pull hit transient error; scheduled backoff retry"
+                                            );
+                                        } else {
+                                            tracing::warn!(
+                                                request_id = req_id,
+                                                channel = %target_channel,
+                                                code = %code,
+                                                message = %message,
+                                                "channel_sync_pull exhausted retries after transient error"
+                                            );
+                                        }
+                                    }
+                                    if let Err(err) = pump_channel_sync_queues(
+                                        &mut ws_tx,
+                                        &mut channel_sync,
+                                        &ctx.channel_manager,
+                                        &ctx.revoked_channels,
+                                        effective_max_synced_bytes,
+                                        ctx.config.connect_timeout,
+                                    )
+                                    .await
+                                    {
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Reconnect(err);
+                                    }
+                                    continue;
+                                }
+
                                 let resolved_name = ctx
                                     .channel_manager
                                     .lock()
@@ -4766,10 +6273,11 @@ async fn run_session(
                                 if let Some(ref name) = resolved_name {
                                     match code.as_str() {
                                         "forbidden" | "unknown_channel" => {
+                                            channel_sync.coord.cancel_channel(name);
                                             ctx.revoked_channels
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner())
-                                                .insert(name.clone());
+                                                .insert_channel(name.clone());
                                             remove_channel_cache_from_actor(
                                                 &ctx.actor_tx,
                                                 name,
@@ -4794,18 +6302,148 @@ async fn run_session(
                                     .on_error(channel, channel_id, code, message, meta);
                                 continue;
                             }
+                            ServerFrame::ChannelSyncDigests {
+                                request_id,
+                                channels,
+                                denied,
+                            } => {
+                                let Some(inflight_check) =
+                                    channel_sync.coord.finish_in_flight_check(request_id)
+                                else {
+                                    continue;
+                                };
+                                let epoch_valid = ctx.sync_epochs.matches_opt(
+                                    inflight_check.slice.as_ref(),
+                                    inflight_check.global_epoch,
+                                    inflight_check.slice_epoch,
+                                );
+                                if epoch_valid {
+                                    let denied_set: HashSet<&str> =
+                                        denied.iter().map(String::as_str).collect();
+                                    // Server authoritatively confirmed access for every checked
+                                    // channel NOT in `denied` (including newly created empty docs
+                                    // with no Postgres row yet). Clear any prior revocation
+                                    // tombstone ONLY if no newer revocation landed after this
+                                    // check started.
+                                    {
+                                        let mut revoked = ctx
+                                            .revoked_channels
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        for ch in &inflight_check.channels {
+                                            if !denied_set.contains(ch.as_str()) {
+                                                revoked.remove_channel_if_not_revoked_since(
+                                                    ch,
+                                                    inflight_check.revocation_seq,
+                                                );
+                                            }
+                                        }
+                                        for ch in &denied {
+                                            revoked.insert_channel(ch.clone());
+                                        }
+                                    }
+                                    if !denied.is_empty() {
+                                        for ch in &denied {
+                                            channel_sync.coord.cancel_channel(ch);
+                                        }
+                                        remove_channel_caches_from_actor(
+                                            &ctx.actor_tx,
+                                            denied,
+                                            "channel_sync_denied",
+                                        )
+                                        .await;
+                                    }
+                                    if !channels.is_empty()
+                                        && effective_max_synced_bytes > 0
+                                        && ctx.sync_epochs.matches_opt(
+                                            inflight_check.slice.as_ref(),
+                                            inflight_check.global_epoch,
+                                            inflight_check.slice_epoch,
+                                        )
+                                    {
+                                        let eval_channels: Vec<String> =
+                                            channels.iter().map(|d| d.channel.clone()).collect();
+                                        channel_sync.track_digest_eval(
+                                            request_id,
+                                            InFlightDigestEval {
+                                                slice: inflight_check.slice.clone(),
+                                                channels: eval_channels,
+                                                global_epoch: inflight_check.global_epoch,
+                                                slice_epoch: inflight_check.slice_epoch,
+                                            },
+                                        );
+                                        let handle = spawn_channel_sync_digests_worker(
+                                            request_id,
+                                            ctx.actor_tx.clone(),
+                                            Arc::clone(&ctx.channel_manager),
+                                            Arc::clone(&ctx.revoked_channels),
+                                            Arc::clone(&ctx.sync_epochs),
+                                            inflight_check.global_epoch,
+                                            inflight_check.slice_epoch,
+                                            channel_sync_bg_tx.clone(),
+                                            inflight_check.slice,
+                                            channels,
+                                            effective_max_synced_bytes,
+                                        );
+                                        session_workers.track(handle);
+                                    }
+                                }
+                                if let Err(err) = pump_channel_sync_queues(
+                                    &mut ws_tx,
+                                    &mut channel_sync,
+                                    &ctx.channel_manager,
+                                    &ctx.revoked_channels,
+                                    effective_max_synced_bytes,
+                                    ctx.config.connect_timeout,
+                                )
+                                .await
+                                {
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
+                                continue;
+                            }
                             other => {
-                                if let ServerFrame::SliceRevoked { ref slice } = other {
-                                    ctx.revoked_channels
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .insert(slice.0.clone());
-                                    remove_channel_cache_from_actor(
-                                        &ctx.actor_tx,
-                                        &slice.0,
-                                        "slice_revoked",
-                                    )
-                                    .await;
+                                let should_pump_after = matches!(
+                                    other,
+                                    ServerFrame::SliceRevoked { .. } | ServerFrame::Ready { .. }
+                                );
+                                match &other {
+                                    ServerFrame::Ready { slices_granted, .. } => {
+                                        let mut revoked = ctx
+                                            .revoked_channels
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        for s in slices_granted {
+                                            revoked.clear_for_slice(s);
+                                        }
+                                    }
+                                    ServerFrame::SliceRevoked { slice } => {
+                                        ctx.sync_epochs.bump_slice(slice);
+                                        ctx.pending_channel_sync
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .purge_slice(slice);
+                                        channel_sync.purge_slice(slice);
+                                        ctx.revoked_channels
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .insert_slice_revoked(slice, Vec::new());
+                                        remove_channels_for_slice_from_actor(
+                                            &ctx.actor_tx,
+                                            slice,
+                                            true,
+                                            "slice_revoked",
+                                        )
+                                        .await;
+                                        remove_channel_cache_from_actor(
+                                            &ctx.actor_tx,
+                                            &slice.0,
+                                            "slice_revoked",
+                                        )
+                                        .await;
+                                    }
+                                    _ => {}
                                 }
                                 let outcome = handle_server_frame(
                                     other,
@@ -4816,8 +6454,26 @@ async fn run_session(
                                 .await;
 
                                 if let Some(session_outcome) = outcome {
+                                    if matches!(session_outcome, SessionOutcome::Shutdown) {
+                                        channel_sync.disarm_requeue();
+                                    }
                                     close_ws_cleanly(&mut ws_tx).await;
                                     return session_outcome;
+                                }
+                                if should_pump_after {
+                                    if let Err(err) = pump_channel_sync_queues(
+                                        &mut ws_tx,
+                                        &mut channel_sync,
+                                        &ctx.channel_manager,
+                                        &ctx.revoked_channels,
+                                        effective_max_synced_bytes,
+                                        ctx.config.connect_timeout,
+                                    )
+                                    .await
+                                    {
+                                        close_ws_cleanly(&mut ws_tx).await;
+                                        return SessionOutcome::Reconnect(err);
+                                    }
                                 }
                             }
                         }
@@ -4834,6 +6490,75 @@ async fn run_session(
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(raw))) => {
+                        if is_channel_sync_binary_frame(&raw) {
+                            let frame = match ChannelSyncBinaryFrame::decode(raw) {
+                                Ok(frame) => frame,
+                                Err(err) => {
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(ClientError::Protocol(
+                                        format!("failed to decode channel sync binary frame: {err}"),
+                                    ));
+                                }
+                            };
+                            let matched = channel_sync
+                                .coord
+                                .in_flight_pull()
+                                .filter(|f| {
+                                    f.request_id == frame.request_id && f.channel == frame.channel
+                                })
+                                .cloned();
+                            let Some(inflight) = matched else {
+                                continue;
+                            };
+                            let should_discard = inflight.cancelled
+                                || !ctx.sync_epochs.matches_opt(
+                                    inflight.slice.as_ref(),
+                                    inflight.global_epoch,
+                                    inflight.slice_epoch,
+                                )
+                                || ctx
+                                    .revoked_channels
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .contains(&frame.channel)
+                                || ctx
+                                    .channel_manager
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .is_active(&frame.channel);
+                            if should_discard {
+                                channel_sync.coord.finish_in_flight_pull(frame.request_id);
+                                if let Err(err) = pump_channel_sync_queues(
+                                    &mut ws_tx,
+                                    &mut channel_sync,
+                                    &ctx.channel_manager,
+                                    &ctx.revoked_channels,
+                                    effective_max_synced_bytes,
+                                    ctx.config.connect_timeout,
+                                )
+                                .await
+                                {
+                                    close_ws_cleanly(&mut ws_tx).await;
+                                    return SessionOutcome::Reconnect(err);
+                                }
+                                continue;
+                            }
+                            let handle = spawn_channel_sync_apply_worker(
+                                ctx.actor_tx.clone(),
+                                Arc::clone(&ctx.channel_manager),
+                                Arc::clone(&ctx.revoked_channels),
+                                Arc::clone(&ctx.sync_epochs),
+                                inflight.global_epoch,
+                                inflight.slice_epoch,
+                                channel_sync_bg_tx.clone(),
+                                inflight.slice,
+                                frame,
+                                inflight.digest_bytes,
+                                effective_max_synced_bytes,
+                            );
+                            session_workers.track(handle);
+                            continue;
+                        }
                         match BinaryChannelFrame::decode(raw) {
                             Ok(decoded) => {
                                 ctx.channel_manager
@@ -5235,7 +6960,9 @@ fn drain_pending_controls(control_rx: &mut mpsc::UnboundedReceiver<SupervisorCon
             SupervisorControl::SlicesChanged(ack) | SupervisorControl::ForceResubscribe(ack) => {
                 ack_control(ack);
             }
-            SupervisorControl::ChannelJoin { .. }
+            SupervisorControl::ChannelSyncRequested
+            | SupervisorControl::ChannelCacheCleared
+            | SupervisorControl::ChannelJoin { .. }
             | SupervisorControl::ChannelLeave { .. }
             | SupervisorControl::ChannelBinary(_) => {}
         }
@@ -5288,7 +7015,9 @@ async fn sleep_with_shutdown(
                         ack_control(ack);
                     }
                     Some(
-                        SupervisorControl::ChannelJoin { .. }
+                        SupervisorControl::ChannelSyncRequested
+                        | SupervisorControl::ChannelCacheCleared
+                        | SupervisorControl::ChannelJoin { .. }
                         | SupervisorControl::ChannelLeave { .. }
                         | SupervisorControl::ChannelBinary(_),
                     ) => {}
@@ -5782,5 +7511,297 @@ mod tests {
         );
         assert!(matches!(rx.try_recv(), Ok(ChannelEvent::Joined { .. })));
         assert_eq!(channels.unregister("doc:d1", handle), Some(7));
+    }
+
+    #[tokio::test]
+    async fn channel_sync_apply_worker_retries_on_concurrent_local_write_conflict() {
+        use yrs::updates::decoder::Decode;
+        use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
+
+        let make_state = |cid: u64, content: &str| {
+            let doc = Doc::with_client_id(cid);
+            let txt = doc.get_or_insert_text("body");
+            let mut txn = doc.transact_mut();
+            txt.insert(&mut txn, 0, content);
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+
+        let base = make_state(1, "Base");
+        let local_concurrent = {
+            let doc = Doc::with_client_id(2);
+            {
+                let mut txn = doc.transact_mut();
+                txn.apply_update(Update::decode_v1(&base).unwrap()).unwrap();
+            }
+            let txt = doc.get_or_insert_text("body");
+            let mut txn = doc.transact_mut();
+            let end = txt.len(&txn);
+            txt.insert(&mut txn, end, " [concurrent-local]");
+            txn.encode_state_as_update_v1(&StateVector::default())
+        };
+        let remote_delta = {
+            let doc = Doc::with_client_id(3);
+            {
+                let mut txn = doc.transact_mut();
+                txn.apply_update(Update::decode_v1(&base).unwrap()).unwrap();
+            }
+            let txt = doc.get_or_insert_text("body");
+            let mut txn = doc.transact_mut();
+            let end = txt.len(&txn);
+            txt.insert(&mut txn, end, " [remote]");
+            txn.encode_update_v1()
+        };
+
+        let (actor_tx, mut actor_rx) = mpsc::unbounded_channel();
+        let (bg_tx, mut bg_rx) = mpsc::unbounded_channel();
+        let channel_manager = Arc::new(StdMutex::new(ChannelManager::default()));
+        let revoked_channels = Arc::new(StdMutex::new(RevokedChannelsState::default()));
+        let sync_epochs = Arc::new(ChannelSyncEpochs::default());
+        let slice = SliceId::new("space:s1");
+        let (g, s) = sync_epochs.snapshot(&slice);
+
+        let frame = ChannelSyncBinaryFrame {
+            request_id: 9,
+            seq: 2,
+            is_full_snapshot: false,
+            channel: "doc:d1".into(),
+            generation: "gen1".into(),
+            payload: remote_delta.into(),
+        };
+
+        let _handle = spawn_channel_sync_apply_worker(
+            actor_tx,
+            channel_manager,
+            revoked_channels,
+            sync_epochs,
+            g,
+            s,
+            bg_tx,
+            Some(slice),
+            frame,
+            64,
+            1024 * 1024,
+        );
+
+        // Attempt 1: Read returns `base` at used_at=100; Write hits Conflict because a concurrent
+        // local write advanced used_at to 101 while spawn_blocking was merging!
+        match actor_rx.recv().await.unwrap() {
+            ActorCmd::ReadChannelCacheRecord { channel, reply } => {
+                assert_eq!(channel, "doc:d1");
+                let _ = reply.send(Ok(Some(ChannelCacheRecord {
+                    generation: "gen1".into(),
+                    seq: 1,
+                    used_at: 100,
+                    state: base.clone(),
+                })));
+            }
+            _ => panic!("expected first ReadChannelCacheRecord"),
+        }
+        match actor_rx.recv().await.unwrap() {
+            ActorCmd::WriteSyncedChannelCache {
+                expected_used_at,
+                reply,
+                ..
+            } => {
+                assert_eq!(expected_used_at, Some(Some(100)));
+                let _ = reply.send(Ok(SyncedChannelCacheWrite::Conflict));
+            }
+            _ => panic!("expected first WriteSyncedChannelCache"),
+        }
+
+        // Attempt 2: Worker re-reads latest state (`local_concurrent` at used_at=101) and re-merges!
+        match actor_rx.recv().await.unwrap() {
+            ActorCmd::ReadChannelCacheRecord { channel, reply } => {
+                assert_eq!(channel, "doc:d1");
+                let _ = reply.send(Ok(Some(ChannelCacheRecord {
+                    generation: "gen1".into(),
+                    seq: 1,
+                    used_at: 101,
+                    state: local_concurrent.clone(),
+                })));
+            }
+            _ => panic!("expected second ReadChannelCacheRecord after Conflict"),
+        }
+        let persisted_state = match actor_rx.recv().await.unwrap() {
+            ActorCmd::WriteSyncedChannelCache {
+                expected_used_at,
+                seq,
+                state,
+                reply,
+                ..
+            } => {
+                assert_eq!(expected_used_at, Some(Some(101)));
+                assert_eq!(seq, 2);
+                let _ = reply.send(Ok(SyncedChannelCacheWrite::Written));
+                state
+            }
+            _ => panic!("expected second WriteSyncedChannelCache after Conflict"),
+        };
+
+        let merged_doc = Doc::new();
+        merged_doc
+            .transact_mut()
+            .apply_update(Update::decode_v1(&persisted_state).unwrap())
+            .unwrap();
+        let text = merged_doc
+            .get_or_insert_text("body")
+            .get_string(&merged_doc.transact());
+        assert!(text.contains("Base"), "missing Base: {text}");
+        assert!(
+            text.contains("[concurrent-local]"),
+            "concurrent offline edit must survive TOCTOU retry: {text}"
+        );
+        assert!(
+            text.contains("[remote]"),
+            "remote delta must be present after retry: {text}"
+        );
+
+        assert!(matches!(
+            bg_rx.recv().await,
+            Some(ChannelSyncBgEvent::PullApplied {
+                request_id: 9,
+                retry_full: None,
+            })
+        ));
+    }
+
+    #[test]
+    fn channel_sync_epochs_caps_per_slice_and_bumps_global() {
+        let epochs = ChannelSyncEpochs::default();
+        let first = SliceId::new("space:0");
+        let (g0, s0) = epochs.snapshot(&first);
+
+        for i in 0..MAX_TRACKED_SLICE_EPOCHS {
+            epochs.bump_slice(&SliceId::new(format!("space:{i}")));
+        }
+        assert_eq!(epochs.global.load(Ordering::Acquire), g0);
+        assert_eq!(
+            epochs.per_slice.lock().unwrap().len(),
+            MAX_TRACKED_SLICE_EPOCHS
+        );
+
+        // Inserting the (MAX_TRACKED_SLICE_EPOCHS + 1)-th distinct slice must bump global
+        // and clear the map so memory stays strictly bounded.
+        epochs.bump_slice(&SliceId::new("space:overflow"));
+        assert_eq!(epochs.global.load(Ordering::Acquire), g0 + 1);
+        assert_eq!(epochs.per_slice.lock().unwrap().len(), 1);
+        assert!(!epochs.matches(&first, g0, s0));
+    }
+
+    #[test]
+    fn revoked_channels_prunes_by_slice_and_guards_newer_revocation() {
+        let mut revoked = RevokedChannelsState::default();
+        let s1 = SliceId::new("space:s1");
+
+        revoked.insert_slice_revoked(&s1, vec!["doc:a".into(), "doc:b".into()]);
+        assert_eq!(revoked.by_slice.get(&s1).map(HashSet::len), Some(2));
+        let seq_after_first = revoked.current_seq();
+
+        // Removing a channel whose revocation happened at <= check_seq succeeds and prunes by_slice.
+        assert!(revoked.remove_channel_if_not_revoked_since("doc:a", seq_after_first));
+        assert!(!revoked.contains("doc:a"));
+        assert_eq!(revoked.by_slice.get(&s1).map(HashSet::len), Some(1));
+
+        // A newer revocation arriving after check_seq (e.g. ChannelRevoked mid-check) MUST NOT
+        // be cleared by the older check's confirmation!
+        let check_seq = revoked.current_seq();
+        revoked.insert_channel("doc:b".into());
+        assert!(!revoked.remove_channel_if_not_revoked_since("doc:b", check_seq));
+        assert!(revoked.contains("doc:b"));
+
+        // Removing doc:b unconditionally prunes the now-empty slice entry from by_slice.
+        revoked.remove_channel("doc:b");
+        assert!(!revoked.by_slice.contains_key(&s1));
+    }
+
+    #[test]
+    fn session_channel_sync_drop_filters_stale_pending_pulls_and_requeues_digest_evals() {
+        let pending_queue = Arc::new(StdMutex::new(PendingChannelSyncQueue::default()));
+        let epochs = Arc::new(ChannelSyncEpochs::default());
+        let s_valid = SliceId::new("space:valid");
+        let s_stale = SliceId::new("space:stale");
+        let (gv, sv) = epochs.snapshot(&s_valid);
+        let (gs, ss) = epochs.snapshot(&s_stale);
+
+        {
+            let mut session =
+                SessionChannelSync::new(Arc::clone(&pending_queue), Arc::clone(&epochs));
+            session.coord.enqueue_pull(PendingPull {
+                slice: Some(s_valid.clone()),
+                channel: "doc:pull-valid".into(),
+                digest_generation: "g1".into(),
+                digest_seq: 1,
+                digest_bytes: 16,
+                cached_generation: None,
+                cached_seq: None,
+                global_epoch: gv,
+                slice_epoch: sv,
+                retry_attempts: 0,
+            });
+            session.coord.enqueue_pull(PendingPull {
+                slice: Some(s_stale.clone()),
+                channel: "doc:pull-stale".into(),
+                digest_generation: "g1".into(),
+                digest_seq: 1,
+                digest_bytes: 16,
+                cached_generation: None,
+                cached_seq: None,
+                global_epoch: gs,
+                slice_epoch: ss,
+                retry_attempts: 0,
+            });
+            session.track_digest_eval(
+                10,
+                InFlightDigestEval {
+                    slice: Some(s_valid.clone()),
+                    channels: vec!["doc:eval-valid".into()],
+                    global_epoch: gv,
+                    slice_epoch: sv,
+                },
+            );
+            session.track_digest_eval(
+                11,
+                InFlightDigestEval {
+                    slice: Some(s_stale.clone()),
+                    channels: vec!["doc:eval-stale".into()],
+                    global_epoch: gs,
+                    slice_epoch: ss,
+                },
+            );
+
+            // Also verify promoted `ready_retry_check` is epoch-filtered on Drop.
+            let t0 = Instant::now();
+            let req_valid = session.coord.start_check(
+                Some(s_valid.clone()),
+                vec!["doc:ready-retry-valid".into()],
+                gv,
+                sv,
+                0,
+                0,
+            );
+            let failed_valid = session.coord.finish_in_flight_check(req_valid).unwrap();
+            let delay = session.coord.schedule_check_retry(failed_valid, t0).unwrap();
+            assert!(session.coord.promote_ready_retry_check(t0 + delay));
+
+            // Simulate concurrent evict_slice / SliceRevoked bumping s_stale BEFORE session drops.
+            epochs.bump_slice(&s_stale);
+        }
+
+        let mut q = pending_queue.lock().unwrap();
+        let mut requeued = Vec::new();
+        while let Some((slice, chs)) = q.pop_next_batch(64) {
+            requeued.push((slice, chs));
+        }
+        assert_eq!(
+            requeued,
+            vec![(
+                Some(s_valid),
+                vec![
+                    "doc:eval-valid".to_string(),
+                    "doc:ready-retry-valid".to_string(),
+                    "doc:pull-valid".to_string()
+                ]
+            )]
+        );
     }
 }

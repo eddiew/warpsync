@@ -202,6 +202,7 @@ impl ClientEngine {
             ServerFrame::ChannelJoined { .. }
             | ServerFrame::ChannelRevoked { .. }
             | ServerFrame::ChannelError { .. }
+            | ServerFrame::ChannelSyncDigests { .. }
             | ServerFrame::Error { .. } => {}
         }
     }

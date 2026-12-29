@@ -1732,15 +1732,65 @@ async function main() {
       await cc3.shutdown();
     }
 
-    // Invalid channelCacheMaxBytes values (non-integer, negative, > MAX_SAFE_INTEGER) reject.
+    // Invalid channelCacheMaxBytes / maxSyncedChannelBytes values reject cleanly.
     for (const bad of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
       await assert.rejects(
         () => WarpSyncClient.openLocal({ schema: chCacheSchema, channelCacheMaxBytes: bad }),
         /channelCacheMaxBytes/,
         `expected channelCacheMaxBytes=${bad} to reject`,
       );
+      await assert.rejects(
+        () =>
+          WarpSyncClient.connect({
+            wsUrl: `ws://127.0.0.1:${serverPort}/sync/ws`,
+            clientId: 'bad-sync-bytes',
+            token,
+            slices: ['workspace:ws1'],
+            schema,
+            maxSyncedChannelBytes: bad,
+          }),
+        /maxSyncedChannelBytes/,
+        `expected maxSyncedChannelBytes=${bad} to reject`,
+      );
     }
-    console.log('[e2e] native SQLite channel disk cache — PASS');
+
+    // Valid & invalid maxSyncedChannelBytes options + syncChannels() on connectSync().
+    const scClient = await WarpSyncClient.openLocal({
+      schema,
+      channelCacheMaxBytes: 1024 * 1024,
+    });
+    try {
+      for (const bad of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
+        await assert.rejects(
+          () =>
+            scClient.connectSync({
+              wsUrl: `ws://127.0.0.1:${serverPort}/sync/ws`,
+              clientId: 'bad-connect-sync-bytes',
+              token,
+              slices: ['workspace:ws1'],
+              maxSyncedChannelBytes: bad,
+            }),
+          /maxSyncedChannelBytes/,
+          `expected connectSync maxSyncedChannelBytes=${bad} to reject`,
+        );
+      }
+      // Calling syncChannels() before connectSync() queues cleanly without throwing.
+      await scClient.syncChannels(['doc:offline-1'], 'workspace:ws1');
+      await scClient.syncChannels([], 'workspace:ws1');
+      await scClient.connectSync({
+        wsUrl: `ws://127.0.0.1:${serverPort}/sync/ws`,
+        clientId: 'channel-sync-opts-client',
+        token,
+        slices: ['workspace:ws1'],
+        maxSyncedChannelBytes: 512 * 1024,
+      });
+      await scClient.waitSynced(5000);
+      await scClient.syncChannels(['doc:online-1']);
+      await scClient.disconnectSync();
+    } finally {
+      await scClient.shutdown();
+    }
+    console.log('[e2e] native SQLite channel disk cache & client-driven channel sync — PASS');
   } finally {
     if (unsub) {
       try {

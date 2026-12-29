@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 use tokio_postgres::NoTls;
-use warpsync_yjs::{PostgresYjsStore, YjsStore};
+use warpsync_yjs::{PostgresYjsStore, YjsStore, YjsSyncRead};
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
@@ -212,4 +212,370 @@ async fn postgres_yjs_store_deltas_replay_compaction_and_delete() {
     // Delete removes both document and updates cleanly.
     store.delete("doc:p1").await.unwrap();
     assert!(store.load("doc:p1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn postgres_yjs_store_metadata_batch_and_read_since() {
+    let pg = TempPostgres::start().await;
+    let store = PostgresYjsStore::new(pg.pool.clone());
+    store.migrate().await.unwrap();
+
+    let doc = Doc::with_client_id(7);
+    let txt = doc.get_or_insert_text("body");
+    let seed = {
+        let mut txn = doc.transact_mut();
+        txt.insert(&mut txn, 0, "Start");
+        txn.encode_update_v1()
+    };
+    let created = store.create_if_absent("doc:pg1", &seed).await.unwrap();
+    let gen = created.generation.clone();
+    assert_eq!(created.compacted_seq, 1);
+
+    // metadata_batch omits missing docs and reports zero-TOAST state_bytes + seq.
+    let meta = store
+        .metadata_batch(&["doc:absent".into(), "doc:pg1".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0].document_name, "doc:pg1");
+    assert_eq!(meta[0].generation, gen);
+    assert_eq!(meta[0].seq, 1);
+    assert_eq!(meta[0].bytes, seed.len() as u64);
+
+    // Append two deltas.
+    let d1 = {
+        let mut txn = doc.transact_mut();
+        txt.insert(&mut txn, 5, " middle");
+        txn.encode_update_v1()
+    };
+    let d2 = {
+        let mut txn = doc.transact_mut();
+        txt.insert(&mut txn, 12, " end");
+        txn.encode_update_v1()
+    };
+    let (seq1, _) = store.append_update("doc:pg1", &d1).await.unwrap();
+    let (seq2, _) = store.append_update("doc:pg1", &d2).await.unwrap();
+    assert!(seq2 > seq1);
+
+    let meta2 = store
+        .metadata_batch(&["doc:pg1".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta2[0].seq, seq2);
+    assert_eq!(meta2[0].bytes, (seed.len() + d1.len() + d2.len()) as u64);
+
+    // Delta-only fast path since seq1 returns only d2.
+    let delta_read = store
+        .read_since("doc:pg1", Some(&gen), Some(seq1), 65_536)
+        .await
+        .unwrap()
+        .unwrap();
+    match delta_read {
+        YjsSyncRead::Data {
+            generation,
+            seq,
+            is_full_snapshot,
+            payload,
+        } => {
+            assert_eq!(generation, gen);
+            assert_eq!(seq, seq2);
+            assert!(!is_full_snapshot);
+            assert_eq!(payload.as_ref(), d2.as_slice());
+        }
+        other => panic!("expected delta read, got {other:?}"),
+    }
+
+    // Already up-to-date delta read returns UpToDate.
+    let noop_read = store
+        .read_since("doc:pg1", Some(&gen), Some(seq2), 65_536)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        noop_read,
+        YjsSyncRead::UpToDate {
+            generation: gen.clone(),
+            seq: seq2,
+        }
+    );
+
+    // TooLarge returns TooLarge without failing.
+    assert!(matches!(
+        store.read_since("doc:pg1", None, None, 1).await.unwrap(),
+        Some(YjsSyncRead::TooLarge { .. })
+    ));
+
+    // Compact through seq2 -> compacted_seq is monotonic, and since_seq = seq1 falls back to full snapshot.
+    let full_snap = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    store.compact("doc:pg1", &full_snap, seq2).await.unwrap();
+    let full_read = store
+        .read_since("doc:pg1", Some(&gen), Some(seq1), 65_536)
+        .await
+        .unwrap()
+        .unwrap();
+    match full_read {
+        YjsSyncRead::Data {
+            generation,
+            seq,
+            is_full_snapshot,
+            payload,
+        } => {
+            assert_eq!(generation, gen);
+            assert_eq!(seq, seq2);
+            assert!(is_full_snapshot);
+            let check = Doc::new();
+            check
+                .transact_mut()
+                .apply_update(Update::decode_v1(&payload).unwrap())
+                .unwrap();
+            assert_eq!(
+                check
+                    .get_or_insert_text("body")
+                    .get_string(&check.transact()),
+                "Start middle end"
+            );
+        }
+        other => panic!("expected full snapshot after compaction, got {other:?}"),
+    }
+
+    // Cold/absent doc returns None.
+    assert_eq!(
+        store.read_since("doc:absent", None, None, 65_536).await.unwrap(),
+        None
+    );
+
+    // Regression test #2 (Critical #2): re-running migrate() after compaction (when yjs_updates
+    // is empty!) must NEVER rewind yjs_updates.seq below compacted_seq.
+    let before_remigrate = store.load("doc:pg1").await.unwrap().unwrap();
+    assert!(before_remigrate.updates.is_empty());
+    assert_eq!(before_remigrate.compacted_seq, seq2);
+
+    store.migrate().await.unwrap();
+
+    let d3 = {
+        let mut txn = doc.transact_mut();
+        txt.insert(&mut txn, 16, " after-restart");
+        txn.encode_update_v1()
+    };
+    let (seq3, _) = store.append_update("doc:pg1", &d3).await.unwrap();
+    assert!(
+        seq3 > seq2,
+        "migrate() after compaction must not rewind seq: got seq3={seq3} <= seq2={seq2}"
+    );
+    let post_restart_delta = store
+        .read_since("doc:pg1", Some(&gen), Some(seq2), 65_536)
+        .await
+        .unwrap()
+        .unwrap();
+    match post_restart_delta {
+        YjsSyncRead::Data {
+            seq,
+            is_full_snapshot,
+            payload,
+            ..
+        } => {
+            assert_eq!(seq, seq3);
+            assert!(!is_full_snapshot);
+            assert_eq!(payload.as_ref(), d3.as_slice());
+        }
+        other => panic!("expected post-restart delta read, got {other:?}"),
+    }
+
+    // Regression test for Medium #16: legacy/v0.7.0 row with non-empty state and compacted_seq = 0
+    // must fall back to full snapshot rather than returning a stale empty delta.
+    {
+        let client = pg.pool.get().await.unwrap();
+        client
+            .execute(
+                "INSERT INTO warpsync.yjs_documents (document_name, state, compacted_seq, state_bytes)
+                 VALUES ('doc:legacy', $1, 0, 0)",
+                &[&seed],
+            )
+            .await
+            .unwrap();
+    }
+    let legacy_meta = store
+        .metadata_batch(&["doc:legacy".into()])
+        .await
+        .unwrap();
+    let legacy_gen = legacy_meta[0].generation.clone();
+    let legacy_read = store
+        .read_since("doc:legacy", Some(&legacy_gen), Some(1), 65_536)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            legacy_read,
+            YjsSyncRead::Data {
+                is_full_snapshot: true,
+                ..
+            }
+        ),
+        "legacy row with compacted_seq=0 and non-empty state must return full snapshot, got {legacy_read:?}"
+    );
+}
+
+#[tokio::test]
+async fn postgres_yjs_store_concurrent_append_compact_delete_and_migrate() {
+    use std::sync::Arc;
+
+    let pg = TempPostgres::start().await;
+    let store = Arc::new(PostgresYjsStore::new(pg.pool.clone()));
+    store.migrate().await.unwrap();
+
+    // Seed base document.
+    let base_doc = Doc::with_client_id(1);
+    let seed = {
+        let txt = base_doc.get_or_insert_text("body");
+        let mut txn = base_doc.transact_mut();
+        txt.insert(&mut txn, 0, "Root");
+        txn.encode_update_v1()
+    };
+    let created = store.create_if_absent("doc:conc", &seed).await.unwrap();
+
+    // 1. Concurrent 1-RTT append_update + compact + migrate must succeed without deadlocks,
+    //    duplicate/rewound seqs, or lost updates.
+    let mut handles = Vec::new();
+    for i in 0..16u64 {
+        let store = Arc::clone(&store);
+        let seed_clone = seed.clone();
+        let expected_gen = created.generation.clone();
+        handles.push(tokio::spawn(async move {
+            let d = Doc::with_client_id(100 + i);
+            {
+                let mut txn = d.transact_mut();
+                txn.apply_update(Update::decode_v1(&seed_clone).unwrap())
+                    .unwrap();
+            }
+            let delta = {
+                let txt = d.get_or_insert_text("body");
+                let mut txn = d.transact_mut();
+                let end = txt.len(&txn);
+                txt.insert(&mut txn, end, &format!(" [u{i}]"));
+                txn.encode_update_v1()
+            };
+            let (seq, gen) = store.append_update("doc:conc", &delta).await.unwrap();
+            assert!(seq > 1);
+            assert_eq!(gen, expected_gen);
+            seq
+        }));
+    }
+    for _ in 0..4 {
+        let store = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            store.migrate().await.unwrap();
+            0i64
+        }));
+    }
+    for _ in 0..4 {
+        let store = Arc::clone(&store);
+        handles.push(tokio::spawn(async move {
+            // Snapshot-compact through whatever updates are currently loaded.
+            if let Some(loaded) = store.load("doc:conc").await.unwrap() {
+                if let Some((max_seq, _)) = loaded.updates.last() {
+                    let merged = Doc::new();
+                    {
+                        let mut txn = merged.transact_mut();
+                        if !loaded.snapshot.is_empty() {
+                            txn.apply_update(Update::decode_v1(&loaded.snapshot).unwrap())
+                                .unwrap();
+                        }
+                        for (_, u) in &loaded.updates {
+                            txn.apply_update(Update::decode_v1(u).unwrap()).unwrap();
+                        }
+                    }
+                    let snap = merged
+                        .transact()
+                        .encode_state_as_update_v1(&StateVector::default());
+                    let _ = store.compact("doc:conc", &snap, *max_seq).await.unwrap();
+                }
+            }
+            0i64
+        }));
+    }
+
+    let mut append_seqs = Vec::new();
+    for h in handles {
+        let seq = h.await.unwrap();
+        if seq > 0 {
+            append_seqs.push(seq);
+        }
+    }
+    append_seqs.sort_unstable();
+    append_seqs.dedup();
+    assert_eq!(
+        append_seqs.len(),
+        16,
+        "all 16 concurrent append_update calls must get strictly distinct seqs"
+    );
+
+    // Every single concurrent update must be present in the replayed document!
+    let loaded = store.load("doc:conc").await.unwrap().unwrap();
+    let replayed = Doc::new();
+    {
+        let mut txn = replayed.transact_mut();
+        txn.apply_update(Update::decode_v1(&loaded.snapshot).unwrap())
+            .unwrap();
+        for (_, u) in &loaded.updates {
+            txn.apply_update(Update::decode_v1(u).unwrap()).unwrap();
+        }
+    }
+    let text = replayed
+        .get_or_insert_text("body")
+        .get_string(&replayed.transact());
+    assert!(text.contains("Root"), "missing Root: {text}");
+    for i in 0..16u64 {
+        assert!(
+            text.contains(&format!("[u{i}]")),
+            "missing concurrent update [u{i}] in {text}"
+        );
+    }
+
+    // 2. Concurrent append_update vs delete must never leave orphaned yjs_updates rows when the
+    //    parent yjs_documents row is deleted.
+    for round in 0..8 {
+        let name = format!("doc:del-race-{round}");
+        store.create_if_absent(&name, &seed).await.unwrap();
+
+        let store_a = Arc::clone(&store);
+        let name_a = name.clone();
+        let seed_a = seed.clone();
+        let appender = tokio::spawn(async move {
+            for _ in 0..4 {
+                let _ = store_a.append_update(&name_a, &seed_a).await;
+            }
+        });
+        let store_d = Arc::clone(&store);
+        let name_d = name.clone();
+        let deleter = tokio::spawn(async move {
+            store_d.delete(&name_d).await.unwrap();
+        });
+        appender.await.unwrap();
+        deleter.await.unwrap();
+
+        // Final delete guarantees complete cleanup with zero orphaned delta rows.
+        store.delete(&name).await.unwrap();
+        let client = pg.pool.get().await.unwrap();
+        let doc_count: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM warpsync.yjs_documents WHERE document_name = $1",
+                &[&name],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let upd_count: i64 = client
+            .query_one(
+                "SELECT COUNT(*) FROM warpsync.yjs_updates WHERE document_name = $1",
+                &[&name],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(doc_count, 0);
+        assert_eq!(upd_count, 0, "delete must leave zero orphaned yjs_updates rows");
+    }
 }

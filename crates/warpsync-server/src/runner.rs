@@ -166,6 +166,9 @@ pub async fn run_server_on_listener(
         None
     };
 
+    #[cfg(feature = "yjs")]
+    let mut yjs_module_opt: Option<Arc<YjsModule>> = None;
+
     #[cfg(feature = "channels")]
     let channel_hub: Option<Arc<ChannelHub>> = {
         let channels_enabled = config
@@ -209,6 +212,7 @@ pub async fn run_server_on_listener(
                             .await
                             .map_err(|e| ServerError::Module(e.to_string()))?;
                     }
+                    yjs_module_opt = Some(Arc::clone(&yjs_module));
                     ch.register_module(yjs_module)
                         .map_err(|e| ServerError::Module(e.to_string()))?;
                 }
@@ -311,6 +315,8 @@ pub async fn run_server_on_listener(
 
     #[cfg(feature = "channels")]
     let builder = builder.with_channels(channel_hub.clone());
+    #[cfg(feature = "yjs")]
+    let builder = builder.with_yjs(yjs_module_opt);
 
     let router = builder.build();
 

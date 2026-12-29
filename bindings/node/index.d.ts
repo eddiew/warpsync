@@ -139,6 +139,7 @@ export interface ConnectOptions {
   pongTimeoutMs?: number;
   connectTimeoutMs?: number;
   channelCacheMaxBytes?: number;
+  maxSyncedChannelBytes?: number;
 }
 
 export interface LocalOpenOptions {
@@ -160,6 +161,7 @@ export interface SyncSessionOptions {
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
   connectTimeoutMs?: number;
+  maxSyncedChannelBytes?: number;
 }
 
 export interface RawQueryResult {
@@ -313,6 +315,7 @@ export declare class NativeWarpSyncClient {
   writeChannelCache(channel: string, generation: string, state: Buffer): Promise<void>;
   removeChannelCache(channel: string): Promise<void>;
   clearChannelCache(): Promise<void>;
+  syncChannels(channels: string[], slice?: string | null): Promise<void>;
   executeLocal(sql: string, params?: unknown[] | null): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
   executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
@@ -391,6 +394,7 @@ export declare class WarpSyncClient {
   ): Promise<void>;
   removeChannelCache(channel: string): Promise<void>;
   clearChannelCache(): Promise<void>;
+  syncChannels(channels: string[], slice?: string | null): Promise<void>;
   executeLocal(sql: string, params?: unknown[]): Promise<LocalWriteResult>;
   executeLocalBatch(sql: string): Promise<LocalWriteResult>;
   executeLocalMany(sql: string, paramRows: unknown[][]): Promise<LocalWriteResult>;
