@@ -20,9 +20,10 @@ pub use config::ChannelsAppConfig;
 #[cfg(feature = "yjs")]
 pub use config::YjsAppConfig;
 pub use http::{
-    apply_local_revocation, build_router, build_router_with_authorizer,
-    build_router_with_readiness, ClusterRevokeHook, ClusterWakeupHook, ReadinessCheck,
-    ServerBuilder, ServerConfig,
+    apply_local_revocation, apply_local_revocation_target, build_router,
+    build_router_with_authorizer, build_router_with_readiness, ClusterRevocationHook,
+    ClusterRevokeHook, ClusterWakeupHook, ReadinessCheck, RevocationTarget, ServerBuilder,
+    ServerConfig,
 };
 pub use hub::{
     AsyncSyncHub, ClientConnection, HubConfig, HubMetricsSnapshot, OutboundFrame,

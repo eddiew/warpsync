@@ -148,6 +148,23 @@ pub trait ChannelModule: Send + Sync {
     /// Implementations should emit `ServerFrame::ChannelRevoked` to kicked peers and clean up state.
     fn revoke(&self, channel: &str, client_id: Option<&str>);
 
+    /// Revokes active sessions on `channel` for a specific authenticated `subject`.
+    ///
+    /// Implementations should emit `ServerFrame::ChannelRevoked` to matching peers and leave all
+    /// other subjects in `channel` uninterrupted. Defaults to revoking all peers on `channel` as
+    /// a safe fail-closed fallback.
+    fn revoke_for_subject(&self, channel: &str, _subject: &str) {
+        self.revoke(channel, None);
+    }
+
+    /// Detaches and revokes every active session across all channels owned by this module for
+    /// `subject`, leaving all other subjects uninterrupted.
+    fn revoke_subject(&self, _subject: &str) {}
+
+    /// Detaches and revokes every active session across all channels owned by this module for
+    /// `client_id`, leaving all other clients uninterrupted.
+    fn revoke_client(&self, _client_id: &str) {}
+
     /// Optional internal Axum routes mounted under `/internal/...` (protected by `internal_secret`).
     fn internal_routes(&self) -> Option<axum::Router> {
         None

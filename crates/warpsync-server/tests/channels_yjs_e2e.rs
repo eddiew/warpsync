@@ -454,3 +454,317 @@ async fn multiplexed_sql_slices_yjs_rooms_ephemeral_internal_http_and_atomic_rev
     client_b.shutdown().await.unwrap();
     channel_hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn subject_slice_revocation_and_full_subject_disconnect_with_yjs_and_ephemeral() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use warpsync_server::CachedSliceAuthorizer;
+
+    struct CountingAllowSet {
+        inner: AllowSetAuthorizer,
+        calls: AtomicUsize,
+    }
+
+    impl SliceAuthorizer for CountingAllowSet {
+        fn authorize<'a>(
+            &'a self,
+            subject: &'a str,
+            slice: &'a SliceId,
+        ) -> BoxFuture<'a, Result<bool, AuthError>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.authorize(subject, slice)
+        }
+    }
+
+    let mut mem_source = InMemoryOutbox::new();
+    let mut row = RowMap::new();
+    row.insert("id".into(), json!("t1"));
+    row.insert("title".into(), json!("Shared task"));
+    let tx = mem_source.begin_tx(SliceId::new("workspace:w1"), None);
+    mem_source.commit_tx(
+        tx,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t1".into(),
+            row,
+        }],
+    );
+
+    let sync_hub = Arc::new(AsyncSyncHub::new(
+        Arc::new(InMemorySourceAdapter::new(mem_source)),
+        HubConfig::default(),
+    ));
+
+    let yjs_store = Arc::new(InMemoryYjsStore::new());
+    let yjs_module = Arc::new(YjsModule::new(
+        YjsConfig {
+            prefixes: vec!["doc".into()],
+            flush_interval_ms: 30,
+            idle_unload_secs: 30,
+            ..Default::default()
+        },
+        yjs_store,
+    ));
+    let ephemeral_module = Arc::new(EphemeralModule::new(EphemeralConfig {
+        prefixes: vec!["table".into()],
+        ..Default::default()
+    }));
+
+    let mut auth_aliases = BTreeMap::new();
+    auth_aliases.insert("doc".into(), "item".into());
+    let mut channel_hub = ChannelHub::new(ChannelHubConfig {
+        auth_aliases,
+        ..Default::default()
+    });
+    channel_hub.register_module(ephemeral_module.clone()).unwrap();
+    channel_hub.register_module(yjs_module.clone()).unwrap();
+    let channel_hub = Arc::new(channel_hub);
+
+    let raw_authorizer = Arc::new(CountingAllowSet {
+        inner: AllowSetAuthorizer::new(&[
+            ("user-a", "workspace:w1"),
+            ("user-b", "workspace:w1"),
+            ("user-a", "item:d1"),
+            ("user-b", "item:d1"),
+            ("user-a", "table:tb1"),
+            ("user-b", "table:tb1"),
+        ]),
+        calls: AtomicUsize::new(0),
+    });
+    let cached_authorizer = Arc::new(CachedSliceAuthorizer::new(
+        raw_authorizer.clone(),
+        Duration::from_secs(60),
+        1000,
+    ));
+
+    let jwt = Arc::new(Hs256JwtAuth::new("yjs-subject-revoke-secret"));
+    let router = ServerBuilder::new(
+        Arc::clone(&sync_hub),
+        jwt.clone(),
+        ServerConfig {
+            internal_secret: Some("internal-secret".into()),
+        },
+    )
+    .with_slice_authorizer(Some(cached_authorizer))
+    .with_channels(Some(Arc::clone(&channel_hub)))
+    .build();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let token_a = jwt
+        .sign_identity("user-a", Duration::from_secs(300))
+        .unwrap();
+    let token_b = jwt
+        .sign_identity("user-b", Duration::from_secs(300))
+        .unwrap();
+
+    // Two concurrent connections for user-a, one for user-b.
+    let client_a1 = WarpSyncClient::connect(
+        WarpSyncClientConfig::new(format!("ws://{addr}/sync/ws"), "alice-1"),
+        tasks_schema(),
+        Arc::new(StaticTokenProvider::new(
+            token_a.clone(),
+            vec![SliceId::new("workspace:w1")],
+        )),
+    )
+    .await
+    .unwrap();
+    let client_a2 = WarpSyncClient::connect(
+        WarpSyncClientConfig::new(format!("ws://{addr}/sync/ws"), "alice-2"),
+        tasks_schema(),
+        Arc::new(StaticTokenProvider::new(
+            token_a,
+            vec![SliceId::new("workspace:w1")],
+        )),
+    )
+    .await
+    .unwrap();
+    let client_b = WarpSyncClient::connect(
+        WarpSyncClientConfig::new(format!("ws://{addr}/sync/ws"), "bob-1"),
+        tasks_schema(),
+        Arc::new(StaticTokenProvider::new(
+            token_b,
+            vec![SliceId::new("workspace:w1")],
+        )),
+    )
+    .await
+    .unwrap();
+
+    client_a1.wait_synced(Duration::from_secs(5)).await.unwrap();
+    client_a2.wait_synced(Duration::from_secs(5)).await.unwrap();
+    client_b.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    // All three join Yjs room `doc:d1` and ephemeral channel `table:tb1`.
+    let (_doc_a1, mut doc_rx_a1) = client_a1.join_channel("doc:d1", None).unwrap();
+    let (_doc_a2, mut doc_rx_a2) = client_a2.join_channel("doc:d1", None).unwrap();
+    let (doc_b, mut doc_rx_b) = client_b.join_channel("doc:d1", None).unwrap();
+    for rx in [&mut doc_rx_a1, &mut doc_rx_a2, &mut doc_rx_b] {
+        let _ = recv_matching(rx, |ev| matches!(ev, ChannelEvent::Joined { .. }).then_some(()))
+            .await;
+    }
+
+    let (_tbl_a1, mut tbl_rx_a1) = client_a1.join_channel("table:tb1", None).unwrap();
+    let (_tbl_a2, mut tbl_rx_a2) = client_a2.join_channel("table:tb1", None).unwrap();
+    let (tbl_b, mut tbl_rx_b) = client_b.join_channel("table:tb1", None).unwrap();
+    for rx in [&mut tbl_rx_a1, &mut tbl_rx_a2, &mut tbl_rx_b] {
+        let _ = recv_matching(rx, |ev| matches!(ev, ChannelEvent::Joined { .. }).then_some(()))
+            .await;
+    }
+
+    let http = reqwest::Client::new();
+
+    // 1. Revoke ONLY `item:d1` for `user-a`: both alice-1 and alice-2 are evicted from `doc:d1`,
+    //    while bob-1 stays in `doc:d1` and continues editing cleanly.
+    raw_authorizer.inner.deny("user-a", "item:d1");
+    let resp = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth("internal-secret")
+        .json(&json!({ "slice": "item:d1", "subject": "user-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    assert_eq!(
+        recv_matching(&mut doc_rx_a1, |ev| match ev {
+            ChannelEvent::Revoked { channel, .. } => Some(channel),
+            _ => None,
+        })
+        .await,
+        "doc:d1"
+    );
+    assert_eq!(
+        recv_matching(&mut doc_rx_a2, |ev| match ev {
+            ChannelEvent::Revoked { channel, .. } => Some(channel),
+            _ => None,
+        })
+        .await,
+        "doc:d1"
+    );
+
+    // Bob is uninterrupted in `doc:d1` and his Yjs edit persists in the live room.
+    let bob_doc = Doc::with_client_id(77);
+    let bob_text = bob_doc.get_or_insert_text("body");
+    let bob_edit = {
+        let mut txn = bob_doc.transact_mut();
+        bob_text.insert(&mut txn, 0, "Bob still editing");
+        txn.encode_update_v1()
+    };
+    doc_b
+        .send_binary(channel_frame_kind::YJS_UPDATE, &bob_edit)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (state_bytes, _) = yjs_module.read_state("doc:d1").await.unwrap().unwrap();
+    let check_doc = Doc::new();
+    let check_text = check_doc.get_or_insert_text("body");
+    {
+        let mut txn = check_doc.transact_mut();
+        txn.apply_update(Update::decode_v1(&state_bytes).unwrap())
+            .unwrap();
+    }
+    assert_eq!(
+        check_text.get_string(&check_doc.transact()),
+        "Bob still editing"
+    );
+
+    // Alice cannot rejoin `doc:d1` because `(item:d1, user-a)` was invalidated in the auth cache.
+    let calls_before_alice_rejoin = raw_authorizer.calls.load(Ordering::SeqCst);
+    let (_rejoin_a1, mut rejoin_rx_a1) = client_a1.join_channel("doc:d1", None).unwrap();
+    assert_eq!(
+        recv_matching(&mut rejoin_rx_a1, |ev| match ev {
+            ChannelEvent::Error { code, .. } => Some(code),
+            _ => None,
+        })
+        .await,
+        "forbidden"
+    );
+    assert_eq!(
+        raw_authorizer.calls.load(Ordering::SeqCst),
+        calls_before_alice_rejoin + 1,
+        "revoking (item:d1, user-a) must bust user-a's auth cache entry"
+    );
+
+    // A second connection for user-b still hits the warm (item:d1, user-b) auth cache (0 extra DB calls).
+    let token_b2 = jwt
+        .sign_identity("user-b", Duration::from_secs(300))
+        .unwrap();
+    let client_b2 = WarpSyncClient::connect(
+        WarpSyncClientConfig::new(format!("ws://{addr}/sync/ws"), "bob-2"),
+        tasks_schema(),
+        Arc::new(StaticTokenProvider::new(
+            token_b2,
+            vec![SliceId::new("workspace:w1")],
+        )),
+    )
+    .await
+    .unwrap();
+    client_b2.wait_synced(Duration::from_secs(5)).await.unwrap();
+    let calls_before_bob2_join = raw_authorizer.calls.load(Ordering::SeqCst);
+    let (_doc_b2, mut doc_rx_b2) = client_b2.join_channel("doc:d1", None).unwrap();
+    let _ = recv_matching(&mut doc_rx_b2, |ev| {
+        matches!(ev, ChannelEvent::Joined { .. }).then_some(())
+    })
+    .await;
+    assert_eq!(
+        raw_authorizer.calls.load(Ordering::SeqCst),
+        calls_before_bob2_join,
+        "teammate user-b's (item:d1, user-b) auth cache entry must stay warm"
+    );
+    client_b2.shutdown().await.unwrap();
+
+    // 2. Full subject revocation `{ "subject": "user-a" }` detaches both alice connections from
+    //    `table:tb1` and closes their sockets, leaving bob-1 intact in `doc:d1` and `table:tb1`.
+    raw_authorizer.inner.deny("user-a", "workspace:w1");
+    raw_authorizer.inner.deny("user-a", "table:tb1");
+    let resp_sub = http
+        .post(format!("http://{addr}/internal/revoke"))
+        .bearer_auth("internal-secret")
+        .json(&json!({ "subject": "user-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_sub.status(), reqwest::StatusCode::OK);
+
+    assert_eq!(
+        recv_matching(&mut tbl_rx_a1, |ev| match ev {
+            ChannelEvent::Revoked { channel, .. } => Some(channel),
+            _ => None,
+        })
+        .await,
+        "table:tb1"
+    );
+    assert_eq!(
+        recv_matching(&mut tbl_rx_a2, |ev| match ev {
+            ChannelEvent::Revoked { channel, .. } => Some(channel),
+            _ => None,
+        })
+        .await,
+        "table:tb1"
+    );
+
+    // Ephemeral room still has Bob active; server push reaches Bob cleanly.
+    assert_eq!(ephemeral_module.active_room_count(), 1);
+    let delivered = ephemeral_module.send_from_server(
+        "table:tb1",
+        channel_frame_kind::EPHEMERAL_BROADCAST,
+        b"bob-alive",
+        None,
+    );
+    assert_eq!(delivered, 1);
+    let got_bob = recv_matching(&mut tbl_rx_b, |ev| match ev {
+        ChannelEvent::Binary { payload, .. } => Some(payload),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got_bob.as_ref(), b"bob-alive");
+    drop(tbl_b);
+
+    client_a1.shutdown().await.unwrap();
+    client_a2.shutdown().await.unwrap();
+    client_b.shutdown().await.unwrap();
+    channel_hub.shutdown().await;
+}

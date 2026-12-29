@@ -55,6 +55,7 @@ impl Default for EphemeralConfig {
 struct EphemeralPeer {
     client_id: String,
     connection_id: u64,
+    subject: String,
     sink: Arc<dyn PeerSink>,
     active: Arc<AtomicBool>,
 }
@@ -137,6 +138,76 @@ impl EphemeralModule {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
+    }
+
+    fn revoke_matching(&self, channel: &str, mut predicate: impl FnMut(&EphemeralPeer) -> bool) {
+        let mut rooms_guard = self
+            .rooms
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(room) = rooms_guard.get(channel).cloned() else {
+            return;
+        };
+        let empty = {
+            let mut room_guard = room
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let channel_id = room_guard.channel_id;
+            let mut remaining = Vec::with_capacity(room_guard.peers.len());
+            for peer in room_guard.peers.drain(..) {
+                if predicate(&peer) {
+                    peer.active.store(false, Ordering::Release);
+                    peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
+                        channel: channel.to_string(),
+                        channel_id,
+                        reason: Some("revoked".into()),
+                    });
+                } else {
+                    remaining.push(peer);
+                }
+            }
+            let empty = remaining.is_empty();
+            room_guard.peers = remaining;
+            empty
+        };
+        if empty {
+            rooms_guard.remove(channel);
+        }
+    }
+
+    fn revoke_all_matching(&self, mut predicate: impl FnMut(&EphemeralPeer) -> bool) {
+        let mut rooms_guard = self
+            .rooms
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut empty_channels = Vec::new();
+        for (channel, room) in rooms_guard.iter() {
+            let mut room_guard = room
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let channel_id = room_guard.channel_id;
+            let mut remaining = Vec::with_capacity(room_guard.peers.len());
+            for peer in room_guard.peers.drain(..) {
+                if predicate(&peer) {
+                    peer.active.store(false, Ordering::Release);
+                    peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
+                        channel: channel.clone(),
+                        channel_id,
+                        reason: Some("revoked".into()),
+                    });
+                } else {
+                    remaining.push(peer);
+                }
+            }
+            let empty = remaining.is_empty();
+            room_guard.peers = remaining;
+            if empty {
+                empty_channels.push(channel.clone());
+            }
+        }
+        for channel in empty_channels {
+            rooms_guard.remove(&channel);
+        }
     }
 }
 
@@ -377,6 +448,7 @@ impl ChannelModule for EphemeralModule {
                     room_guard.peers.push(EphemeralPeer {
                         client_id: ctx.client_id.clone(),
                         connection_id: ctx.connection_id,
+                        subject: ctx.subject.clone(),
                         sink: ctx.peer,
                         active: Arc::clone(&active),
                     });
@@ -416,39 +488,21 @@ impl ChannelModule for EphemeralModule {
     }
 
     fn revoke(&self, channel: &str, client_id: Option<&str>) {
-        let mut rooms_guard = self
-            .rooms
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(room) = rooms_guard.get(channel).cloned() else {
-            return;
-        };
-        let empty = {
-            let mut room_guard = room
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let channel_id = room_guard.channel_id;
-            let mut remaining = Vec::with_capacity(room_guard.peers.len());
-            for peer in room_guard.peers.drain(..) {
-                let matches = client_id.map(|cid| peer.client_id == cid).unwrap_or(true);
-                if matches {
-                    peer.active.store(false, Ordering::Release);
-                    peer.sink.try_send_frame(ServerFrame::ChannelRevoked {
-                        channel: channel.to_string(),
-                        channel_id,
-                        reason: Some("revoked".into()),
-                    });
-                } else {
-                    remaining.push(peer);
-                }
-            }
-            let empty = remaining.is_empty();
-            room_guard.peers = remaining;
-            empty
-        };
-        if empty {
-            rooms_guard.remove(channel);
-        }
+        self.revoke_matching(channel, |peer| {
+            client_id.is_none_or(|cid| peer.client_id == cid)
+        });
+    }
+
+    fn revoke_for_subject(&self, channel: &str, subject: &str) {
+        self.revoke_matching(channel, |peer| peer.subject == subject);
+    }
+
+    fn revoke_subject(&self, subject: &str) {
+        self.revoke_all_matching(|peer| peer.subject == subject);
+    }
+
+    fn revoke_client(&self, client_id: &str) {
+        self.revoke_all_matching(|peer| peer.client_id == client_id);
     }
 
     fn internal_routes(&self) -> Option<Router> {

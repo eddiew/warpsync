@@ -137,13 +137,37 @@ Rows still owned by another active slice are preserved on eviction.
 ## 5. Immediate Revocation (`/internal/revoke`)
 
 ```ts
-import { revokeSlice } from '@warpsync/server-sdk';
+import { disconnectClient, revokeSlice, revokeSubject } from '@warpsync/server-sdk';
 
+// Revoke one user's access to a shared slice (other users stay connected and cached).
 await revokeSlice(
   process.env.WARPSYNC_SERVER_URL!,
-  { slice: 'workspace:ws1' }, // Optional: clientId: 'desktop-1'
+  { slice: 'workspace:ws1', subject: userId },
+  process.env.WARPSYNC_INTERNAL_SECRET,
+);
+
+// Revoke a slice for everyone (or pass clientId: 'desktop-1' for one connection).
+await revokeSlice(
+  process.env.WARPSYNC_SERVER_URL!,
+  { slice: 'workspace:ws1' },
+  process.env.WARPSYNC_INTERNAL_SECRET,
+);
+
+// Disconnect every live session for a user and clear all of their cached auth entries.
+await revokeSubject(
+  process.env.WARPSYNC_SERVER_URL!,
+  userId,
+  process.env.WARPSYNC_INTERNAL_SECRET,
+);
+
+// Disconnect a single connection by clientId.
+await disconnectClient(
+  process.env.WARPSYNC_SERVER_URL!,
+  'desktop-1',
   process.env.WARPSYNC_INTERNAL_SECRET,
 );
 ```
 
-Clears the `slice_auth_sql` TTL cache, sends `SliceRevoked` (wiping the slice's local rows, cursor, and pending ops), and sends `ChannelRevoked` to any matching binary/Yjs channels (including `channels.auth_aliases`).
+- `{ "slice": "…" }` / `{ "slice": "…", "client_id": "…" }`: invalidates `slice` in the auth cache, sends `SliceRevoked` (wiping the slice's local rows, cursor, and pending ops), and sends `ChannelRevoked` to matching binary/Yjs channels (including `channels.auth_aliases`).
+- `{ "slice": "…", "subject": "…" }`: invalidates only `(slice, subject)` in the auth cache and revokes `slice` and matching binary/Yjs channels only on that user's live connections, leaving teammates uninterrupted.
+- `{ "subject": "…" }` / `{ "client_id": "…" }`: detaches all binary/Yjs channels, revokes subscribed slices, sends `Error { code: "session_revoked" }`, and closes every matching WebSocket (also clearing the subject's auth cache when `subject` is given).

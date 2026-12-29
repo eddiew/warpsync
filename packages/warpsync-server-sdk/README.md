@@ -12,15 +12,41 @@ Zero-dependency Node.js/TypeScript SDK for integrating Postgres servers with War
 ### Identity-only JWT (recommended)
 
 ```ts
-import { revokeSlice, signIdentityJwt } from '@warpsync/server-sdk';
+import {
+  disconnectClient,
+  revokeSlice,
+  revokeSubject,
+  signIdentityJwt,
+} from '@warpsync/server-sdk';
 
 // Sign an identity-only token ({ sub, exp }; default TTL is 900s).
 const token = signIdentityJwt(process.env.WARPSYNC_JWT_SECRET!, userId, 900);
 
-// Revoke a slice immediately (drops live subscriptions and clears the auth cache).
+// Revoke a slice for one user only (keeps other users' subscriptions, Yjs rooms, and auth cache warm).
+await revokeSlice(
+  process.env.WARPSYNC_SERVER_URL!,
+  { slice: `workspace:${workspaceId}`, subject: userId },
+  process.env.WARPSYNC_INTERNAL_SECRET,
+);
+
+// Revoke a slice for all connected clients (or a single clientId).
 await revokeSlice(
   process.env.WARPSYNC_SERVER_URL!,
   { slice: `workspace:${workspaceId}` },
+  process.env.WARPSYNC_INTERNAL_SECRET,
+);
+
+// Disconnect all live sessions for a user (sign-out, suspension, token compromise).
+await revokeSubject(
+  process.env.WARPSYNC_SERVER_URL!,
+  userId,
+  process.env.WARPSYNC_INTERNAL_SECRET,
+);
+
+// Disconnect a single device/connection by client_id.
+await disconnectClient(
+  process.env.WARPSYNC_SERVER_URL!,
+  clientId,
   process.env.WARPSYNC_INTERNAL_SECRET,
 );
 ```

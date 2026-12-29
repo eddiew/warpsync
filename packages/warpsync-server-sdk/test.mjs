@@ -25,6 +25,8 @@ import {
   suppressOutbox,
   notifyWakeup,
   revokeSlice,
+  revokeSubject,
+  disconnectClient,
   signSliceJwt,
   signIdentityJwt,
 } from './index.mjs';
@@ -98,6 +100,8 @@ test('CJS and ESM exports match identically', () => {
   assert.equal(typeof cjs.suppressOutbox, 'function');
   assert.equal(typeof cjs.notifyWakeup, 'function');
   assert.equal(typeof cjs.revokeSlice, 'function');
+  assert.equal(typeof cjs.revokeSubject, 'function');
+  assert.equal(typeof cjs.disconnectClient, 'function');
   assert.equal(typeof cjs.signSliceJwt, 'function');
   assert.equal(typeof cjs.signIdentityJwt, 'function');
 });
@@ -477,7 +481,7 @@ test('TxOutboxCollector buffers per slice, flushes in sorted order, and clears',
   assert.equal(calls[3].params[1], 'req-tx-1');
 });
 
-test('notifyWakeup and revokeSlice send expected HTTP requests and handle errors', async () => {
+test('notifyWakeup, revokeSlice, revokeSubject, and disconnectClient send expected HTTP requests and handle errors', async () => {
   const received = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -520,12 +524,70 @@ test('notifyWakeup and revokeSlice send expected HTTP requests and handle errors
     );
     assert.deepEqual(r2, { ok: true });
 
+    const r3 = await revokeSlice(
+      baseUrl,
+      { slice: 'workspace:ws1', subject: 'user-42' },
+      'top-secret',
+    );
+    assert.deepEqual(r3, { ok: true });
+
+    const r4 = await revokeSubject(baseUrl, 'user-42', 'top-secret');
+    assert.deepEqual(r4, { ok: true });
+
+    const r5 = await disconnectClient(baseUrl, 'client-9', 'top-secret');
+    assert.deepEqual(r5, { ok: true });
+
+    // Explicit null / undefined mean omitted and send `{ slice }`.
+    const r6 = await revokeSlice(
+      baseUrl,
+      { slice: 'workspace:ws1', clientId: null, subject: undefined },
+      'top-secret',
+    );
+    assert.deepEqual(r6, { ok: true });
+
     await assert.rejects(
       () => notifyWakeup(baseUrl, 'wrong-secret'),
       /HTTP 401/,
     );
+    const countBeforeInvalid = received.length;
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', clientId: 'c1', subject: 'u1' }),
+      TypeError,
+    );
+    await assert.rejects(() => revokeSlice(baseUrl, { slice: '   ' }), TypeError);
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', subject: '' }),
+      TypeError,
+    );
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', subject: '   ' }),
+      TypeError,
+    );
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', subject: 123 }),
+      TypeError,
+    );
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', clientId: '' }),
+      TypeError,
+    );
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', clientId: '   ' }),
+      TypeError,
+    );
+    await assert.rejects(
+      () => revokeSlice(baseUrl, { slice: 'workspace:ws1', clientId: 123 }),
+      TypeError,
+    );
+    await assert.rejects(() => revokeSubject(baseUrl, ''), TypeError);
+    await assert.rejects(() => disconnectClient(baseUrl, '   '), TypeError);
+    assert.equal(
+      received.length,
+      countBeforeInvalid,
+      'invalid revoke inputs must fail closed before sending any HTTP request',
+    );
 
-    assert.equal(received.length, 4);
+    assert.equal(received.length, 8);
     assert.deepEqual(received[0], {
       method: 'POST',
       url: '/internal/wakeup',
@@ -546,6 +608,34 @@ test('notifyWakeup and revokeSlice send expected HTTP requests and handle errors
       auth: 'Bearer top-secret',
       contentType: 'application/json',
       body: { slice: 'workspace:ws1', client_id: 'client-9' },
+    });
+    assert.deepEqual(received[3], {
+      method: 'POST',
+      url: '/internal/revoke',
+      auth: 'Bearer top-secret',
+      contentType: 'application/json',
+      body: { slice: 'workspace:ws1', subject: 'user-42' },
+    });
+    assert.deepEqual(received[4], {
+      method: 'POST',
+      url: '/internal/revoke',
+      auth: 'Bearer top-secret',
+      contentType: 'application/json',
+      body: { subject: 'user-42' },
+    });
+    assert.deepEqual(received[5], {
+      method: 'POST',
+      url: '/internal/revoke',
+      auth: 'Bearer top-secret',
+      contentType: 'application/json',
+      body: { client_id: 'client-9' },
+    });
+    assert.deepEqual(received[6], {
+      method: 'POST',
+      url: '/internal/revoke',
+      auth: 'Bearer top-secret',
+      contentType: 'application/json',
+      body: { slice: 'workspace:ws1' },
     });
   } finally {
     await new Promise((resolve) => server.close(resolve));
