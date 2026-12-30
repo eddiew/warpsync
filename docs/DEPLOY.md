@@ -155,6 +155,7 @@ Always set `WARPSYNC_INTERNAL_SECRET` in production and keep `/internal/*` off t
   "txs_pumped_total": 12040,
   "frames_sent_total": 49112,
   "slow_consumers_evicted_total": 0,
+  "channel_messages_refused_total": 0,
   "snapshots_served_total": 51,
   "resyncs_triggered_total": 2,
   "revocations_total": 3

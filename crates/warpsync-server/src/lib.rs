@@ -8,6 +8,7 @@ pub mod hub;
 pub mod runner;
 
 mod history;
+mod outbound;
 
 pub use adapter::{InMemorySourceAdapter, SyncSourceAdapter};
 pub use auth::{
@@ -25,9 +26,9 @@ pub use http::{
     ServerBuilder, ServerConfig,
 };
 pub use hub::{
-    AsyncSyncHub, ClientConnection, HubConfig, HubMetricsSnapshot, OutboundFrame,
-    RawClientConnection,
+    AsyncSyncHub, ClientConnection, HubConfig, HubMetricsSnapshot, RawClientConnection,
 };
+pub use outbound::{ChannelSender, OutboundFrame, OutboundReceiver, StreamPlace};
 pub use runner::{run_server, run_server_on_listener, spawn_pg_notify_listener, ServerError};
 
 #[cfg(feature = "channels")]

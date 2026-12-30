@@ -63,15 +63,17 @@ impl ChannelError {
 
 /// Non-blocking outbound sink feeding a connected WebSocket's writer queue.
 ///
-/// Implemented directly over `warpsync-server`'s `mpsc::Sender<OutboundFrame>` so binary
-/// broadcasts require zero extra tasks, zero channel hops, and zero memcpy.
+/// Implemented directly over the channel lane of `warpsync-server`'s outbound queue, which goes
+/// ahead of table sync, so binary broadcasts require zero extra tasks and zero memcpy.
 pub trait PeerSink: Send + Sync {
     /// Enqueues a pre-encoded zero-copy binary frame (`[channel_id: u32 LE][kind: u8][payload]`).
-    /// Returns `false` if the peer's outbound queue is full or closed.
+    /// Returns `false` if the peer's outbound queue is full or closed. The caller must then either
+    /// call [`PeerSink::disconnect`] or treat the message as best-effort.
     fn try_send_binary(&self, frame: Bytes) -> bool;
 
     /// Enqueues a structured control frame (`ServerFrame::ChannelRevoked`, `ChannelError`, etc.).
-    /// Returns `false` if the peer's outbound queue is full or closed.
+    /// Returns `false` if the peer's outbound queue is full or closed. A client waits for these, so
+    /// a full queue must also disconnect the peer rather than lose the frame unnoticed.
     fn try_send_frame(&self, frame: ServerFrame) -> bool;
 
     /// Disconnects a slow or unrecoverable consumer so its client reconnects and resyncs cleanly.

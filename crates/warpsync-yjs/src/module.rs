@@ -551,15 +551,19 @@ impl YjsModule {
         let Some(room) = self.get_loaded_room(doc_name) else {
             return 0;
         };
-        let guard = room.read();
-        let Some(frame) = guard.encode_for_peers(channel_frame_kind::YJS_STATELESS, payload) else {
-            return 0;
+        let (peers, slow_peers) = {
+            let guard = room.read();
+            let Some(frame) = guard.encode_for_peers(channel_frame_kind::YJS_STATELESS, payload)
+            else {
+                return 0;
+            };
+            (guard.peers.len(), guard.broadcast(&frame, None))
         };
-        guard
-            .peers
-            .iter()
-            .filter(|peer| peer.sink.try_send_binary(frame.clone()))
-            .count()
+        let delivered = peers - slow_peers.len();
+        for sink in slow_peers {
+            sink.disconnect();
+        }
+        delivered
     }
 
     /// Deletes a document from memory and storage, revoking any active peers.
@@ -1136,7 +1140,16 @@ impl ChannelSession for YjsSession {
                 }
                 Ok(())
             }
-            channel_frame_kind::YJS_AWARENESS | channel_frame_kind::YJS_STATELESS => {
+            // Nothing repeats a stateless message, so a peer too slow for it has to reconnect.
+            channel_frame_kind::YJS_STATELESS => {
+                let slow_peers = self.room.read().broadcast(&raw, Some(self.connection_id));
+                for sink in slow_peers {
+                    sink.disconnect();
+                }
+                Ok(())
+            }
+            // Awareness is sent again regularly, so a slow peer can miss some.
+            channel_frame_kind::YJS_AWARENESS => {
                 let guard = self.room.read();
                 for peer in &guard.peers {
                     if peer.connection_id != self.connection_id {
@@ -1656,6 +1669,20 @@ mod tests {
             ))
             .unwrap();
         assert!(!sink_slow.disconnected.load(Ordering::Acquire));
+
+        // A stateless message is sent once, so it can't be dropped unnoticed.
+        conn_a
+            .handle_binary(encode_channel_frame(
+                ch_id,
+                channel_frame_kind::YJS_STATELESS,
+                b"notice",
+            ))
+            .unwrap();
+        assert!(sink_slow.disconnected.swap(false, Ordering::AcqRel));
+
+        // A join whose reply doesn't fit disconnects instead of leaving the client waiting.
+        conn_slow.join("doc:other".into(), None).await.unwrap();
+        assert!(sink_slow.disconnected.swap(false, Ordering::AcqRel));
 
         // Reliable YJS_UPDATE: overflow disconnects the slow peer so it reconnects & resyncs.
         let doc = Doc::with_client_id(55);

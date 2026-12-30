@@ -1,4 +1,8 @@
 use crate::history::{HistoryTx, TxHistory};
+use crate::outbound::{
+    outbound_queue, replace_unsent_ready, ChannelSender, OutboundFrame, OutboundReceiver,
+    OutboundSender, SendFailure, UnsentReady,
+};
 use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -7,7 +11,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use warpsync_protocol::{
     deserialize_server_frame, AsyncChangeSource, CommittedTx, Cursor, NextPart, RawSnapshotPart,
@@ -71,6 +75,10 @@ pub struct HubMetricsSnapshot {
     pub txs_pumped_total: u64,
     pub frames_sent_total: u64,
     pub slow_consumers_evicted_total: u64,
+    /// Channel messages that found a client's channel queue full. Best-effort ones, like presence,
+    /// were skipped. For any other the client was also disconnected.
+    #[serde(default)]
+    pub channel_messages_refused_total: u64,
     pub snapshots_served_total: u64,
     pub resyncs_triggered_total: u64,
     pub revocations_total: u64,
@@ -81,24 +89,11 @@ struct HubCounters {
     txs_pumped_total: AtomicU64,
     frames_sent_total: AtomicU64,
     slow_consumers_evicted_total: AtomicU64,
+    channel_messages_refused_total: AtomicU64,
     snapshots_served_total: AtomicU64,
     resyncs_triggered_total: AtomicU64,
     revocations_total: AtomicU64,
     revocation_epoch: AtomicU64,
-}
-
-/// Outbound frame delivered to raw WebSocket connections.
-///
-/// Broadcast frames (`ServerFrame::Tx`, `ServerFrame::SliceRevoked`) are serialized once into a
-/// shared [`Utf8Bytes`] and fanned out zero-copy across all subscribed clients. Binary channel frames
-/// (`OutboundFrame::Binary`) are likewise shared zero-copy via `bytes::Bytes`.
-#[derive(Debug, Clone)]
-pub enum OutboundFrame {
-    Frame(ServerFrame),
-    RawJson(Utf8Bytes),
-    /// Part of a snapshot, which holds a place in [`SNAPSHOT_WINDOW_FRAMES`] until it is written.
-    Snapshot(Utf8Bytes, Arc<OwnedSemaphorePermit>),
-    Binary(Bytes),
 }
 
 /// Handle returned by [`AsyncSyncHub::connect_client`] owning the client's outbound frame stream.
@@ -113,8 +108,9 @@ pub struct ClientConnection {
 pub struct RawClientConnection {
     pub client_id: String,
     pub connection_id: u64,
-    pub tx: mpsc::WeakSender<OutboundFrame>,
-    pub rx: mpsc::Receiver<OutboundFrame>,
+    /// Queues channel frames, which go ahead of table sync.
+    pub channel_tx: ChannelSender,
+    pub rx: OutboundReceiver,
 }
 
 /// Borrowed wire-compatible mirror of `ServerFrame` variants used for zero-clone broadcast
@@ -142,105 +138,81 @@ enum BorrowedServerFrame<'a> {
     SliceRevoked { slice: &'a SliceId },
 }
 
-/// Why a frame could not be queued for a client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SendFailure {
-    /// The client reads too slowly and its queue is full.
-    Full,
-    /// The connection is gone.
-    Closed,
-}
-
-impl<T> From<mpsc::error::TrySendError<T>> for SendFailure {
-    fn from(err: mpsc::error::TrySendError<T>) -> Self {
-        match err {
-            mpsc::error::TrySendError::Full(_) => SendFailure::Full,
-            mpsc::error::TrySendError::Closed(_) => SendFailure::Closed,
-        }
-    }
-}
-
 #[derive(Clone)]
 enum ClientSender {
-    Raw(mpsc::Sender<OutboundFrame>),
+    Raw(OutboundSender),
     Typed(mpsc::Sender<ServerFrame>),
 }
 
 impl ClientSender {
     fn try_send_frame(&self, frame: ServerFrame) -> Result<(), SendFailure> {
         match self {
-            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::Frame(frame)).map_err(SendFailure::from),
+            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::Frame(frame)),
             ClientSender::Typed(tx) => tx.try_send(frame).map_err(SendFailure::from),
         }
     }
 
     fn try_send_json(&self, json: &Utf8Bytes) -> Result<(), SendFailure> {
         match self {
-            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::RawJson(json.clone())).map_err(SendFailure::from),
+            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::RawJson(json.clone())),
             ClientSender::Typed(tx) => tx.try_send(decode_own_frame(json)).map_err(SendFailure::from),
         }
     }
 
     fn try_send_binary(&self, frame: Bytes) -> Result<(), SendFailure> {
         match self {
-            ClientSender::Raw(tx) => tx
-                .try_send(OutboundFrame::Binary(frame))
-                .map_err(SendFailure::from),
+            ClientSender::Raw(tx) => tx.try_send(OutboundFrame::Binary(frame)),
             ClientSender::Typed(_) => Err(SendFailure::Closed),
         }
     }
 
+    /// Sends a frame that belongs to a snapshot or backlog, waiting for room.
     async fn send_frame(&self, frame: ServerFrame) -> Result<(), SendFailure> {
-        let sent = match self {
-            ClientSender::Raw(tx) => tx.send(OutboundFrame::Frame(frame)).await.is_ok(),
-            ClientSender::Typed(tx) => tx.send(frame).await.is_ok(),
-        };
-        sent.then_some(()).ok_or(SendFailure::Closed)
-    }
-
-    async fn send_json(&self, json: Utf8Bytes) -> Result<(), SendFailure> {
-        let sent = match self {
-            ClientSender::Raw(tx) => tx.send(OutboundFrame::RawJson(json)).await.is_ok(),
-            ClientSender::Typed(tx) => tx.send(decode_own_frame(&json)).await.is_ok(),
-        };
-        sent.then_some(()).ok_or(SendFailure::Closed)
-    }
-
-    /// Sends a snapshot frame once the client has read enough of the ones before it.
-    async fn send_snapshot_json(
-        &self,
-        json: Utf8Bytes,
-        window: &Arc<Semaphore>,
-    ) -> Result<(), SendFailure> {
         match self {
-            ClientSender::Raw(tx) => {
-                let place = Arc::clone(window).acquire_owned();
-                // The window is never closed, but the client may leave while its queue is full.
-                let place = tokio::select! {
-                    place = place => place.map_err(|_| SendFailure::Closed)?,
-                    () = tx.closed() => return Err(SendFailure::Closed),
-                };
-                let frame = OutboundFrame::Snapshot(json, Arc::new(place));
-                tx.send(frame).await.map_err(|_| SendFailure::Closed)
-            }
-            ClientSender::Typed(_) => self.send_json(json).await,
+            ClientSender::Raw(tx) => tx.send_bulk(OutboundFrame::Frame(frame)).await,
+            ClientSender::Typed(tx) => tx.send(frame).await.map_err(|_| SendFailure::Closed),
         }
     }
 
-    fn free_slots(&self) -> usize {
+    /// Sends a frame of a snapshot or backlog once the client has read enough of the ones before
+    /// it. A snapshot also stays within `snapshot_window`.
+    async fn send_streamed(
+        &self,
+        json: Utf8Bytes,
+        snapshot_window: Option<&Arc<Semaphore>>,
+    ) -> Result<(), SendFailure> {
         match self {
-            ClientSender::Raw(tx) => tx.capacity(),
-            ClientSender::Typed(tx) => tx.capacity(),
+            ClientSender::Raw(tx) => tx.send_streamed(json, snapshot_window).await,
+            ClientSender::Typed(_) => self.send_frame(decode_own_frame(&json)).await,
+        }
+    }
+
+    /// [`Self::send_streamed`] without waiting.
+    fn try_send_streamed(&self, json: &Utf8Bytes) -> Result<(), SendFailure> {
+        match self {
+            ClientSender::Raw(tx) => tx.try_send_streamed(json.clone()),
+            ClientSender::Typed(_) => self.try_send_json(json),
+        }
+    }
+
+    /// Whether `backlog` frames and a `CaughtUp` can be queued at once.
+    fn has_room_to_attach(&self, backlog: usize) -> bool {
+        match self {
+            ClientSender::Raw(tx) => tx.has_room_for(backlog),
+            ClientSender::Typed(tx) => backlog < tx.capacity(),
         }
     }
 
     /// Waits until the client has read enough for one more frame to fit.
     async fn wait_for_free_slot(&self) -> Result<(), SendFailure> {
-        let free = match self {
-            ClientSender::Raw(tx) => tx.reserve().await.is_ok(),
-            ClientSender::Typed(tx) => tx.reserve().await.is_ok(),
-        };
-        free.then_some(()).ok_or(SendFailure::Closed)
+        match self {
+            ClientSender::Raw(tx) => tx.wait_for_free_slot().await,
+            ClientSender::Typed(tx) => tx
+                .reserve()
+                .await
+                .map(|_| ())
+                .map_err(|_| SendFailure::Closed),
+        }
     }
 }
 
@@ -271,7 +243,17 @@ struct ClientHandle {
     granted: HashSet<SliceId>,
     subscribed: HashSet<SliceId>,
     tx: ClientSender,
+    /// The last queued `Ready`, if later grants may be added to it instead of queuing another.
+    unsent_ready: Option<UnsentReady>,
     protocol_version: u32,
+}
+
+impl Drop for ClientHandle {
+    fn drop(&mut self) {
+        if let ClientSender::Raw(tx) = &self.tx {
+            tx.stop_streams();
+        }
+    }
 }
 
 struct HubState {
@@ -346,7 +328,11 @@ impl HubState {
     ) {
         self.add_subscription(client_id, slice);
         for tx in backlog {
-            if !self.try_send_json(counters, client_id, &tx.json) {
+            let Some(handle) = self.clients.get(client_id) else {
+                return;
+            };
+            let result = handle.tx.try_send_streamed(&tx.json);
+            if !self.settle_send(counters, client_id, result) {
                 return;
             }
         }
@@ -382,9 +368,13 @@ impl HubState {
     /// Sends `frame` to `client_id` without blocking. If the client's bounded channel is full or
     /// closed, removes the client immediately so a slow consumer never causes unbounded buffering.
     fn try_send(&mut self, counters: &HubCounters, client_id: &str, frame: ServerFrame) -> bool {
-        let Some(handle) = self.clients.get(client_id) else {
+        let Some(handle) = self.clients.get_mut(client_id) else {
             return false;
         };
+        if matches!(frame, ServerFrame::SliceRevoked { .. }) {
+            // A later grant has to reach the client after the revocation.
+            handle.unsent_ready = None;
+        }
         let result = handle.tx.try_send_frame(frame);
         self.settle_send(counters, client_id, result)
     }
@@ -420,6 +410,60 @@ impl HubState {
         }
         self.remove_client(client_id);
         false
+    }
+
+    /// Grants `slices` to `client_id` and tells it, if any are new. Returns whether the client is
+    /// connected.
+    ///
+    /// Grants made while a `Ready` still waits in the queue are added to it, so opening many
+    /// channels during a long sync queues one frame rather than one each.
+    fn grant(
+        &mut self,
+        counters: &HubCounters,
+        client_id: &str,
+        slices: &[SliceId],
+        expires_at_ms: u64,
+    ) -> bool {
+        let Some(handle) = self.clients.get_mut(client_id) else {
+            return false;
+        };
+        let mut added = false;
+        for slice in slices {
+            added |= handle.granted.insert(slice.clone());
+        }
+        if !added {
+            return true;
+        }
+        let mut slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
+        slices_granted.sort();
+        let mut ready = ServerFrame::Ready {
+            slices_granted,
+            expires_at_ms,
+        };
+        if let Some(unsent) = &handle.unsent_ready {
+            match replace_unsent_ready(unsent, ready) {
+                Ok(()) => return true,
+                Err(frame) => ready = frame,
+            }
+        }
+        let result = match &handle.tx {
+            ClientSender::Raw(tx) => tx
+                .try_send_ready(ready)
+                .map(|unsent| handle.unsent_ready = Some(unsent)),
+            ClientSender::Typed(_) => handle.tx.try_send_frame(ready),
+        };
+        self.settle_send(counters, client_id, result);
+        true
+    }
+
+    /// Removes `slice` from what `client_id` may read, before it is told.
+    fn withdraw(&mut self, client_id: &str, slice: &SliceId) {
+        if let Some(handle) = self.clients.get_mut(client_id) {
+            handle.granted.remove(slice);
+            // A later grant has to reach the client after the revocation.
+            handle.unsent_ready = None;
+        }
+        self.remove_subscription(client_id, slice);
     }
 
     /// Sends one pre-encoded transaction to every subscriber of its slice and records it in the
@@ -718,6 +762,10 @@ impl AsyncSyncHub {
                 .counters
                 .slow_consumers_evicted_total
                 .load(Ordering::Relaxed),
+            channel_messages_refused_total: self
+                .counters
+                .channel_messages_refused_total
+                .load(Ordering::Relaxed),
             snapshots_served_total: self
                 .counters
                 .snapshots_served_total
@@ -794,6 +842,9 @@ impl AsyncSyncHub {
                 granted: granted_set,
                 subscribed: HashSet::new(),
                 tx: sender,
+                // The client reads its authorization mode from the first `Ready`, so grants are
+                // never added to that one.
+                unsent_ready: None,
                 protocol_version,
             },
         );
@@ -842,8 +893,8 @@ impl AsyncSyncHub {
         protocol_version: u32,
     ) -> RawClientConnection {
         let client_id = client_id.into();
-        let (tx, rx) = mpsc::channel(self.config.client_queue_capacity);
-        let weak_tx = tx.downgrade();
+        let (tx, rx) = outbound_queue(self.config.client_queue_capacity);
+        let channel_tx = tx.channel_sender();
         let connection_id = self.connect_client_inner(
             &client_id,
             granted,
@@ -855,7 +906,7 @@ impl AsyncSyncHub {
         RawClientConnection {
             client_id,
             connection_id,
-            tx: weak_tx,
+            channel_tx,
             rx,
         }
     }
@@ -955,11 +1006,16 @@ impl AsyncSyncHub {
             .map(|h| h.connection_id == connection_id)
             .unwrap_or(false);
         if matches {
-            state.remove_client(client_id);
-            self.counters
-                .slow_consumers_evicted_total
-                .fetch_add(1, Ordering::Relaxed);
+            state.settle_send(&self.counters, client_id, Err(SendFailure::Full));
         }
+    }
+
+    /// Counts a channel message that found its client's channel queue full.
+    #[cfg(feature = "channels")]
+    pub(crate) fn count_refused_channel_message(&self) {
+        self.counters
+            .channel_messages_refused_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Unsubscribes `client_id` from the given slices.
@@ -1035,28 +1091,7 @@ impl AsyncSyncHub {
             return true;
         }
         let mut state = self.state.write().expect("hub state lock poisoned");
-        let Some(handle) = state.clients.get_mut(client_id) else {
-            return false;
-        };
-        let mut added = false;
-        for slice in slices {
-            if handle.granted.insert(slice.clone()) {
-                added = true;
-            }
-        }
-        if added {
-            let mut slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
-            slices_granted.sort();
-            state.try_send(
-                &self.counters,
-                client_id,
-                ServerFrame::Ready {
-                    slices_granted,
-                    expires_at_ms,
-                },
-            );
-        }
-        true
+        state.grant(&self.counters, client_id, slices, expires_at_ms)
     }
 
     /// Atomically grants `slices` to `client_id` only if `revocation_epoch` still equals
@@ -1076,28 +1111,7 @@ impl AsyncSyncHub {
         if slices.is_empty() {
             return Some(true);
         }
-        let Some(handle) = state.clients.get_mut(client_id) else {
-            return Some(false);
-        };
-        let mut added = false;
-        for slice in slices {
-            if handle.granted.insert(slice.clone()) {
-                added = true;
-            }
-        }
-        if added {
-            let mut slices_granted: Vec<SliceId> = handle.granted.iter().cloned().collect();
-            slices_granted.sort();
-            state.try_send(
-                &self.counters,
-                client_id,
-                ServerFrame::Ready {
-                    slices_granted,
-                    expires_at_ms,
-                },
-            );
-        }
-        Some(true)
+        Some(state.grant(&self.counters, client_id, slices, expires_at_ms))
     }
 
     /// Monotonic counter incremented on every revocation call, used by callers that perform async
@@ -1112,11 +1126,10 @@ impl AsyncSyncHub {
         self.counters
             .revocation_epoch
             .fetch_add(1, Ordering::Release);
-        let Some(handle) = state.clients.get_mut(client_id) else {
+        if !state.clients.contains_key(client_id) {
             return false;
-        };
-        handle.granted.remove(slice);
-        state.remove_subscription(client_id, slice);
+        }
+        state.withdraw(client_id, slice);
         state.try_send(
             &self.counters,
             client_id,
@@ -1150,10 +1163,7 @@ impl AsyncSyncHub {
 
         let json = encode_frame(&BorrowedServerFrame::SliceRevoked { slice });
         for cid in &targets {
-            if let Some(handle) = state.clients.get_mut(cid) {
-                handle.granted.remove(slice);
-            }
-            state.remove_subscription(cid, slice);
+            state.withdraw(cid, slice);
             state.try_send_json(&self.counters, cid, &json);
         }
 
@@ -1313,7 +1323,7 @@ impl AsyncSyncHub {
             }
             let mark_parts = client.protocol_version >= SNAPSHOT_PART_PROTOCOL_VERSION;
             for frame in snapshot_frames(slice, &part, self.config.snapshot_chunk_size, mark_parts) {
-                let sending = client.tx.send_snapshot_json(frame, &window);
+                let sending = client.tx.send_streamed(frame, Some(&window));
                 if !self.stream_frame(client, sending).await {
                     return;
                 }
@@ -1384,7 +1394,7 @@ impl AsyncSyncHub {
                 let recent = state.history.since(slice, cursor);
                 // Attach only if the backlog and `CaughtUp` both fit in the queue.
                 if let Some(backlog) = &recent {
-                    if backlog.len() < client.tx.free_slots() {
+                    if client.tx.has_room_to_attach(backlog.len()) {
                         state.finish_subscribe(&self.counters, client.client_id, slice, backlog);
                         return CatchUpOutcome::Finished;
                     }
@@ -1427,7 +1437,7 @@ impl AsyncSyncHub {
 
             for tx in backlog {
                 cursor = cursor.max(tx.cursor);
-                if !self.stream_frame(client, client.tx.send_json(tx.json)).await {
+                if !self.stream_frame(client, client.tx.send_streamed(tx.json, None)).await {
                     return CatchUpOutcome::Finished;
                 }
             }
@@ -1937,7 +1947,7 @@ mod tests {
         .await;
 
         let begin = match conn.rx.recv().await {
-            Some(OutboundFrame::Snapshot(raw, _)) => {
+            Some(OutboundFrame::Streamed(raw, _)) => {
                 warpsync_protocol::deserialize_server_frame(&raw).unwrap()
             }
             other => panic!("expected SnapshotBegin, got {other:?}"),
@@ -1955,7 +1965,7 @@ mod tests {
         let mut chunk_count = 0usize;
         let end_frame = loop {
             match conn.rx.recv().await {
-                Some(OutboundFrame::Snapshot(raw, _)) => {
+                Some(OutboundFrame::Streamed(raw, _)) => {
                     match warpsync_protocol::deserialize_server_frame(&raw).unwrap() {
                         ServerFrame::SnapshotChunk {
                             slice: s,
@@ -1971,7 +1981,7 @@ mod tests {
                         other => panic!("unexpected snapshot frame: {other:?}"),
                     }
                 }
-                other => panic!("expected OutboundFrame::Snapshot, got {other:?}"),
+                other => panic!("expected OutboundFrame::Streamed, got {other:?}"),
             }
         };
         assert_eq!(chunk_count, 3);
@@ -3063,7 +3073,7 @@ mod tests {
         while let Ok(frame) = conn.rx.try_recv() {
             let frame = match frame {
                 OutboundFrame::Frame(frame) => frame,
-                OutboundFrame::RawJson(json) | OutboundFrame::Snapshot(json, _) => {
+                OutboundFrame::RawJson(json) | OutboundFrame::Streamed(json, _) => {
                     deserialize_server_frame(&json).unwrap()
                 }
                 OutboundFrame::Binary(_) => panic!("unexpected binary frame"),
@@ -3098,7 +3108,7 @@ mod tests {
         std::iter::from_fn(|| conn.rx.try_recv().ok())
             .map(|frame| match frame {
                 OutboundFrame::Frame(frame) => frame,
-                OutboundFrame::RawJson(json) | OutboundFrame::Snapshot(json, _) => {
+                OutboundFrame::RawJson(json) | OutboundFrame::Streamed(json, _) => {
                     deserialize_server_frame(&json).unwrap()
                 }
                 OutboundFrame::Binary(_) => panic!("unexpected binary frame"),
@@ -3269,5 +3279,115 @@ mod tests {
         assert_eq!(split(&[]), Vec::<usize>::new());
         assert_eq!(split(&[1, 1, 1, 1]), [3, 1]);
         assert_eq!(split(&[60, 60, 1, 500, 1]), [2, 2, 1]);
+    }
+
+    fn frame_of(frame: OutboundFrame) -> ServerFrame {
+        match frame {
+            OutboundFrame::Frame(frame) => frame,
+            OutboundFrame::RawJson(json) | OutboundFrame::Streamed(json, _) => {
+                deserialize_server_frame(&json).unwrap()
+            }
+            OutboundFrame::Binary(_) => panic!("unexpected binary frame"),
+        }
+    }
+
+    #[tokio::test]
+    async fn grants_share_a_queued_ready_but_never_pass_a_revocation() {
+        let source = Arc::new(SyncSourceAdapter::new(InMemoryOutbox::new()));
+        let hub = AsyncSyncHub::new(source, HubConfig { client_queue_capacity: 8, ..Default::default() });
+        let mut conn = hub.connect_client_raw("c", vec![], u64::MAX, PROTOCOL_VERSION);
+        let slice = |n: usize| SliceId::new(format!("doc:{n:03}"));
+
+        for n in 0..100 {
+            assert!(hub.grant_slices("c", &[slice(n)], u64::MAX));
+        }
+        hub.revoke_slice("c", &slice(0));
+        hub.grant_slices("c", &[slice(0)], u64::MAX);
+        // A resumed slice that is denied is revoked without having been granted.
+        hub.send_frame("c", ServerFrame::SliceRevoked { slice: slice(200) });
+        hub.grant_slices("c", &[slice(200)], u64::MAX);
+
+        // `Some(n)` is a `Ready` with n slices, `None` a revocation. The first one tells the client
+        // how it is authorized, so it stays as it was.
+        let mut order = Vec::new();
+        while let Ok(frame) = conn.rx.try_recv() {
+            order.push(match frame_of(frame) {
+                ServerFrame::Ready { slices_granted, .. } => Some(slices_granted.len()),
+                ServerFrame::SliceRevoked { .. } => None,
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        assert_eq!(order, [Some(0), Some(100), None, Some(100), None, Some(101)]);
+        // Once written, a `Ready` can't change, so the next grant sends another.
+        hub.grant_slices("c", &[slice(300)], u64::MAX);
+        assert_eq!(conn.rx.len(), 1);
+    }
+
+    /// A client that reads nothing while a long backlog streams to it still gets live
+    /// transactions and channel replies, in time and in order.
+    #[tokio::test]
+    async fn a_streaming_backlog_leaves_room_for_live_and_channel_frames() {
+        let (old, live) = (SliceId::new("workspace:old"), SliceId::new("workspace:live"));
+        let mut outbox = InMemoryOutbox::new();
+        let commit = |outbox: &mut InMemoryOutbox, slice: &SliceId, n: usize| {
+            let tx = outbox.begin_tx(slice.clone(), None);
+            let id = format!("t{n}");
+            let row = make_row(&id);
+            outbox.commit_tx(tx, vec![RowOp::Upsert { table: "tasks".into(), id, row }]);
+        };
+        for n in 0..200 {
+            commit(&mut outbox, &old, n);
+        }
+        let adapter = Arc::new(SyncSourceAdapter::new(outbox));
+        let hub = Arc::new(AsyncSyncHub::new(
+            adapter.clone(),
+            HubConfig { client_queue_capacity: 32, ..Default::default() },
+        ));
+        let mut conn =
+            hub.connect_client_raw("c", vec![old.clone(), live.clone()], u64::MAX, PROTOCOL_VERSION);
+        hub.subscribe("c", vec![SliceSubscription::new(live.clone(), None)]).await;
+        while conn.rx.try_recv().is_ok() {}
+
+        let streaming = tokio::spawn({
+            let (hub, old) = (hub.clone(), old.clone());
+            async move { hub.subscribe("c", vec![SliceSubscription::new(old, Some(1))]).await }
+        });
+        while conn.rx.len() < 24 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for n in 0..5 {
+            commit(&mut adapter.write(), &live, n);
+        }
+        hub.pump_once().await.unwrap();
+        for n in 0..5 {
+            let joined = ServerFrame::ChannelJoined {
+                channel: format!("doc:{n}"),
+                channel_id: n,
+                meta: None,
+            };
+            assert!(hub.send_frame("c", joined));
+        }
+        assert_eq!(hub.metrics().slow_consumers_evicted_total, 0);
+
+        let (mut before_joins, mut joined, mut old_cursors, mut live_txs) = (0, 0, vec![], 0);
+        loop {
+            match frame_of(conn.rx.recv().await.unwrap()) {
+                ServerFrame::ChannelJoined { channel_id, .. } => {
+                    assert_eq!(channel_id, joined);
+                    joined += 1;
+                }
+                ServerFrame::Tx(tx) if tx.slice == live => live_txs += 1,
+                ServerFrame::Tx(tx) => {
+                    before_joins += usize::from(joined < 5);
+                    old_cursors.push(tx.cursor);
+                }
+                ServerFrame::CaughtUp { .. } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        streaming.await.unwrap();
+        assert!(before_joins <= 1, "{before_joins} backlog frames went before the joins");
+        assert_eq!((joined, live_txs, old_cursors.len()), (5, 5, 199));
+        assert!(old_cursors.is_sorted());
     }
 }

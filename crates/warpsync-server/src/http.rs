@@ -1,5 +1,8 @@
 use crate::auth::{AuthError, SliceAuthorizer, TokenVerifier};
-use crate::hub::{AsyncSyncHub, OutboundFrame};
+use crate::hub::AsyncSyncHub;
+#[cfg(feature = "channels")]
+use crate::outbound::{ChannelSender, SendFailure};
+use crate::outbound::OutboundFrame;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 #[cfg(feature = "channels")]
 use axum::extract::Request;
@@ -21,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(feature = "channels")]
 use tokio::sync::mpsc;
 #[cfg(feature = "yjs")]
 use tokio::sync::Semaphore;
@@ -30,7 +32,7 @@ use tokio::task::AbortHandle;
 #[cfg(feature = "channels")]
 use warpsync_channels::{ChannelHub, PeerSink};
 use warpsync_protocol::{
-    ClientFrame, ServerFrame, SliceId, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ClientFrame, ServerFrame, SliceId, SliceSubscription, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 #[cfg(feature = "yjs")]
 use warpsync_protocol::{ChannelDigest, ChannelSyncBinaryFrame};
@@ -142,7 +144,7 @@ struct AppState {
 
 #[cfg(feature = "channels")]
 struct WsPeerSink {
-    tx: mpsc::WeakSender<OutboundFrame>,
+    tx: ChannelSender,
     hub: Arc<AsyncSyncHub>,
     client_id: String,
     connection_id: u64,
@@ -151,15 +153,19 @@ struct WsPeerSink {
 #[cfg(feature = "channels")]
 impl PeerSink for WsPeerSink {
     fn try_send_binary(&self, frame: Bytes) -> bool {
-        self.tx
-            .upgrade()
-            .is_some_and(|tx| tx.try_send(OutboundFrame::Binary(frame)).is_ok())
+        let sent = self.tx.try_send(OutboundFrame::Binary(frame));
+        if sent == Err(SendFailure::Full) {
+            self.hub.count_refused_channel_message();
+        }
+        sent.is_ok()
     }
 
     fn try_send_frame(&self, frame: ServerFrame) -> bool {
-        self.tx
-            .upgrade()
-            .is_some_and(|tx| tx.try_send(OutboundFrame::Frame(frame)).is_ok())
+        let sent = self.tx.try_send(OutboundFrame::Frame(frame));
+        if sent == Err(SendFailure::Full) {
+            self.disconnect();
+        }
+        sent.is_ok()
     }
 
     fn disconnect(&self) {
@@ -677,6 +683,13 @@ enum InboundFrame {
     Binary(Bytes),
 }
 
+/// A request about table sync. These are handled in the order they arrive, but apart from channel
+/// frames, because a subscribe lasts until the client has read most of what it asked for.
+enum SyncRequest {
+    Subscribe(Vec<SliceSubscription>),
+    Unsubscribe(Vec<SliceId>),
+}
+
 struct DisconnectGuard {
     hub: Arc<AsyncSyncHub>,
     client_id: String,
@@ -793,7 +806,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     #[cfg(feature = "channels")]
     let mut conn_channels = state.channels.as_ref().map(|ch| {
         let peer: Arc<dyn PeerSink> = Arc::new(WsPeerSink {
-            tx: conn.tx.clone(),
+            tx: conn.channel_tx.clone(),
             hub: Arc::clone(&state.hub),
             client_id: client_id.clone(),
             connection_id: conn.connection_id,
@@ -809,7 +822,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     // 3. Run the outbound writer concurrently with inbound frame handling so snapshots larger
     //    than `client_queue_capacity` stream smoothly with backpressure instead of blocking
     //    their own reader loop.
-    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Message>(16);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
     let mut outbound_rx = conn.rx;
     let expires_at_ms = claims.expires_at_ms;
 
@@ -895,7 +908,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     // Read the socket apart from handling its frames, so a ping is answered while a long
     // subscribe is still running. Otherwise the client would time out and start the subscribe
     // again.
-    let (inbound_tx, mut inbound_rx) = tokio::sync::mpsc::channel(INBOUND_QUEUE_FRAMES);
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(INBOUND_QUEUE_FRAMES);
     let pong_tx = ctrl_tx.clone();
     let socket_reader_fut = async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
@@ -913,90 +926,38 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         // Dropping `inbound_tx` lets the handler finish the frames already received, then stop.
     };
 
+    let (sync_tx, mut sync_rx) = mpsc::channel(INBOUND_QUEUE_FRAMES);
+    let sync_fut = async {
+        while let Some(request) = sync_rx.recv().await {
+            match request {
+                SyncRequest::Subscribe(slices) => {
+                    serve_subscribe(&state, &claims.subject, &client_id, expires_at_ms, slices)
+                        .await;
+                }
+                SyncRequest::Unsubscribe(slices) => state.hub.unsubscribe(&client_id, &slices),
+            }
+        }
+    };
+
     let handler_fut = async {
+        // Dropped with this block, which lets `sync_fut` finish.
+        let sync_tx = sync_tx;
         while let Some(frame) = inbound_rx.recv().await {
+            if !conn.channel_tx.wait_for_room().await {
+                break;
+            }
             match frame {
                 InboundFrame::Text(text) => {
                     match serde_json::from_str::<ClientFrame>(text.as_str()) {
                         Ok(ClientFrame::Subscribe { slices }) => {
-                            if slices.is_empty() {
-                                continue;
-                            }
-                            let Some(ref authorizer) = state.slice_authorizer else {
-                                state.hub.subscribe(&client_id, slices).await;
-                                continue;
-                            };
-                            let Some(already_granted_mask) =
-                                state.hub.all_slices_granted(&client_id, &slices)
-                            else {
-                                state.hub.subscribe(&client_id, slices).await;
-                                continue;
-                            };
-
-                            let mut unique_to_check: Vec<SliceId> = Vec::new();
-                            let mut seen_to_check: HashSet<&SliceId> = HashSet::new();
-                            for (sub, &granted) in slices.iter().zip(&already_granted_mask) {
-                                if !granted && seen_to_check.insert(&sub.slice) {
-                                    unique_to_check.push(sub.slice.clone());
-                                }
-                            }
-                            drop(seen_to_check);
-
-                            let auth_map = authorize_and_grant_guarded(
-                                &state.hub,
-                                authorizer,
-                                &claims.subject,
-                                &client_id,
-                                expires_at_ms,
-                                unique_to_check,
-                            )
-                            .await;
-
-                            let mut allowed_subs = Vec::with_capacity(slices.len());
-                            let mut direct_frames: Vec<ServerFrame> = Vec::new();
-
-                            for (sub, already_granted) in
-                                slices.into_iter().zip(already_granted_mask)
-                            {
-                                if already_granted {
-                                    allowed_subs.push(sub);
-                                    continue;
-                                }
-                                match auth_map.get(&sub.slice) {
-                                    Some(SliceAuthOutcome::Granted) | None => {
-                                        allowed_subs.push(sub);
-                                    }
-                                    Some(SliceAuthOutcome::Denied) => {
-                                        if sub.resumes() {
-                                            direct_frames.push(ServerFrame::SliceRevoked {
-                                                slice: sub.slice,
-                                            });
-                                        } else {
-                                            allowed_subs.push(sub);
-                                        }
-                                    }
-                                    Some(SliceAuthOutcome::Error(err)) => {
-                                        direct_frames.push(ServerFrame::Error {
-                                            code: "auth_error".into(),
-                                            message: format!(
-                                                "authorization failed for slice {:?}: {err}",
-                                                sub.slice
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-
-                            for frame in direct_frames {
-                                state.hub.send_frame(&client_id, frame);
-                            }
-
-                            if !allowed_subs.is_empty() {
-                                state.hub.subscribe(&client_id, allowed_subs).await;
+                            if sync_tx.send(SyncRequest::Subscribe(slices)).await.is_err() {
+                                break;
                             }
                         }
                         Ok(ClientFrame::Unsubscribe { slices }) => {
-                            state.hub.unsubscribe(&client_id, &slices);
+                            if sync_tx.send(SyncRequest::Unsubscribe(slices)).await.is_err() {
+                                break;
+                            }
                         }
                         Ok(ClientFrame::ChannelJoin { channel, meta }) => {
                             #[cfg(feature = "channels")]
@@ -1863,12 +1824,98 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
 
     tokio::select! {
         _ = writer_fut => {}
-        _ = async { tokio::join!(socket_reader_fut, handler_fut) } => {}
+        _ = async { tokio::join!(socket_reader_fut, handler_fut, sync_fut) } => {}
+    }
+}
+
+/// Handles one `Subscribe`: authorizes the slices that need it, then streams them.
+async fn serve_subscribe(
+    state: &AppState,
+    subject: &str,
+    client_id: &str,
+    expires_at_ms: u64,
+    slices: Vec<SliceSubscription>,
+) {
+    let hub = &state.hub;
+    if slices.is_empty() {
+        return;
+    }
+    let Some(ref authorizer) = state.slice_authorizer else {
+        hub.subscribe(client_id, slices).await;
+        return;
+    };
+    let Some(already_granted_mask) =
+        hub.all_slices_granted(client_id, &slices)
+    else {
+        hub.subscribe(client_id, slices).await;
+        return;
+    };
+
+    let mut unique_to_check: Vec<SliceId> = Vec::new();
+    let mut seen_to_check: HashSet<&SliceId> = HashSet::new();
+    for (sub, &granted) in slices.iter().zip(&already_granted_mask) {
+        if !granted && seen_to_check.insert(&sub.slice) {
+            unique_to_check.push(sub.slice.clone());
+        }
+    }
+    drop(seen_to_check);
+
+    let auth_map = authorize_and_grant_guarded(
+        hub,
+        authorizer,
+        subject,
+        client_id,
+        expires_at_ms,
+        unique_to_check,
+    )
+    .await;
+
+    let mut allowed_subs = Vec::with_capacity(slices.len());
+    let mut direct_frames: Vec<ServerFrame> = Vec::new();
+
+    for (sub, already_granted) in
+        slices.into_iter().zip(already_granted_mask)
+    {
+        if already_granted {
+            allowed_subs.push(sub);
+            continue;
+        }
+        match auth_map.get(&sub.slice) {
+            Some(SliceAuthOutcome::Granted) | None => {
+                allowed_subs.push(sub);
+            }
+            Some(SliceAuthOutcome::Denied) => {
+                if sub.resumes() {
+                    direct_frames.push(ServerFrame::SliceRevoked {
+                        slice: sub.slice,
+                    });
+                } else {
+                    allowed_subs.push(sub);
+                }
+            }
+            Some(SliceAuthOutcome::Error(err)) => {
+                direct_frames.push(ServerFrame::Error {
+                    code: "auth_error".into(),
+                    message: format!(
+                        "authorization failed for slice {:?}: {err}",
+                        sub.slice
+                    ),
+                });
+            }
+        }
+    }
+
+    for frame in direct_frames {
+        hub.send_frame(client_id, frame);
+    }
+
+    if !allowed_subs.is_empty() {
+        hub.subscribe(client_id, allowed_subs).await;
     }
 }
 
 async fn send_ctrl_frame(
-    ctrl_tx: &tokio::sync::mpsc::Sender<Message>,
+    ctrl_tx: &mpsc::Sender<Message>,
     frame: &ServerFrame,
 ) -> Result<(), ()> {
     let text = serde_json::to_string(frame).map_err(|_| ())?;
@@ -1954,7 +2001,7 @@ async fn read_hello(
 
 fn outbound_to_ws_message(frame: OutboundFrame) -> Option<Message> {
     match frame {
-        OutboundFrame::RawJson(raw) | OutboundFrame::Snapshot(raw, _) => Some(Message::Text(raw)),
+        OutboundFrame::RawJson(raw) | OutboundFrame::Streamed(raw, _) => Some(Message::Text(raw)),
         OutboundFrame::Frame(f) => serde_json::to_string(&f).ok().map(|s| Message::Text(s.into())),
         OutboundFrame::Binary(bin) => Some(Message::Binary(bin)),
     }
@@ -1991,3 +2038,44 @@ fn next_expiry_sleep(expires_at_ms: u64) -> Duration {
     Duration::from_millis(remaining.min(MAX_EXPIRY_SLEEP_CHUNK_MS))
 }
 
+#[cfg(all(test, feature = "channels"))]
+mod tests {
+    use super::*;
+    use crate::{HubConfig, InMemorySourceAdapter};
+    use warpsync_core::InMemoryOutbox;
+
+    #[tokio::test]
+    async fn a_full_channel_queue_skips_messages_but_closes_on_control_frames() {
+        let source = Arc::new(InMemorySourceAdapter::new(InMemoryOutbox::new()));
+        let config = HubConfig { client_queue_capacity: 16, ..Default::default() };
+        let hub = Arc::new(AsyncSyncHub::new(source, config));
+        let mut conn = hub.connect_client_raw("c", vec![], u64::MAX, PROTOCOL_VERSION);
+        let sink = WsPeerSink {
+            tx: conn.channel_tx.clone(),
+            hub: Arc::clone(&hub),
+            client_id: "c".into(),
+            connection_id: conn.connection_id,
+        };
+        for _ in 0..16 {
+            assert!(sink.try_send_binary(Bytes::from_static(b"presence")));
+        }
+        assert!(!sink.try_send_binary(Bytes::from_static(b"presence")));
+        assert_eq!(hub.connected_client_count(), 1);
+        assert_eq!(hub.metrics().channel_messages_refused_total, 1);
+
+        let revoked = ServerFrame::ChannelRevoked {
+            channel: "doc:1".into(),
+            channel_id: 1,
+            reason: None,
+        };
+        assert!(!sink.try_send_frame(revoked));
+        assert_eq!(hub.connected_client_count(), 0);
+        assert_eq!(hub.metrics().slow_consumers_evicted_total, 1);
+        // `Ready` and the messages still go out, then the connection closes.
+        let mut left = 0;
+        while conn.rx.recv().await.is_some() {
+            left += 1;
+        }
+        assert_eq!(left, 17);
+    }
+}

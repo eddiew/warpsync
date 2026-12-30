@@ -360,11 +360,14 @@ impl ConnectionChannels {
                 .map(|a| a.session.is_active())
                 .unwrap_or(false);
             if still_active {
-                self.peer.try_send_frame(ServerFrame::ChannelJoined {
+                let joined = ServerFrame::ChannelJoined {
                     channel,
                     channel_id: existing_id,
                     meta: None,
-                });
+                };
+                if !self.peer.try_send_frame(joined) {
+                    self.peer.disconnect();
+                }
                 return Ok(());
             }
             // Previous session was revoked server-side; evict stale table entry before rejoining.
@@ -406,13 +409,19 @@ impl ConnectionChannels {
         );
         self.hub.counters.joins_total.fetch_add(1, Ordering::Relaxed);
 
-        self.peer.try_send_frame(ServerFrame::ChannelJoined {
+        let joined = ServerFrame::ChannelJoined {
             channel,
             channel_id,
             meta: accepted.meta,
-        });
-        for frame in accepted.initial_frames {
-            self.peer.try_send_binary(frame);
+        };
+        let sent = self.peer.try_send_frame(joined)
+            && accepted
+                .initial_frames
+                .into_iter()
+                .all(|frame| self.peer.try_send_binary(frame));
+        if !sent {
+            // Without the whole reply the client would wait for it on an open connection.
+            self.peer.disconnect();
         }
         Ok(())
     }
