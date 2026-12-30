@@ -3993,3 +3993,61 @@ fn a_slice_catching_up_does_not_replace_rows_another_slice_has_newer() {
         assert_eq!(count(&store, "tasks"), 0);
     }
 }
+
+#[test]
+fn apply_grants_is_additive_preserves_existing_slices_and_replays_pending() {
+    let mut store = SqliteClientStore::open_in_memory(basic_schema()).unwrap();
+    let s1 = SliceId::new("space:s1");
+    let s2 = SliceId::new("space:s2");
+    let s3 = SliceId::new("space:s3");
+
+    store.apply_grants(vec![s1.clone(), s2.clone()]).unwrap();
+    store
+        .apply_frames_batch(snapshot_frames(
+            "space:s1",
+            10,
+            "tasks",
+            vec![("t1", row(&[("title", json!("Task 1")), ("counter", json!(1))]))],
+            vec![],
+        ))
+        .unwrap();
+    store
+        .apply_frames_batch(snapshot_frames(
+            "space:s2",
+            20,
+            "tasks",
+            vec![("t2", row(&[("title", json!("Task 2")), ("counter", json!(2))]))],
+            vec![],
+        ))
+        .unwrap();
+
+    // Granting a strict subset is a no-op and preserves all other slices' rows and cursors.
+    let noop = store.apply_grants(vec![s1.clone()]).unwrap();
+    assert!(!noop.changed);
+    assert!(noop.dirty_tables.is_empty());
+    assert_eq!(store.cursor(&s1).unwrap(), Some(10));
+    assert_eq!(store.cursor(&s2).unwrap(), Some(20));
+    assert_eq!(count(&store, "tasks"), 2);
+
+    // Queue an optimistic mutation for a not-yet-active slice `s3`, then activate `s3` additively.
+    store
+        .mutate_optimistic(
+            RequestId::new("req-s3"),
+            s3.clone(),
+            vec![RowOp::Upsert {
+                table: "tasks".into(),
+                id: "t3".into(),
+                row: row(&[("title", json!("Pending Task 3")), ("counter", json!(3))]),
+            }],
+        )
+        .unwrap();
+    assert_eq!(count(&store, "tasks"), 2);
+
+    let added = store.apply_grants(vec![s3.clone()]).unwrap();
+    assert!(added.changed);
+    assert!(added.dirty_tables.contains("tasks"));
+    assert_eq!(store.cursor(&s1).unwrap(), Some(10));
+    assert_eq!(store.cursor(&s2).unwrap(), Some(20));
+    assert_eq!(count(&store, "tasks"), 3);
+    assert_eq!(store.active_slices().unwrap().len(), 3);
+}

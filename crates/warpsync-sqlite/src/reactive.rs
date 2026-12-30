@@ -203,6 +203,17 @@ impl ReactiveSqliteClient {
         Ok(outcome)
     }
 
+    pub fn apply_grants(
+        &mut self,
+        slices_granted: Vec<SliceId>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        let outcome = self.store.apply_grants(slices_granted)?;
+        if !outcome.dirty_tables.is_empty() {
+            self.notify_dirty(&outcome.dirty_tables)?;
+        }
+        Ok(outcome)
+    }
+
     pub fn apply_frames_batch(
         &mut self,
         frames: Vec<ServerFrame>,

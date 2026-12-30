@@ -102,6 +102,7 @@ async fn join(ws: &mut Socket, n: usize) {
     send(ws, ClientFrame::ChannelJoin { channel: format!("doc:d{n}"), meta: None }).await;
 }
 
+#[derive(Debug)]
 enum Received {
     Frame(ServerFrame),
     Binary(ChannelId),
@@ -195,4 +196,71 @@ async fn joins_pass_a_large_backlog_and_nothing_is_lost() {
     // What the socket already held can't be overtaken.
     assert!(before_joins < TRANSACTIONS / 2, "joins waited for {before_joins} transactions");
     assert_eq!(hub.metrics().slow_consumers_evicted_total, 0);
+}
+
+/// Joining a binary channel in identity-JWT mode must not emit a partial `Ready` frame (which
+/// older clients treat as the full granted slice set and would wipe their cached table slices).
+#[tokio::test]
+async fn channel_join_in_identity_mode_does_not_emit_ready_and_respects_revocation() {
+    let (mut ws, hub) = connect(Arc::new(InMemorySourceAdapter::new(outbox(1)))).await;
+
+    // Consume initial handshake Ready (empty in identity mode).
+    match receive(&mut ws).await {
+        Received::Frame(ServerFrame::Ready { slices_granted, .. }) => {
+            assert!(slices_granted.is_empty());
+        }
+        other => panic!("expected initial empty Ready, got {other:?}"),
+    }
+
+    // Join a channel BEFORE sending any table-sync Subscribe.
+    join(&mut ws, 1).await;
+    let doc_slice = SliceId::new("doc:d1");
+
+    let mut joined = false;
+    let mut got_sync_binary = false;
+    while !joined || !got_sync_binary {
+        match receive(&mut ws).await {
+            Received::Frame(ServerFrame::ChannelJoined { channel, .. }) => {
+                assert_eq!(channel, "doc:d1");
+                joined = true;
+            }
+            Received::Binary(_) => {
+                got_sync_binary = true;
+            }
+            Received::Frame(ServerFrame::Ready { slices_granted, .. }) => {
+                panic!("ChannelJoin must not emit ServerFrame::Ready (got {slices_granted:?})");
+            }
+            Received::Frame(other) => panic!("unexpected frame during ChannelJoin: {other:?}"),
+        }
+    }
+
+    // Channel grant is tracked separately from table-sync `granted`.
+    assert!(hub.is_channel_slice_granted("c", &doc_slice));
+    assert!(!hub.is_slice_granted("c", &doc_slice));
+
+    // Revoking `doc:d1` clears the channel grant without emitting a spurious table `SliceRevoked`.
+    assert_eq!(hub.revoke_slice_all(&doc_slice), 0);
+    assert!(!hub.is_channel_slice_granted("c", &doc_slice));
+
+    // Subsequent table-sync Subscribe grants only `SLICE` (not `doc:d1`) and completes cleanly.
+    let slices = vec![SliceSubscription::new(SliceId::new(SLICE), None)];
+    send(&mut ws, ClientFrame::Subscribe { slices }).await;
+    let mut saw_table_ready = false;
+    loop {
+        match receive(&mut ws).await {
+            Received::Frame(ServerFrame::Ready { slices_granted, .. }) => {
+                assert_eq!(slices_granted, vec![SliceId::new(SLICE)]);
+                saw_table_ready = true;
+            }
+            Received::Frame(ServerFrame::CaughtUp { slice, .. }) => {
+                assert_eq!(slice, SliceId::new(SLICE));
+                break;
+            }
+            Received::Frame(ServerFrame::SliceRevoked { slice }) => {
+                panic!("unexpected table SliceRevoked for channel-only slice {slice:?}");
+            }
+            Received::Frame(_) | Received::Binary(_) => {}
+        }
+    }
+    assert!(saw_table_ready);
 }

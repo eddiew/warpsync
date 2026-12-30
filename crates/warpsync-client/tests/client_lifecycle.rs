@@ -3265,3 +3265,172 @@ async fn wait_for_requests_observes_snapshot_and_live_deltas() {
     assert!(matches!(closed_waiter.await.unwrap(), Err(ClientError::Closed)));
     server.shutdown(&["req-obs-client"]).await;
 }
+
+#[tokio::test]
+async fn identity_mode_warm_reconnect_preserves_unsubscribed_higher_slices_and_skips_resnapshot() {
+    struct AllowAll;
+    impl warpsync_server::SliceAuthorizer for AllowAll {
+        fn authorize<'a>(
+            &'a self,
+            _subject: &'a str,
+            _slice: &'a SliceId,
+        ) -> BoxFuture<'a, Result<bool, warpsync_server::AuthError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("identity_warm.sqlite");
+    let s_p0 = SliceId::new("workspace:p0");
+    let s_p1 = SliceId::new("workspace:p1");
+
+    let adapter = SyncSourceAdapter::in_memory();
+    adapter.write().commit_immediate(
+        s_p0.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t-p0".into(),
+            row: task_row("t-p0", "Pinned P0 task", false),
+        }],
+    );
+    adapter.write().commit_immediate(
+        s_p1.clone(),
+        None,
+        vec![RowOp::Upsert {
+            table: "tasks".into(),
+            id: "t-p1".into(),
+            row: task_row("t-p1", "Higher P1 task", false),
+        }],
+    );
+
+    let hub = Arc::new(AsyncSyncHub::new(
+        Arc::new(adapter.clone()),
+        HubConfig {
+            fallback_poll_interval: Duration::from_millis(50),
+            ..HubConfig::default()
+        },
+    ));
+    let (tailer_shutdown, tailer_rx) = watch::channel(false);
+    let tailer_handle = Arc::clone(&hub).spawn_tailer(tailer_rx);
+
+    let auth = Arc::new(Hs256JwtAuth::new(JWT_SECRET));
+    let router = warpsync_server::ServerBuilder::new(
+        Arc::clone(&hub),
+        auth.clone(),
+        ServerConfig::default(),
+    )
+    .with_slice_authorizer(Some(Arc::new(AllowAll)))
+    .build();
+
+    let listener = bind_with_retry("127.0.0.1:0".parse().unwrap()).await;
+    let addr = listener.local_addr().unwrap();
+    let (server_shutdown, mut server_rx) = watch::channel(false);
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = server_rx.wait_for(|&stop| stop).await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let ws_url = format!("ws://{addr}/sync/ws");
+    let token = auth
+        .sign_identity("user-identity", Duration::from_secs(300))
+        .unwrap();
+    let token_provider = Arc::new(StaticTokenProvider::new(token, vec![]));
+
+    let client = WarpSyncClient::open_local(LocalClientConfig {
+        db_path: Some(db_path),
+        schema: tasks_schema(),
+        slice_tables: std::collections::HashMap::new(),
+        read_pool_size: 2,
+        ..LocalClientConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // Session 1: connect with pinned P0, then subscribe P1 dynamically.
+    let mut cfg1 = SyncSessionConfig::new(ws_url.clone(), "identity-warm-client", token_provider.clone());
+    cfg1.initial_slices = vec![s_p0.clone()];
+    client.connect_sync(cfg1).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+
+    let p1_handle = client
+        .subscribe_slice(s_p1.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    client
+        .wait_for_slice(&s_p1, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(title_of(&client, "t-p0").await, json!("Pinned P0 task"));
+    assert_eq!(title_of(&client, "t-p1").await, json!("Higher P1 task"));
+    assert_eq!(hub.metrics().snapshots_served_total, 2);
+
+    // Drop the dynamic handle and disconnect (simulating app restart where P1 will be
+    // re-subscribed by a slice controller shortly after `connect_sync`).
+    drop(p1_handle);
+    client.disconnect_sync().await.unwrap();
+
+    // Session 2a: reconnect with NO initial_slices at all -> cached local rows must survive!
+    let cfg_empty = SyncSessionConfig::new(ws_url.clone(), "identity-warm-client", token_provider.clone());
+    client.connect_sync(cfg_empty).await.unwrap();
+    client.wait_synced(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(title_of(&client, "t-p0").await, json!("Pinned P0 task"));
+    assert_eq!(title_of(&client, "t-p1").await, json!("Higher P1 task"));
+    client.disconnect_sync().await.unwrap();
+
+    // Session 2b: reconnect with ONLY `s_p0` in `initial_slices` -> incremental Ready([s_p0])
+    // must NOT wipe `s_p1`'s rows or cursor!
+    let mut cfg2 = SyncSessionConfig::new(ws_url, "identity-warm-client", token_provider);
+    cfg2.initial_slices = vec![s_p0.clone()];
+    client.connect_sync(cfg2).await.unwrap();
+    client
+        .wait_for_slice(&s_p0, Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(title_of(&client, "t-p0").await, json!("Pinned P0 task"));
+    assert_eq!(title_of(&client, "t-p1").await, json!("Higher P1 task"));
+    assert!(client.cursor(&s_p1).await.unwrap().is_some());
+
+    // Now dynamically subscribe `s_p1`: it must catch up from its preserved cursor with ZERO
+    // extra snapshots served!
+    let _p1_handle_2 = client
+        .subscribe_slice(s_p1.clone(), SliceOptions::default())
+        .await
+        .unwrap();
+    client
+        .wait_for_slice(&s_p1, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(hub.metrics().snapshots_served_total, 2);
+
+    // Explicit SliceRevoked in identity mode still drops only the revoked slice's rows/cursor.
+    assert_eq!(hub.revoke_slice_all(&s_p1), 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if client.cursor(&s_p1).await.unwrap().is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for SliceRevoked to clear s_p1");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(title_of(&client, "t-p0").await, json!("Pinned P0 task"));
+    let remaining = client
+        .query_rows("SELECT id FROM tasks ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["id"], json!("t-p0"));
+
+    client.shutdown().await.unwrap();
+    hub.disconnect_client("identity-warm-client");
+    let _ = server_shutdown.send(true);
+    let _ = tailer_shutdown.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), tailer_handle).await;
+}

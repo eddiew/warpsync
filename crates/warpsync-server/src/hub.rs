@@ -241,6 +241,9 @@ struct ClientHandle {
     id: Arc<str>,
     connection_id: u64,
     granted: HashSet<SliceId>,
+    /// Slices authorized solely for binary channels (`ChannelJoin`) without granting table sync
+    /// or emitting `ServerFrame::Ready`. Cleared on slice revocation alongside `granted`.
+    channel_granted: HashSet<SliceId>,
     subscribed: HashSet<SliceId>,
     tx: ClientSender,
     /// The last queued `Ready`, if later grants may be added to it instead of queuing another.
@@ -460,6 +463,7 @@ impl HubState {
     fn withdraw(&mut self, client_id: &str, slice: &SliceId) {
         if let Some(handle) = self.clients.get_mut(client_id) {
             handle.granted.remove(slice);
+            handle.channel_granted.remove(slice);
             // A later grant has to reach the client after the revocation.
             handle.unsent_ready = None;
         }
@@ -840,6 +844,7 @@ impl AsyncSyncHub {
                 id: client_key,
                 connection_id: conn_id,
                 granted: granted_set,
+                channel_granted: HashSet::new(),
                 subscribed: HashSet::new(),
                 tx: sender,
                 // The client reads its authorization mode from the first `Ready`, so grants are
@@ -1038,6 +1043,17 @@ impl AsyncSyncHub {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if `client_id` is currently connected and has been granted `slice` for
+    /// either table sync or channel access.
+    pub fn is_channel_slice_granted(&self, client_id: &str, slice: &SliceId) -> bool {
+        let state = self.state.read().expect("hub state lock poisoned");
+        state
+            .clients
+            .get(client_id)
+            .map(|h| h.granted.contains(slice) || h.channel_granted.contains(slice))
+            .unwrap_or(false)
+    }
+
     /// Checks in a single read-lock acquisition whether `client_id` already has every slice in
     /// `slices` granted.
     ///
@@ -1114,6 +1130,27 @@ impl AsyncSyncHub {
         Some(state.grant(&self.counters, client_id, slices, expires_at_ms))
     }
 
+    /// Atomically records a channel-only slice grant on `client_id` if `revocation_epoch` still
+    /// equals `expected_epoch` under the hub write lock. Unlike [`Self::grant_slices_if_epoch`],
+    /// this does not add `slice` to table-sync `granted` or emit `ServerFrame::Ready`, so
+    /// `ChannelJoin` never sends partial `Ready` frames that race with table-sync `Subscribe`.
+    pub fn grant_channel_slice_if_epoch(
+        &self,
+        client_id: &str,
+        slice: SliceId,
+        expected_epoch: u64,
+    ) -> Option<bool> {
+        let mut state = self.state.write().expect("hub state lock poisoned");
+        if self.counters.revocation_epoch.load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        let Some(handle) = state.clients.get_mut(client_id) else {
+            return Some(false);
+        };
+        handle.channel_granted.insert(slice);
+        Some(true)
+    }
+
     /// Monotonic counter incremented on every revocation call, used by callers that perform async
     /// authorization before granting slices to detect concurrent revocations.
     pub fn revocation_epoch(&self) -> u64 {
@@ -1150,12 +1187,13 @@ impl AsyncSyncHub {
         self.counters
             .revocation_epoch
             .fetch_add(1, Ordering::Release);
-        let targets: Vec<Arc<str>> = state
-            .clients
-            .iter()
-            .filter(|(_, h)| h.granted.contains(slice) || h.subscribed.contains(slice))
-            .map(|(cid, _)| Arc::clone(cid))
-            .collect();
+        let mut targets: Vec<Arc<str>> = Vec::new();
+        for (cid, h) in state.clients.iter_mut() {
+            h.channel_granted.remove(slice);
+            if h.granted.contains(slice) || h.subscribed.contains(slice) {
+                targets.push(Arc::clone(cid));
+            }
+        }
 
         if targets.is_empty() {
             return 0;

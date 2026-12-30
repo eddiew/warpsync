@@ -606,6 +606,37 @@ async fn authorize_and_grant_guarded(
     outcomes
 }
 
+/// Authorizes a single channel auth slice for `(subject, client_id)` and records a channel-only
+/// grant on `hub` guarded by `hub.revocation_epoch()`, without mutating table-sync `granted` or
+/// emitting `ServerFrame::Ready`.
+#[cfg(feature = "channels")]
+async fn authorize_channel_slice_guarded(
+    hub: &AsyncSyncHub,
+    authorizer: &Arc<dyn SliceAuthorizer>,
+    subject: &str,
+    client_id: &str,
+    slice: &SliceId,
+) -> SliceAuthOutcome {
+    for attempt in 0..MAX_AUTH_REVOKE_RETRIES {
+        let epoch_before = hub.revocation_epoch();
+        match authorizer.authorize(subject, slice).await {
+            Ok(true) => {}
+            Ok(false) => return SliceAuthOutcome::Denied,
+            Err(err) => return SliceAuthOutcome::Error(err),
+        }
+        match hub.grant_channel_slice_if_epoch(client_id, slice.clone(), epoch_before) {
+            Some(_) => return SliceAuthOutcome::Granted,
+            None if attempt + 1 < MAX_AUTH_REVOKE_RETRIES => continue,
+            None => {
+                return SliceAuthOutcome::Error(AuthError::AuthorizerFailed(
+                    "concurrent revocation during authorization".into(),
+                ));
+            }
+        }
+    }
+    SliceAuthOutcome::Denied
+}
+
 /// Authorizes a deduplicated set of auth slices with bounded per-request concurrency and a
 /// server-wide semaphore so concurrent `ChannelSyncCheck` bursts cannot exhaust the shared
 /// authorizer / Postgres connection pool.
@@ -968,22 +999,21 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     let auth_slice = channels_hub.auth_slice_for(&channel);
                                     let channel_slice = SliceId::new(channel.clone());
                                     let already_granted =
-                                        state.hub.is_slice_granted(&client_id, &auth_slice)
-                                            || state.hub.is_slice_granted(&client_id, &channel_slice);
+                                        state.hub.is_channel_slice_granted(&client_id, &auth_slice)
+                                            || state
+                                                .hub
+                                                .is_channel_slice_granted(&client_id, &channel_slice);
                                     let outcome = if already_granted {
                                         SliceAuthOutcome::Granted
                                     } else if let Some(ref authorizer) = state.slice_authorizer {
-                                        authorize_and_grant_guarded(
+                                        authorize_channel_slice_guarded(
                                             &state.hub,
                                             authorizer,
                                             &claims.subject,
                                             &client_id,
-                                            expires_at_ms,
-                                            vec![auth_slice.clone()],
+                                            &auth_slice,
                                         )
                                         .await
-                                        .remove(&auth_slice)
-                                        .unwrap_or(SliceAuthOutcome::Denied)
                                     } else {
                                         SliceAuthOutcome::Denied
                                     };
@@ -1002,10 +1032,10 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                                 );
                                             } else if !state
                                                 .hub
-                                                .is_slice_granted(&client_id, &auth_slice)
+                                                .is_channel_slice_granted(&client_id, &auth_slice)
                                                 && !state
                                                     .hub
-                                                    .is_slice_granted(&client_id, &channel_slice)
+                                                    .is_channel_slice_granted(&client_id, &channel_slice)
                                             {
                                                 // A revocation landed while `cc.join()` was awaiting.
                                                 channels_hub

@@ -1434,6 +1434,98 @@ impl SqliteClientStore {
         })
     }
 
+    /// Activates `slices_granted` additively without dropping any already-active slices, rows, or
+    /// cursors. Used in identity-JWT mode where the server grants slices incrementally as
+    /// `Subscribe` requests are authorized and revokes them explicitly via `SliceRevoked`.
+    pub fn apply_grants(
+        &mut self,
+        slices_granted: Vec<SliceId>,
+    ) -> Result<ApplyOutcome, SqliteError> {
+        let mut newly_active_set: HashSet<String> = HashSet::new();
+        for slice in slices_granted {
+            if !self.active_slices.contains(&slice.0) {
+                newly_active_set.insert(slice.0);
+            }
+        }
+        if newly_active_set.is_empty() {
+            return Ok(ApplyOutcome::default());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut dirty_tables = BTreeSet::new();
+        let mut has_newly_visible_pending = false;
+        if let Some(pending) = self.overlay.pending_map() {
+            for entry in pending.values() {
+                if newly_active_set.contains(&entry.slice) {
+                    has_newly_visible_pending = true;
+                    collect_row_ops_tables(&self.table_stmts, &entry.ops, &mut dirty_tables);
+                }
+            }
+        }
+
+        if has_newly_visible_pending {
+            if let Some(base_backup) = self.overlay.base_backup() {
+                restore_base_from_backup(
+                    &tx,
+                    &self.table_stmts,
+                    base_backup,
+                    None,
+                    &mut self.scratch_json_bufs,
+                    &mut self.scratch_sql_buf,
+                )?;
+            }
+        }
+
+        {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO _sync_active_slices (slice) VALUES (?1)",
+            )?;
+            for slice in &newly_active_set {
+                insert_stmt.execute(params![slice])?;
+            }
+        }
+
+        let next_active: HashSet<String> = self
+            .active_slices
+            .iter()
+            .cloned()
+            .chain(newly_active_set)
+            .collect();
+
+        let next_base_backup = if has_newly_visible_pending {
+            match self.overlay.pending_map() {
+                Some(pending) if !pending.is_empty() => Some(apply_pending_overlay_from_mem(
+                    &tx,
+                    &self.table_stmts,
+                    &next_active,
+                    pending,
+                    &mut self.scratch_json_bufs,
+                    &mut self.scratch_backup_buf,
+                    &mut self.scratch_sql_buf,
+                    |_, entry| next_active.contains(&entry.slice),
+                )?),
+                _ => Some(BackupMap::new()),
+            }
+        } else {
+            None
+        };
+
+        tx.commit()?;
+        self.active_slices = next_active;
+        if let Some(backup) = next_base_backup {
+            self.overlay.finish_rebase(std::iter::empty::<&str>(), backup);
+        }
+
+        Ok(ApplyOutcome {
+            dirty_tables,
+            changed: true,
+            settled_request_ids: Vec::new(),
+        })
+    }
+
     /// Moves the slice's cursor up to the server's position. Everything the slice changed before
     /// `cursor` has been applied, so resuming from there misses nothing.
     fn apply_caught_up(

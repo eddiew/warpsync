@@ -1226,6 +1226,10 @@ enum ActorCmd {
         frame: ServerFrame,
         reply: oneshot::Sender<Result<ApplyFrameSummary, ClientError>>,
     },
+    ApplyGrants {
+        slices_granted: Vec<SliceId>,
+        reply: oneshot::Sender<Result<ApplyFrameSummary, ClientError>>,
+    },
     ApplyFramesBatch {
         frames: Vec<ServerFrame>,
         reply: oneshot::Sender<Result<ApplyFrameSummary, ClientError>>,
@@ -2042,6 +2046,18 @@ impl SqliteActor {
                         .map_err(ClientError::from);
                     let _ = reply.send(res);
                 }
+                ActorCmd::ApplyGrants {
+                    slices_granted,
+                    reply,
+                } => {
+                    let res = self
+                        .reactive
+                        .apply_grants(slices_granted)
+                        .and_then(|_| self.reactive.pending_count())
+                        .map(|pending_mutations| ApplyFrameSummary { pending_mutations })
+                        .map_err(ClientError::from);
+                    let _ = reply.send(res);
+                }
                 ActorCmd::ApplyFramesBatch { frames, reply } => {
                     let res = self
                         .reactive
@@ -2351,6 +2367,10 @@ impl SessionState {
         self.evicted.insert(slice);
     }
 
+    fn is_evicted(&self, slice: &SliceId) -> bool {
+        self.evicted.contains(slice)
+    }
+
     fn clear_evicted_for(&mut self, slices: &[SliceId]) -> bool {
         let mut removed_any = false;
         for slice in slices {
@@ -2425,19 +2445,23 @@ impl SessionState {
     fn on_ready(&mut self, slices_granted: Vec<SliceId>) {
         let mut mgr = self.slice_manager.lock().unwrap_or_else(|p| p.into_inner());
         mgr.session_auth.on_ready(slices_granted);
-        self.evicted.clear();
-        self.slices
-            .retain(|s, _| mgr.session_auth.contains_granted(s));
-        for phase in self.slices.values_mut() {
+        if !mgr.session_auth.is_identity() {
+            self.evicted.clear();
+            self.slices
+                .retain(|s, _| mgr.session_auth.contains_granted(s));
+        }
+        for (slice, phase) in &mut self.slices {
             if let SlicePhase::PendingAuth {
                 resumed_from_cursor,
             } = *phase
             {
-                *phase = if resumed_from_cursor {
-                    SlicePhase::CatchingUp
-                } else {
-                    SlicePhase::AwaitingSnapshot
-                };
+                if mgr.session_auth.contains_granted(slice) {
+                    *phase = if resumed_from_cursor {
+                        SlicePhase::CatchingUp
+                    } else {
+                        SlicePhase::AwaitingSnapshot
+                    };
+                }
             }
         }
     }
@@ -2612,10 +2636,10 @@ impl SessionAuth {
         match self {
             Self::Capability { granted } => *granted = next,
             Self::Identity { granted, rejected } => {
-                for s in &next {
-                    rejected.remove(s);
+                for s in next {
+                    rejected.remove(&s);
+                    granted.insert(s);
                 }
-                *granted = next;
             }
             Self::Disconnected => {
                 *self = if next.is_empty() {
@@ -5478,9 +5502,9 @@ async fn run_session(
     let mut session_workers = SessionWorkersGuard::new(Arc::clone(&ctx.sync_epochs));
 
     // 5. Inspect desired slices before applying Ready to SQLite.
-    //    In identity-only JWT mode (`slices_granted.is_empty()`), skip applying an empty Ready
-    //    when desired slices exist so cached offline SQLite rows/cursors survive until the server's
-    //    `Subscribe` authorization responds with `Ready` (allowed) and `SliceRevoked` (denied).
+    //    In identity-only JWT mode (`slices_granted.is_empty()`), never apply an empty initial
+    //    Ready to SQLite so cached offline SQLite rows/cursors survive until `Subscribe`
+    //    authorization responds with incremental `Ready` (allowed) and `SliceRevoked` (denied).
     let mut state = SessionState::new(Arc::clone(&ctx.slice_manager), &slices_granted);
     let desired_map = {
         let mgr = ctx
@@ -5490,30 +5514,29 @@ async fn run_session(
         mgr.resolve_desired_with_priority()
     };
 
-    let ready_pending_mutations =
-        if state.is_identity() && !desired_map.is_empty() {
-            None
-        } else {
-            match actor_apply_frame(
-                &ctx.actor_tx,
-                ServerFrame::Ready {
-                    slices_granted,
-                    expires_at_ms,
-                },
-            )
-            .await
-            {
-                Ok(summary) => Some(summary.pending_mutations),
-                Err(ClientError::Closed) => {
-                    close_ws_cleanly(&mut ws_tx).await;
-                    return SessionOutcome::Shutdown;
-                }
-                Err(err) => {
-                    close_ws_cleanly(&mut ws_tx).await;
-                    return SessionOutcome::Reconnect(err);
-                }
+    let ready_pending_mutations = if state.is_identity() {
+        None
+    } else {
+        match actor_apply_frame(
+            &ctx.actor_tx,
+            ServerFrame::Ready {
+                slices_granted,
+                expires_at_ms,
+            },
+        )
+        .await
+        {
+            Ok(summary) => Some(summary.pending_mutations),
+            Err(ClientError::Closed) => {
+                close_ws_cleanly(&mut ws_tx).await;
+                return SessionOutcome::Shutdown;
             }
-        };
+            Err(err) => {
+                close_ws_cleanly(&mut ws_tx).await;
+                return SessionOutcome::Reconnect(err);
+            }
+        }
+    };
 
     let to_subscribe: Vec<SliceId> = desired_map
         .keys()
@@ -5743,15 +5766,19 @@ async fn run_session(
                             }
                             if state.clear_evicted_for(&to_add) {
                                 let active_for_store = state.active_granted_for_store();
-                                match actor_apply_frame(
-                                    &ctx.actor_tx,
-                                    ServerFrame::Ready {
-                                        slices_granted: active_for_store,
-                                        expires_at_ms,
-                                    },
-                                )
-                                .await
-                                {
+                                let reactivate_res = if state.is_identity() {
+                                    actor_apply_grants(&ctx.actor_tx, active_for_store).await
+                                } else {
+                                    actor_apply_frame(
+                                        &ctx.actor_tx,
+                                        ServerFrame::Ready {
+                                            slices_granted: active_for_store,
+                                            expires_at_ms,
+                                        },
+                                    )
+                                    .await
+                                };
+                                match reactivate_res {
                                     Ok(summary) => {
                                         latest_pending = Some(summary.pending_mutations);
                                     }
@@ -6685,10 +6712,23 @@ async fn handle_server_frame(
                 _ => PostAction::None,
             };
 
-            let summary = match actor_apply_frame(actor_tx, other).await {
-                Ok(summary) => summary,
-                Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
-                Err(err) => return Some(SessionOutcome::Reconnect(err)),
+            let summary = match other {
+                ServerFrame::Ready { slices_granted, .. } if state.is_identity() => {
+                    let to_grant: Vec<SliceId> = slices_granted
+                        .into_iter()
+                        .filter(|s| !state.is_evicted(s))
+                        .collect();
+                    match actor_apply_grants(actor_tx, to_grant).await {
+                        Ok(summary) => summary,
+                        Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                        Err(err) => return Some(SessionOutcome::Reconnect(err)),
+                    }
+                }
+                other => match actor_apply_frame(actor_tx, other).await {
+                    Ok(summary) => summary,
+                    Err(ClientError::Closed) => return Some(SessionOutcome::Shutdown),
+                    Err(err) => return Some(SessionOutcome::Reconnect(err)),
+                },
             };
 
             let mut error_note: Option<String> = None;
@@ -6832,6 +6872,20 @@ async fn actor_apply_frame(
     let (reply, rx) = oneshot::channel();
     actor_tx
         .send(ActorCmd::ApplyFrame { frame, reply })
+        .map_err(|_| ClientError::Closed)?;
+    rx.await.map_err(|_| ClientError::Closed)?
+}
+
+async fn actor_apply_grants(
+    actor_tx: &mpsc::UnboundedSender<ActorCmd>,
+    slices_granted: Vec<SliceId>,
+) -> Result<ApplyFrameSummary, ClientError> {
+    let (reply, rx) = oneshot::channel();
+    actor_tx
+        .send(ActorCmd::ApplyGrants {
+            slices_granted,
+            reply,
+        })
         .map_err(|_| ClientError::Closed)?;
     rx.await.map_err(|_| ClientError::Closed)?
 }
@@ -7432,7 +7486,9 @@ mod tests {
     fn session_state_identity_auth_promotes_pending_auth_and_tracks_evictions() {
         let s_resumed = SliceId::new("workspace:resumed");
         let s_cold = SliceId::new("workspace:cold");
-        let s_denied = SliceId::new("workspace:denied");
+        let s_pipelined = SliceId::new("workspace:pipelined");
+        let s_denied_resumed = SliceId::new("workspace:denied-resumed");
+        let s_denied_cold = SliceId::new("workspace:denied-cold");
 
         // Identity mode starts with empty granted set.
         let slice_manager = Arc::new(StdMutex::new(SliceManager::default()));
@@ -7442,17 +7498,18 @@ mod tests {
 
         state.mark_subscribed(&SliceSubscription::new(s_resumed.clone(), Some(42)));
         state.mark_subscribed(&SliceSubscription::new(s_cold.clone(), None));
-        state.mark_subscribed(&SliceSubscription::new(s_denied.clone(), Some(7)));
+        state.mark_subscribed(&SliceSubscription::new(s_pipelined.clone(), Some(9)));
+        state.mark_subscribed(&SliceSubscription::new(s_denied_resumed.clone(), Some(7)));
+        state.mark_subscribed(&SliceSubscription::new(s_denied_cold.clone(), None));
 
-        // None are synced yet because all three await server Ready authorization.
+        // None are synced yet because all five await server authorization.
         assert!(!state.all_synced());
         assert!(state.synced_slices().is_empty());
-        assert_eq!(state.active_slices().len(), 3);
+        assert_eq!(state.active_slices().len(), 5);
 
-        // Server grants `s_resumed` and `s_cold`, omitting `s_denied`.
+        // A partial Ready for batch 1 promotes only the granted slices and keeps in-flight
+        // PendingAuth slices alive until their own Ready / SliceRevoked / Error arrives.
         state.on_ready(vec![s_resumed.clone(), s_cold.clone()]);
-        assert!(!state.is_subscribed(&s_denied));
-        // A resumed slice has local rows but is still behind until `CaughtUp`.
         assert!(matches!(
             state.slices.get(&s_resumed),
             Some(SlicePhase::CatchingUp)
@@ -7461,8 +7518,42 @@ mod tests {
             state.slices.get(&s_cold),
             Some(SlicePhase::AwaitingSnapshot)
         ));
-        assert!(!state.all_synced());
-        assert!(state.synced_slices().is_empty());
+        assert!(matches!(
+            state.slices.get(&s_pipelined),
+            Some(SlicePhase::PendingAuth {
+                resumed_from_cursor: true
+            })
+        ));
+        assert!(matches!(
+            state.slices.get(&s_denied_resumed),
+            Some(SlicePhase::PendingAuth {
+                resumed_from_cursor: true
+            })
+        ));
+        assert!(matches!(
+            state.slices.get(&s_denied_cold),
+            Some(SlicePhase::PendingAuth {
+                resumed_from_cursor: false
+            })
+        ));
+
+        // Explicit revocation and forbidden_slice errors remove denied slices.
+        state.on_slice_revoked(&s_denied_resumed);
+        state.on_error(
+            "forbidden_slice",
+            &format!("slice {s_denied_cold:?} not granted"),
+        );
+        assert!(!state.is_subscribed(&s_denied_resumed));
+        assert!(!state.is_subscribed(&s_denied_cold));
+
+        // Second incremental Ready promotes the pipelined slice without dropping batch 1.
+        state.on_ready(vec![s_pipelined.clone()]);
+        assert!(matches!(
+            state.slices.get(&s_pipelined),
+            Some(SlicePhase::CatchingUp)
+        ));
+        assert!(state.is_subscribed(&s_resumed));
+        assert!(state.is_subscribed(&s_cold));
 
         // `CaughtUp` for a slice still waiting on its snapshot changes nothing.
         state.on_caught_up(&s_cold);
@@ -7472,7 +7563,11 @@ mod tests {
         ));
 
         state.on_caught_up(&s_resumed);
-        assert_eq!(state.synced_slices(), vec![s_resumed.clone()]);
+        state.on_caught_up(&s_pipelined);
+        assert_eq!(
+            state.synced_slices(),
+            vec![s_pipelined.clone(), s_resumed.clone()]
+        );
 
         // Snapshot completion alone is not enough; `CaughtUp` makes the whole session Synced.
         state.on_snapshot_end(&s_cold);
@@ -7480,11 +7575,17 @@ mod tests {
         state.on_caught_up(&s_cold);
         assert!(state.all_synced());
 
-        // Eviction + re-subscribe detection works cleanly.
+        // Eviction in identity mode survives unrelated Ready frames until cleared on re-subscribe.
         state.mark_unsubscribed(&s_cold);
         state.mark_evicted(s_cold.clone());
-        assert_eq!(state.active_granted_for_store(), vec![s_resumed.clone()]);
+        state.on_ready(vec![s_resumed.clone(), s_cold.clone(), s_pipelined.clone()]);
+        assert!(state.is_evicted(&s_cold));
+        assert_eq!(
+            state.active_granted_for_store(),
+            vec![s_pipelined.clone(), s_resumed.clone()]
+        );
         assert!(state.clear_evicted_for(std::slice::from_ref(&s_cold)));
+        assert!(!state.is_evicted(&s_cold));
         assert!(!state.clear_evicted_for(std::slice::from_ref(&s_cold)));
     }
 
